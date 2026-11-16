@@ -7,7 +7,7 @@
 //! explicitly; the client never auto-starts a daemon.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::StreamExt;
@@ -19,6 +19,7 @@ use super::bootstrap::ensure_daemon_running;
 use super::failure_log::escape_controls;
 use super::framing::{MAX_IPC_LINE_BYTES, ipc_lines};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, ErrorKind};
+use super::oplog::{Answer, ClientCall, Outcome, Reason};
 use super::socket::{SocketSource, checked_socket_path, daemon_socket_path};
 
 /// Client handle: just remembers which socket path to dial. Stateless
@@ -156,7 +157,8 @@ impl DaemonClient {
     /// absent daemon use [`Self::call_raw_quiet`] instead.
     pub async fn call_raw(&self, req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        self.call_raw_inner(req, Some(op)).await
+        let (response, _response_bytes) = self.call_raw_inner(req, Some(op)).await?;
+        Ok(response)
     }
 
     /// [`Self::call_raw`] without the failure log, for probes whose callers
@@ -165,25 +167,28 @@ impl DaemonClient {
         &self,
         req: DaemonRequest,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_inner(req, None).await
+        let (response, _response_bytes) = self.call_raw_inner(req, None).await?;
+        Ok(response)
     }
 
     async fn call_raw_inner(
         &self,
         req: DaemonRequest,
         log_op: Option<&'static str>,
-    ) -> anyhow::Result<DaemonResponse> {
+    ) -> anyhow::Result<(DaemonResponse, u64)> {
         let line = self.read_reply(req).await.inspect_err(|error| {
             if let Some(op) = log_op {
                 self.log_call_failure(op, error);
             }
         })?;
-        serde_json::from_str(&line).map_err(|error| {
+        let response = serde_json::from_str(&line).map_err(|error| {
             if let Some(op) = log_op {
                 log_decode_failure(op, &error, "invalid daemon response");
             }
             daemon_client_unavailable("invalid daemon response")
-        })
+        })?;
+        let response_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        Ok((response, response_bytes))
     }
 
     async fn read_reply(&self, req: DaemonRequest) -> anyhow::Result<String> {
@@ -262,8 +267,10 @@ impl DaemonClient {
         timeout: Duration,
     ) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        self.call_raw_with_timeout_inner(req, timeout, Some(op))
-            .await
+        let TimedCall { result, .. } = self
+            .call_raw_with_timeout_inner(req, timeout, Some(op))
+            .await;
+        result
     }
 
     /// [`Self::call_raw_with_timeout`] without the failure log, for
@@ -273,7 +280,52 @@ impl DaemonClient {
         req: DaemonRequest,
         timeout: Duration,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_with_timeout_inner(req, timeout, None).await
+        let TimedCall { result, .. } = self.call_raw_with_timeout_inner(req, timeout, None).await;
+        result
+    }
+
+    /// [`DaemonClient::call_raw_with_timeout`] that sends the request id of
+    /// `call` and records the outcome and the answer on `call`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`DaemonClient::call_raw_with_timeout`].
+    pub async fn call_raw_with_timeout_logged(
+        &self,
+        req: DaemonRequest,
+        timeout: Duration,
+        call: &mut ClientCall,
+    ) -> anyhow::Result<DaemonResponse> {
+        let op = req.payload.op_name();
+        self.timeout_recorded(req, timeout, call, Some(op)).await
+    }
+
+    /// [`Self::call_raw_with_timeout_logged`] without the failure log, for
+    /// lifecycle commands that treat an unreachable daemon as a normal answer.
+    pub(crate) async fn call_raw_with_timeout_quiet_logged(
+        &self,
+        req: DaemonRequest,
+        timeout: Duration,
+        call: &mut ClientCall,
+    ) -> anyhow::Result<DaemonResponse> {
+        self.timeout_recorded(req, timeout, call, None).await
+    }
+
+    async fn timeout_recorded(
+        &self,
+        req: DaemonRequest,
+        timeout: Duration,
+        call: &mut ClientCall,
+        log_op: Option<&'static str>,
+    ) -> anyhow::Result<DaemonResponse> {
+        let req = req.with_request_id(call.request_id().clone());
+        let TimedCall {
+            result,
+            outcome,
+            answer,
+        } = self.call_raw_with_timeout_inner(req, timeout, log_op).await;
+        call.record(outcome, answer);
+        result
     }
 
     async fn call_raw_with_timeout_inner(
@@ -281,13 +333,39 @@ impl DaemonClient {
         req: DaemonRequest,
         timeout: Duration,
         log_op: Option<&'static str>,
-    ) -> anyhow::Result<DaemonResponse> {
+    ) -> TimedCall {
         let mut timeout_hint = "the daemon may be busy — retry";
         if let DaemonRequestPayload::AddMarkdownBatch { .. } = &req.payload {
             timeout_hint = "batch completion is uncertain; inspect files before retrying. No automatic retry or rollback occurred";
         }
+        let start = Instant::now();
         match tokio::time::timeout(timeout, self.call_raw_inner(req, log_op)).await {
-            Ok(result) => result,
+            Ok(Ok((response, response_bytes))) => {
+                let answer = Answer {
+                    round_trip: start.elapsed(),
+                    response_bytes,
+                };
+                let outcome = match &response {
+                    DaemonResponse::Ok { .. } => Outcome::Ok,
+                    DaemonResponse::Err { kind, .. } => kind_outcome(*kind),
+                };
+                TimedCall {
+                    result: Ok(response),
+                    outcome,
+                    answer: Some(answer),
+                }
+            }
+            Ok(Err(error)) => {
+                let outcome = match error.downcast_ref::<DaemonRpcError>() {
+                    Some(rpc) => kind_outcome(rpc.kind),
+                    None => Outcome::Unavailable,
+                };
+                TimedCall {
+                    result: Err(error),
+                    outcome,
+                    answer: None,
+                }
+            }
             Err(_elapsed) => {
                 let error = DaemonRpcError::retryable(format!(
                     "no response from {} within {}s; {timeout_hint}",
@@ -298,7 +376,11 @@ impl DaemonClient {
                 if let Some(op) = log_op {
                     self.log_call_failure(op, &error);
                 }
-                Err(error)
+                TimedCall {
+                    result: Err(error),
+                    outcome: Outcome::Cancelled(Reason::Timeout),
+                    answer: None,
+                }
             }
         }
     }
@@ -311,23 +393,64 @@ impl DaemonClient {
     pub async fn call<T: DeserializeOwned>(&self, req: DaemonRequest) -> anyhow::Result<T> {
         let op = req.payload.op_name();
         let timeout = timeout_for(&req.payload);
-        match self.call_raw_with_timeout(req, timeout).await? {
-            DaemonResponse::Ok { result } => serde_json::from_value(result).map_err(|error| {
-                log_decode_failure(op, &error, "daemon returned an unexpected payload");
-                anyhow::anyhow!("daemon returned unexpected payload")
-            }),
-            DaemonResponse::Err { kind, message } => {
-                tracing::debug!(
-                    target: "hallouminate::client",
-                    op,
-                    kind = ?kind,
-                    "daemon returned an error",
-                );
-                match kind {
-                    ErrorKind::InvalidParams => Err(DaemonRpcError::invalid_params(message).into()),
-                    ErrorKind::Internal => Err(DaemonRpcError::internal(message).into()),
-                    ErrorKind::Retryable => Err(DaemonRpcError::retryable(message).into()),
-                }
+        decode_response(op, self.call_raw_with_timeout(req, timeout).await?)
+    }
+
+    /// [`DaemonClient::call`] that sends the request id of `call` and records
+    /// the outcome and the answer on `call`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`DaemonClient::call`].
+    pub async fn call_logged<T: DeserializeOwned>(
+        &self,
+        req: DaemonRequest,
+        call: &mut ClientCall,
+    ) -> anyhow::Result<T> {
+        let op = req.payload.op_name();
+        let timeout = timeout_for(&req.payload);
+        decode_response(
+            op,
+            self.call_raw_with_timeout_logged(req, timeout, call)
+                .await?,
+        )
+    }
+}
+
+struct TimedCall {
+    result: anyhow::Result<DaemonResponse>,
+    outcome: Outcome,
+    answer: Option<Answer>,
+}
+
+fn kind_outcome(kind: ErrorKind) -> Outcome {
+    match kind {
+        ErrorKind::InvalidParams => Outcome::InvalidParams,
+        ErrorKind::Internal => Outcome::Internal,
+        ErrorKind::Retryable => Outcome::Retryable,
+    }
+}
+
+fn decode_response<T: DeserializeOwned>(
+    op: &'static str,
+    response: DaemonResponse,
+) -> anyhow::Result<T> {
+    match response {
+        DaemonResponse::Ok { result } => serde_json::from_value(result).map_err(|error| {
+            log_decode_failure(op, &error, "daemon returned an unexpected payload");
+            anyhow::anyhow!("daemon returned unexpected payload")
+        }),
+        DaemonResponse::Err { kind, message } => {
+            tracing::debug!(
+                target: "hallouminate::client",
+                op,
+                kind = ?kind,
+                "daemon returned an error",
+            );
+            match kind {
+                ErrorKind::InvalidParams => Err(DaemonRpcError::invalid_params(message).into()),
+                ErrorKind::Internal => Err(DaemonRpcError::internal(message).into()),
+                ErrorKind::Retryable => Err(DaemonRpcError::retryable(message).into()),
             }
         }
     }
@@ -786,10 +909,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = client
             .call_raw_with_timeout(
-                DaemonRequest {
-                    cwd: PathBuf::from("."),
-                    payload: DaemonRequestPayload::Ping,
-                },
+                DaemonRequest::new(PathBuf::from("."), DaemonRequestPayload::Ping),
                 Duration::from_millis(100),
             )
             .await;
@@ -904,10 +1024,7 @@ mod tests {
         let client = connect_at(&sock_path).await.expect("connect");
         let err = client
             .call_raw_with_timeout(
-                DaemonRequest {
-                    cwd: PathBuf::from("."),
-                    payload: DaemonRequestPayload::Ping,
-                },
+                DaemonRequest::new(PathBuf::from("."), DaemonRequestPayload::Ping),
                 Duration::from_millis(100),
             )
             .await
@@ -946,10 +1063,7 @@ mod tests {
         let client = connect_at(&sock_path).await.expect("connect");
         let err = client
             .call_raw_with_timeout(
-                DaemonRequest {
-                    cwd: PathBuf::from("."),
-                    payload: DaemonRequestPayload::Ping,
-                },
+                DaemonRequest::new(PathBuf::from("."), DaemonRequestPayload::Ping),
                 Duration::from_secs(5),
             )
             .await
@@ -963,10 +1077,7 @@ mod tests {
     use super::super::framing::MAX_IPC_LINE_BYTES;
 
     fn ping_request() -> DaemonRequest {
-        DaemonRequest {
-            cwd: PathBuf::from("."),
-            payload: DaemonRequestPayload::Ping,
-        }
+        DaemonRequest::new(PathBuf::from("."), DaemonRequestPayload::Ping)
     }
 
     enum LineEnding {
@@ -1080,9 +1191,9 @@ mod tests {
     }
 
     fn markdown_batch_request(content: String) -> DaemonRequest {
-        DaemonRequest {
-            cwd: PathBuf::from("/"),
-            payload: DaemonRequestPayload::AddMarkdownBatch {
+        DaemonRequest::new(
+            PathBuf::from("/"),
+            DaemonRequestPayload::AddMarkdownBatch {
                 corpus: "wiki".into(),
                 items: vec![crate::ipc::AddMarkdownItem {
                     path: "once.md".into(),
@@ -1094,7 +1205,7 @@ mod tests {
                     replace_match: None,
                 }],
             },
-        }
+        )
     }
 
     #[tokio::test]

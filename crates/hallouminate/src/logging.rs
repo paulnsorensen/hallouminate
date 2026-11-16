@@ -44,7 +44,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::NaiveDate;
+use hallouminate_daemon::oplog::{self, OpLog};
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -123,8 +125,13 @@ fn install(
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
 
     tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
+        .with(
+            fmt::layer()
+                .with_writer(non_blocking)
+                .with_ansi(false)
+                .with_filter(filter),
+        )
+        .with(oplog::layer(OpLog::in_dir(dir, config)))
         .try_init()
         .map_err(|e| anyhow::anyhow!("install tracing subscriber: {e}"))?;
 
@@ -1168,6 +1175,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..Default::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
@@ -1824,6 +1832,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_TOTAL_BYTES,
+            ..Default::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -1898,6 +1907,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_FILE_BYTES,
+            ..Default::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
