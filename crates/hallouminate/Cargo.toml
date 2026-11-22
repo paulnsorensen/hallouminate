@@ -26,7 +26,6 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
-file-rotate = "0.8"
 directories = "6"
 chrono.workspace = true
 schemars.workspace = true
