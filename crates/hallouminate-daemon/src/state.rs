@@ -4276,7 +4276,9 @@ mod tests {
             first
                 .warnings
                 .iter()
-                .any(|warning| warning.code == "rerank-timeout")
+                .any(|warning| warning.code == "rerank-timeout"),
+            "first request must time out while construction is blocked: {:?}",
+            first.warnings
         );
         drop(release_guard);
         assert_eq!(entered.load(Ordering::SeqCst), 1);
