@@ -7115,13 +7115,14 @@ dependencies = [
 
 [[package]]
 name = "text-splitter"
-version = "0.33.3"
+version = "0.33.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78f4e0eebd276219c32af9eebff99d69720120efafd295a65766279fd029d11c"
+checksum = "4325375276a06ccc43f6f14efedd40a2f7ce6f3a5dafd44ab79ff13cae4614cf"
 dependencies = [
  "ahash",
  "auto_enums",
  "either",
+ "icu_properties",
  "icu_provider",
  "icu_segmenter",
  "itertools 0.15.0",
