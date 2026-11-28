@@ -1541,7 +1541,7 @@ fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
         let is_log = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("hallouminate.log"));
+            .is_some_and(|name| name.starts_with("daemon.log"));
         if is_log {
             logs.push(path);
         }
