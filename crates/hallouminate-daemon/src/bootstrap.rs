@@ -375,6 +375,54 @@ mod tests {
         server.await.expect("server task");
     }
 
+    #[tokio::test]
+    async fn running_daemon_probe_emits_no_client_warning_on_unusable_replies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let server = tokio::spawn(async move {
+            for reply in [Some("not json\n"), None] {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut line = String::new();
+                    tokio::io::BufReader::new(read_half)
+                        .read_line(&mut line)
+                        .await
+                        .expect("read request");
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(reply) = reply {
+                        write_half
+                            .write_all(reply.as_bytes())
+                            .await
+                            .expect("write reply");
+                    }
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..2 {
+            let (verdict, theirs) = running_daemon_verdict(&socket).await;
+            assert_eq!(verdict, SkewVerdict::Restart);
+            assert_eq!(theirs, None);
+        }
+        server.await.expect("server task");
+
+        let events = capture.events_for("hallouminate::client");
+        for event in &events {
+            assert!(
+                event.level > tracing::Level::INFO,
+                "the probe must not log at WARN or above: {event:?}"
+            );
+        }
+    }
+
     // ── Curd C: version-skew detection ───────────────────────────────────
 
     #[test]

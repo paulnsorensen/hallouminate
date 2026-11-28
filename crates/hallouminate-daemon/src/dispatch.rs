@@ -871,6 +871,11 @@ fn ground_failure_response(
         HallouminateError::Search(_) => ("search", true),
     };
     if echoes_query {
+        tracing::error!(
+            target: "hallouminate::daemon",
+            class,
+            "ground failure cause: {}", escape_controls(&error.to_string()),
+        );
         DaemonResponse::internal(format!("ground failed ({class} error)"))
     } else {
         DaemonResponse::internal(format!("ground failed ({class} error): {error}"))
@@ -1101,9 +1106,14 @@ async fn handle_add_markdown_batch(
         requests.push(request);
     }
     let mut results = Vec::with_capacity(requests.len());
-    for request in requests {
+    for (index, request) in requests.into_iter().enumerate() {
+        let path = request.path.clone();
         let response = handle_add_markdown(state, cfg, request).await;
-        super::failure_log::log_error_response(Some("add_markdown_batch"), &response);
+        super::failure_log::log_item_error_response(
+            Some("add_markdown_batch"),
+            Some(super::failure_log::BatchItem { index, path: &path }),
+            &response,
+        );
         results.push(response);
     }
     DaemonResponse::ok(&AddMarkdownBatchResult { results })
@@ -1390,6 +1400,7 @@ async fn handle_add_markdown(
             target: "hallouminate::daemon",
             count = ancestor_problems.len(),
             path = %escape_controls(&dest.to_string_lossy()),
+            error = %escape_controls(&ancestor_problems.join("; ")),
             "add_markdown: ancestor index refresh failed after durable write",
         );
         warnings.push(format!(
@@ -2340,6 +2351,14 @@ async fn write_ancestor_index(root: &Path, dir: &Path) -> Result<Option<WrittenI
             .map(|path| WrittenIndex { path, bytes })
     })
     .await
+    .inspect_err(|e| {
+        tracing::error!(
+            target: "hallouminate::daemon",
+            path = %escape_controls(&index_path.to_string_lossy()),
+            error = %e,
+            "write_ancestor_index: index write task panicked",
+        );
+    })
     .map_err(|e| format!("index write task panicked: {e}"))?;
     match written {
         Ok(written) => Ok(Some(written)),
@@ -4816,7 +4835,7 @@ mod tests {
     }
 
     #[test]
-    fn logging_ground_failure_response_preserves_wire_messages_without_a_handler_log() {
+    fn logging_ground_failure_response_keeps_cause_in_log_and_out_of_wire() {
         use hallouminate_domain::common::HallouminateError;
 
         let (capture, _guard) = crate::test_support::EventCapture::install();
@@ -4849,6 +4868,7 @@ mod tests {
             }
             DaemonResponse::Ok { .. } => panic!("ground failure must be an error response"),
         };
+        let redacted_count = redacted.len();
         for (error, class) in redacted {
             let message = match ground_failure_response(&error) {
                 DaemonResponse::Err { kind, message } => {
@@ -4866,7 +4886,61 @@ mod tests {
             format!("ground failed (store schema error): {stale}")
         );
         let events = capture.events_for("hallouminate::daemon");
-        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(events.len(), redacted_count, "{events:?}");
+        for event in &events {
+            assert_eq!(event.level, tracing::Level::ERROR, "{event:?}");
+            assert_eq!(event.fields.get("query"), None, "{event:?}");
+            let logged = event.fields.get("message").expect("message field");
+            assert!(logged.contains(private_cause), "{logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logging_batch_failures_name_each_failing_item_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_cold_wait(&tmp.path().join("ground"), "", 0).await;
+        let cfg = Config::default();
+        let mut items = Vec::new();
+        for path in ["first.md", "second.md"] {
+            items.push(
+                serde_json::from_value::<AddMarkdownItem>(serde_json::json!({
+                    "path": path,
+                    "content": "# Page\n",
+                }))
+                .expect("item parses"),
+            );
+        }
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+
+        let response =
+            handle_add_markdown_batch(&state, &cfg, "missing-corpus".to_string(), items).await;
+
+        let DaemonResponse::Ok { result } = response else {
+            panic!("a batch reports item failures inside an ok envelope: {response:?}");
+        };
+        assert_eq!(
+            result["results"].as_array().map(Vec::len),
+            Some(2),
+            "{result}"
+        );
+        let events = capture.events_for("hallouminate::daemon");
+        let mut logged = Vec::new();
+        for event in &events {
+            if event.fields.get("op").map(String::as_str) == Some("add_markdown_batch") {
+                logged.push((
+                    event.fields.get("item_index").cloned(),
+                    event.fields.get("item_path").cloned(),
+                ));
+            }
+        }
+        assert_eq!(
+            logged,
+            vec![
+                (Some("0".to_string()), Some("first.md".to_string())),
+                (Some("1".to_string()), Some("second.md".to_string())),
+            ],
+            "{events:?}"
+        );
     }
 
     /// WHY (AC-6): a ground call on a never-registered root registers it and
