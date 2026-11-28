@@ -5888,15 +5888,15 @@ body
         );
         let index = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("local".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = index else {
@@ -5916,9 +5916,9 @@ body
         let ground = || async {
             let response = crate::dispatch::dispatch(
                 &state,
-                DaemonRequest {
-                    cwd: repo.clone(),
-                    payload: DaemonRequestPayload::Ground(
+                DaemonRequest::new(
+                    repo.clone(),
+                    DaemonRequestPayload::Ground(
                         serde_json::from_value(serde_json::json!({
                             "query": "pr786retainmarker",
                             "corpus": "local",
@@ -5926,7 +5926,7 @@ body
                         }))
                         .expect("ground request"),
                     ),
-                },
+                ),
             )
             .await;
             let DaemonResponse::Ok { result } = response else {
@@ -5979,15 +5979,15 @@ body
         );
         let response = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("second".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = response else {
@@ -5995,9 +5995,9 @@ body
         };
         let response = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Ground(
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Ground(
                     serde_json::from_value(serde_json::json!({
                         "query": "pr786newmarker",
                         "corpus": "second",
@@ -6005,7 +6005,7 @@ body
                     }))
                     .expect("second ground request"),
                 ),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { result } = response else {
@@ -7841,30 +7841,32 @@ body
         let state = DaemonState::open(cfg, None).await.expect("open");
         let index = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: old_repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                old_repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("alias".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = index else {
             panic!("initial real index must succeed: {index:?}");
         };
-        let request = |cwd: PathBuf, query: &'static str| DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::Ground(
-                serde_json::from_value(serde_json::json!({
-                    "query": query,
-                    "corpus": "alias",
-                    "match": "phrase",
-                }))
-                .expect("ground request"),
-            ),
+        let request = |cwd: PathBuf, query: &'static str| {
+            DaemonRequest::new(
+                cwd,
+                DaemonRequestPayload::Ground(
+                    serde_json::from_value(serde_json::json!({
+                        "query": query,
+                        "corpus": "alias",
+                        "match": "phrase",
+                    }))
+                    .expect("ground request"),
+                ),
+            )
         };
         let original =
             crate::dispatch::dispatch(&state, request(old_repo.clone(), "pr786relocatedoriginal"))
@@ -8002,10 +8004,7 @@ body
         cfg.security.allow_repo_paths_outside_root = vec![target.display().to_string()];
         cfg.storage.ground_dir = base.join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
-        let request = |payload| DaemonRequest {
-            cwd: repo.clone(),
-            payload,
-        };
+        let request = |payload| DaemonRequest::new(repo.clone(), payload);
         let index = crate::dispatch::dispatch(
             &state,
             request(DaemonRequestPayload::Index(IndexRequest {
@@ -8198,15 +8197,15 @@ body
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
         let result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("alias".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = result else {
@@ -8323,15 +8322,15 @@ body
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
         let result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("alias".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = result else {
@@ -8339,15 +8338,15 @@ body
         };
         let live_result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("live".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = live_result else {
@@ -8479,15 +8478,15 @@ body
         .expect("fresh config");
         let fresh_result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: fresh_repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                fresh_repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("fresh".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = fresh_result else {
@@ -8785,14 +8784,16 @@ body
         cfg.daemon.maintenance_interval_secs = 0;
         cfg.storage.ground_dir = base.join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
-        let request = || DaemonRequest {
-            cwd: repo.clone(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
-                corpus: Some("ordinary".into()),
-                paths_from: None,
-                strict: false,
-                background: false,
-            }),
+        let request = || {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
+                    corpus: Some("ordinary".into()),
+                    paths_from: None,
+                    strict: false,
+                    background: false,
+                }),
+            )
         };
         let result = crate::dispatch::dispatch(&state, request()).await;
         let DaemonResponse::Ok { .. } = result else {
@@ -8972,15 +8973,15 @@ body
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
         let result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("ordinary_pair".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = result else {
@@ -9019,15 +9020,15 @@ body
             std::fs::write(&c_note, "# C\n\npr786ordinarylivec\n").expect("live c note");
             let result = crate::dispatch::dispatch(
                 &state,
-                DaemonRequest {
-                    cwd: live_repo.clone(),
-                    payload: DaemonRequestPayload::Index(IndexRequest {
+                DaemonRequest::new(
+                    live_repo.clone(),
+                    DaemonRequestPayload::Index(IndexRequest {
                         corpus: Some("ordinary_live".into()),
                         paths_from: None,
                         strict: false,
                         background: false,
                     }),
-                },
+                ),
             )
             .await;
             let DaemonResponse::Ok { .. } = result else {
@@ -9124,15 +9125,15 @@ body
                 ));
                 let result = crate::dispatch::dispatch(
                     &state,
-                    DaemonRequest {
-                        cwd: repo.clone(),
-                        payload: DaemonRequestPayload::Index(IndexRequest {
+                    DaemonRequest::new(
+                        repo.clone(),
+                        DaemonRequestPayload::Index(IndexRequest {
                             corpus: Some("ordinary_pair".into()),
                             paths_from: None,
                             strict: false,
                             background: false,
                         }),
-                    },
+                    ),
                 )
                 .await;
                 let DaemonResponse::Ok { .. } = result else {
@@ -9558,15 +9559,15 @@ body
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
         let result = crate::dispatch::dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo.clone(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("pair".into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = result else {
@@ -9778,14 +9779,16 @@ body
         ];
         cfg.storage.ground_dir = base.join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
-        let index = || DaemonRequest {
-            cwd: repo.clone(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
-                corpus: Some("pair".into()),
-                paths_from: None,
-                strict: false,
-                background: false,
-            }),
+        let index = || {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
+                    corpus: Some("pair".into()),
+                    paths_from: None,
+                    strict: false,
+                    background: false,
+                }),
+            )
         };
         let result = crate::dispatch::dispatch(&state, index()).await;
         let DaemonResponse::Ok { .. } = result else {
@@ -9939,14 +9942,16 @@ body
         cfg.security.allow_repo_paths_outside_root = vec![target.display().to_string()];
         cfg.storage.ground_dir = base.join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
-        let request = || DaemonRequest {
-            cwd: repo.clone(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
-                corpus: Some("alias".into()),
-                paths_from: None,
-                strict: false,
-                background: false,
-            }),
+        let request = || {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
+                    corpus: Some("alias".into()),
+                    paths_from: None,
+                    strict: false,
+                    background: false,
+                }),
+            )
         };
         let result = crate::dispatch::dispatch(&state, request()).await;
         let DaemonResponse::Ok { .. } = result else {
@@ -10091,14 +10096,16 @@ body
         cfg.security.allow_repo_paths_outside_root = vec![external.display().to_string()];
         cfg.storage.ground_dir = base.join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg.clone(), None).await.expect("open");
-        let index = |name: &str| DaemonRequest {
-            cwd: repo.clone(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
-                corpus: Some(name.into()),
-                paths_from: None,
-                strict: false,
-                background: false,
-            }),
+        let index = |name: &str| {
+            DaemonRequest::new(
+                repo.clone(),
+                DaemonRequestPayload::Index(IndexRequest {
+                    corpus: Some(name.into()),
+                    paths_from: None,
+                    strict: false,
+                    background: false,
+                }),
+            )
         };
         let result = crate::dispatch::dispatch(&state, index("pair")).await;
         let DaemonResponse::Ok { .. } = result else {
