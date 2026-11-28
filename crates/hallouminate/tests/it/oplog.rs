@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
 use hallouminate_config::LoggingConfig;
+use hallouminate_config::channel::{BUILD_CHANNEL, BuildChannel};
 use hallouminate_daemon::oplog::{
     Client, ClientCallFields, DaemonOpFields, Millis, OpLog, OperationRecord, Outcome, Reason,
     RecordKind, RequestId, SCHEMA_VERSION, Stages,
@@ -114,7 +115,7 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn traversable_log_dir(root: &Path) -> PathBuf {
-    let dir = root.join("state/hallouminate");
+    let dir = root.join("state").join(BUILD_CHANNEL.app_dir());
     let status = command_under_umask("022", "/bin/mkdir")
         .arg("-p")
         .arg(&dir)
@@ -140,6 +141,62 @@ fn log_cli_status(root: &Path, mask: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"not running\n");
+}
+
+#[test]
+fn operations_log_lives_in_the_channel_state_dir() {
+    let root = tempfile::tempdir().expect("tempdir");
+    log_cli_status(root.path(), "022");
+    let state = root.path().join("state");
+    let channel_dir = state.join(BUILD_CHANNEL.app_dir());
+    let other_dir = state.join(match BUILD_CHANNEL {
+        BuildChannel::Release => BuildChannel::Dev.app_dir(),
+        BuildChannel::Dev => BuildChannel::Release.app_dir(),
+    });
+    assert_eq!(
+        segment_paths(&channel_dir).len(),
+        1,
+        "the CLI status call must write one segment in {channel_dir:?}"
+    );
+    assert!(
+        segment_paths(&other_dir).is_empty(),
+        "the other channel's state dir must stay free of segments"
+    );
+}
+
+#[test]
+fn operation_rows_never_reach_the_process_log() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output = Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+        .args(["ground", "query"])
+        .current_dir(root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("HALLOUMINATE_SOCKET", root.path().join("daemon.sock"))
+        .env("HALLOUMINATE_LOG", "trace")
+        .output()
+        .expect("run ground");
+    assert!(!output.status.success(), "ground must fail without a daemon");
+    let dir = root.path().join("state").join(BUILD_CHANNEL.app_dir());
+    let rows = read_segment_rows(&dir);
+    assert_eq!(rows.len(), 1, "the ground call writes one operation row");
+    let mut process_logs = 0;
+    for entry in std::fs::read_dir(&dir).expect("read state dir") {
+        let path = entry.expect("state dir entry").path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".log") {
+            continue;
+        }
+        process_logs += 1;
+        let text = std::fs::read_to_string(&path).expect("read process log");
+        assert!(
+            !text.contains("schema_version") && !text.contains(&rows[0].request_id.to_string()),
+            "operation row leaked into {name}"
+        );
+    }
+    assert!(process_logs >= 1, "the CLI writes a process log at trace level");
 }
 
 #[test]

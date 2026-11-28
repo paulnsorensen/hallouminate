@@ -1315,14 +1315,14 @@ mod tests {
                 });
             },
             |cwd| {
-                serde_json::to_vec(&DaemonRequest {
-                    cwd: cwd.to_path_buf(),
-                    payload: super::super::ipc::DaemonRequestPayload::ListFiles(
+                serde_json::to_vec(&DaemonRequest::new(
+                    cwd.to_path_buf(),
+                    super::super::ipc::DaemonRequestPayload::ListFiles(
                         super::super::ipc::ListFilesRequest {
                             corpus: Some("broken".to_string()),
                         },
                     ),
-                })
+                ))
                 .expect("serialize request")
             },
         )
@@ -1496,7 +1496,11 @@ mod tests {
     fn internal_failure_diagnostics_escape_controls_without_changing_wire_text() {
         let (capture, _guard) = crate::test_support::EventCapture::install();
         let response = DaemonResponse::internal("first\r\nsecond\tline");
-        let (sent, frame) = response_frame(response).expect("frame error response");
+        let Frame {
+            response: sent,
+            text: frame,
+            fit: _,
+        } = response_frame(response).expect("frame error response");
         log_error_response(Some("list_files"), &sent);
         let events = daemon_events(&capture);
         assert_eq!(events.len(), 1, "{events:?}");

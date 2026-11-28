@@ -14,8 +14,8 @@ use tokio::net::UnixStream;
 use super::bootstrap::ensure_daemon_running;
 use super::client::connect_at;
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, StatusReport};
-use super::server::{InstanceLock, acquire_single_instance, lock_path_for};
 use super::oplog::{ClientCall, Outcome};
+use super::server::{InstanceLock, acquire_single_instance, lock_path_for};
 use super::socket::daemon_socket_path;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,7 +77,11 @@ pub(super) async fn status_with(
                 .call_raw_with_timeout_quiet_logged(req, STATUS_TIMEOUT, call)
                 .await
         }
-        None => client.call_raw_with_timeout_quiet(req, STATUS_TIMEOUT).await,
+        None => {
+            client
+                .call_raw_with_timeout_quiet(req, STATUS_TIMEOUT)
+                .await
+        }
     };
     match response {
         Ok(DaemonResponse::Ok { result }) => {

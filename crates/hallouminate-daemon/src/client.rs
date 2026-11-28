@@ -717,10 +717,7 @@ mod tests {
         let (capture, _guard) = crate::test_support::EventCapture::install();
         client
             .call_raw_with_timeout(
-                DaemonRequest {
-                    cwd: PathBuf::from("."),
-                    payload: DaemonRequestPayload::Ping,
-                },
+                DaemonRequest::new(PathBuf::from("."), DaemonRequestPayload::Ping),
                 Duration::from_millis(100),
             )
             .await
@@ -755,13 +752,13 @@ mod tests {
         let (capture, _guard) = crate::test_support::RenderedLogs::install("hallouminate=debug");
         let client = DaemonClient { socket };
         let error = client
-            .call::<super::super::ipc::ReadMarkdownResult>(DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+            .call::<super::super::ipc::ReadMarkdownResult>(DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                     corpus: None,
                     path: "example.md".into(),
                 }),
-            })
+            ))
             .await
             .expect_err("reply must fail");
         server.await.expect("reply server");

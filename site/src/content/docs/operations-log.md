@@ -8,8 +8,10 @@ where its time went. This page is the stable contract for **schema version 1**.
 
 ## Where the log lives
 
-The log is a set of daily segment files in the state directory,
-`$XDG_STATE_HOME/hallouminate` (default `~/.local/state/hallouminate`):
+The log is a set of daily segment files in the state directory of the build
+channel. A release build uses `$XDG_STATE_HOME/hallouminate` (default
+`~/.local/state/hallouminate`). A dev build uses `hallouminate-dev` in the
+same place:
 
 ```text
 operations-2026-11-16.jsonl

@@ -1512,10 +1512,10 @@ async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     loop {
         if let Ok(client) = connect_at(socket).await
             && client
-                .call_raw(DaemonRequest {
-                    cwd: cwd.to_path_buf(),
-                    payload: DaemonRequestPayload::Ping,
-                })
+                .call_raw(DaemonRequest::new(
+                    cwd.to_path_buf(),
+                    DaemonRequestPayload::Ping,
+                ))
                 .await
                 .is_ok()
         {
@@ -1604,10 +1604,10 @@ async fn lost_lock_race_emits_no_client_failure_warning() {
 
     let client = ping_until_ready(&socket, &cwd).await;
     client
-        .call_raw(DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            cwd.clone(),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await
         .expect("shutdown transport ok");
     let winner = timeout(Duration::from_secs(60), daemons.join_next())
@@ -1703,10 +1703,10 @@ async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
 
     let client = ping_until_ready(&socket, &cwd).await;
     let stopping = client
-        .call_raw(DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            cwd.clone(),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await
         .expect("shutdown transport ok");
     match stopping {

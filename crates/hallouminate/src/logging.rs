@@ -942,6 +942,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -961,6 +962,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -983,6 +985,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(
@@ -1008,6 +1011,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 184,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(!oversized.exists());
@@ -1028,6 +1032,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(archive.exists(), "another live archive was removed");
@@ -1043,6 +1048,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         writer.make_writer().write_all(b"valid\n")?;
@@ -1062,6 +1068,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         writer.make_writer().write_all(b"private\n")?;
@@ -1098,6 +1105,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let record = [b'x'; 40];
         for _ in 0..10 {
@@ -1212,6 +1220,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let (writer_a, guard_a) = log_writer(dir.path(), LogRole::Serve, 1001, &config)?;
         let (writer_b, guard_b) = log_writer(dir.path(), LogRole::Serve, 1002, &config)?;
@@ -1269,6 +1278,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 64,
                     max_total_bytes: 1 << 20,
+                    ..LoggingConfig::default()
                 };
                 let pid = std::process::id();
                 let (writer, guard) = log_writer(&dir, LogRole::Serve, pid, &config)?;
@@ -1296,6 +1306,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 256,
                     max_total_bytes: 768,
+                    ..LoggingConfig::default()
                 };
                 let guard = install(&dir, LogRole::Daemon, std::process::id(), &config)?;
                 let payload = "x".repeat(128 * 1024);
@@ -1315,6 +1326,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 2 << 20,
                     max_total_bytes: 4 << 20,
+                    ..LoggingConfig::default()
                 };
                 let (writer, guard) = log_writer(&dir, LogRole::Cli, std::process::id(), &config)?;
                 writer.make_writer().write_all(&vec![b'x'; 1 << 20])?;
@@ -1327,6 +1339,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 64,
                     max_total_bytes: 192,
+                    ..LoggingConfig::default()
                 };
                 prune(&dir, None, &config)?;
                 Ok(())
@@ -1588,6 +1601,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99, &config)?;
@@ -1618,6 +1632,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99_999, &config)?;
@@ -1648,6 +1663,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let first = format!("{}\n", "1".repeat(40));
         let second = format!("{}\n", "2".repeat(40));
@@ -1687,6 +1703,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..LoggingConfig::default()
         };
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))?;
         let result = log_writer(dir.path(), LogRole::Cli, 1, &config);
@@ -1719,6 +1736,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 100,
             max_total_bytes: 300,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99, &config)?;
@@ -1750,6 +1768,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..LoggingConfig::default()
         };
 
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 77, &config)?;
@@ -1771,6 +1790,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 4096,
+            ..LoggingConfig::default()
         };
 
         let (writer, guard) = log_writer(dir.path(), LogRole::Daemon, 555, &config)?;
@@ -1795,6 +1815,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1 << 20,
             max_total_bytes: 4 << 20,
+            ..LoggingConfig::default()
         };
 
         let guard = install(dir.path(), LogRole::Cli, 4242, &config)?;
