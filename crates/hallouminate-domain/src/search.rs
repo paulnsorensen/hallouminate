@@ -666,7 +666,7 @@ pub async fn lexical_fallback_search(
     let rg_hits = match rg_res {
         Ok(Ok(run)) => run.hits,
         Ok(Err(error)) => {
-            tracing::warn!(target: "hallouminate::search", err = %error, "lexical fallback ripgrep pass failed");
+            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, err = %error, "lexical fallback ripgrep pass failed");
             warnings.push(Warning {
                 code: warning_codes::LEXICAL_FALLBACK_FAILED.to_string(),
                 message: format!(
@@ -676,7 +676,7 @@ pub async fn lexical_fallback_search(
             Vec::new()
         }
         Err(_elapsed) => {
-            tracing::warn!(target: "hallouminate::search", "lexical fallback ripgrep pass timed out");
+            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, "lexical fallback ripgrep pass timed out");
             warnings.push(Warning {
                 code: warning_codes::LEXICAL_FALLBACK_TIMEOUT.to_string(),
                 message: format!(
@@ -2063,6 +2063,30 @@ mod tests {
         ));
         tracing::subscriber::with_default(capture.clone(), || {
             resolve_rg_run(Ok(failure), RIPGREP_TIMEOUT, &corpus_key, &mut warnings)
+        });
+
+        let warns = capture.events_at(tracing::Level::WARN);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].get("corpus").map(String::as_str), Some("fixtures"));
+    }
+
+    #[tokio::test]
+    async fn timed_out_ripgrep_pass_warns_with_the_corpus() {
+        let UnresolvedRgFixture {
+            _root,
+            corpus_key,
+            store: _store,
+        } = unresolved_rg_fixture(0, 0);
+        let capture = SearchTraceCapture::default();
+        let mut warnings = Vec::new();
+        let elapsed = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            std::future::pending::<Result<ripgrep::RipgrepRun>>(),
+        )
+        .await
+        .unwrap_err();
+        tracing::subscriber::with_default(capture.clone(), || {
+            resolve_rg_run(Err(elapsed), RIPGREP_TIMEOUT, &corpus_key, &mut warnings)
         });
 
         let warns = capture.events_at(tracing::Level::WARN);
