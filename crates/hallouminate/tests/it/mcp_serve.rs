@@ -130,7 +130,11 @@ impl Mcp {
 
     /// Every `client_call` row the child wrote to its state directory.
     pub(crate) fn client_rows(&self) -> Vec<OperationRecord> {
-        read_segment_rows(&self.state_home.join("hallouminate"))
+        read_segment_rows(
+            &self
+                .state_home
+                .join(hallouminate_config::channel::BUILD_CHANNEL.app_dir()),
+        )
     }
 
     async fn send(&mut self, value: Value) {

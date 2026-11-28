@@ -176,7 +176,10 @@ fn operation_rows_never_reach_the_process_log() {
         .env("HALLOUMINATE_LOG", "trace")
         .output()
         .expect("run ground");
-    assert!(!output.status.success(), "ground must fail without a daemon");
+    assert!(
+        !output.status.success(),
+        "ground must fail without a daemon"
+    );
     let dir = root.path().join("state").join(BUILD_CHANNEL.app_dir());
     let rows = read_segment_rows(&dir);
     assert_eq!(rows.len(), 1, "the ground call writes one operation row");
@@ -196,7 +199,10 @@ fn operation_rows_never_reach_the_process_log() {
             "operation row leaked into {name}"
         );
     }
-    assert!(process_logs >= 1, "the CLI writes a process log at trace level");
+    assert!(
+        process_logs >= 1,
+        "the CLI writes a process log at trace level"
+    );
 }
 
 #[test]

@@ -1414,7 +1414,7 @@ mod tests {
         let logs = capture.rendered();
         let mut failures = Vec::new();
         for line in logs.lines() {
-            if line.contains("ground failed") || line.contains(r#"op="ground""#) {
+            if line.contains("ground failed") || line.contains(" kind=") {
                 failures.push(line);
             }
         }

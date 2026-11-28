@@ -598,7 +598,9 @@ async fn client_row_write_failure_keeps_tool_result() {
     let harness = DaemonHarness::spawn_with_oplog(cfg, logging).await;
     let xdg = tmp.path().join("xdg");
     write_minimal_config(&xdg);
-    let client_state = xdg.join("state-home").join("hallouminate");
+    let client_state = xdg
+        .join("state-home")
+        .join(hallouminate_config::channel::BUILD_CHANNEL.app_dir());
     let today = chrono::Utc::now().date_naive();
     let tomorrow = today.succ_opt().expect("tomorrow");
     for date in [today, tomorrow] {
@@ -757,7 +759,8 @@ async fn cli_ground_row(harness: &DaemonHarness, dir: &Path) -> OperationRecord 
         &state_home,
     )
     .await;
-    let rows = read_segment_rows(&state_home.join("hallouminate"));
+    let rows =
+        read_segment_rows(&state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir()));
     let [row] = rows.as_slice() else {
         panic!("one client row per CLI command: {rows:?}");
     };
@@ -818,7 +821,7 @@ async fn lifecycle_commands_write_client_rows_and_probe_writes_none() {
     let xdg = tmp.path().join("xdg");
     write_minimal_config(&xdg);
     let state_home = tmp.path().join("state-home");
-    let state = state_home.join("hallouminate");
+    let state = state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir());
     let first = oplog_harness(&tmp.path().join("first"), "").await;
     let second = oplog_harness(&tmp.path().join("second"), "").await;
 
@@ -856,7 +859,8 @@ async fn lifecycle_commands_without_daemon_write_unavailable_rows() {
         run_cli(&args, &socket, tmp.path(), &xdg, &state_home).await;
     }
 
-    let rows = read_segment_rows(&state_home.join("hallouminate"));
+    let rows =
+        read_segment_rows(&state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir()));
     assert_eq!(rows.len(), 2, "one client row per command: {rows:?}");
     for (row, (tool_name, op)) in rows
         .iter()
@@ -1009,7 +1013,11 @@ async fn acceptance_demonstration_joins_rows_on_request_id() {
     };
     assert!(text.contains("config-layering.md"), "no hit: {text}");
 
-    let (client, daemon_row) = joined_rows(&state_home.join("hallouminate"), &id).await;
+    let (client, daemon_row) = joined_rows(
+        &state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir()),
+        &id,
+    )
+    .await;
     assert_eq!(daemon_row.outcome, Outcome::Ok, "{daemon_row:?}");
     assert_present(
         &daemon_row,
@@ -1055,7 +1063,7 @@ async fn disabled_log_daemon_process_writes_no_row() {
     .await;
     daemon.stop(&repo, &xdg, &state_home).await;
 
-    let state = state_home.join("hallouminate");
+    let state = state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir());
     assert!(state.is_dir(), "the daemon ran with this state dir");
     let mut segments = Vec::new();
     for entry in std::fs::read_dir(&state).expect("read state dir") {
