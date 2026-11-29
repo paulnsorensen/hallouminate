@@ -2346,15 +2346,12 @@ async fn write_ancestor_index(root: &Path, dir: &Path) -> Result<Option<WrittenI
             .map(|path| WrittenIndex { path, bytes })
     })
     .await
-    .inspect_err(|e| {
-        tracing::error!(
-            target: "hallouminate::daemon",
-            path = %escape_controls(&index_path.to_string_lossy()),
-            error = %escape_controls(&e.to_string()),
-            "write_ancestor_index: index write task panicked",
-        );
-    })
-    .map_err(|e| format!("index write task panicked: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "index write task for {} panicked: {e}",
+            index_path.display()
+        )
+    })?;
     match written {
         Ok(written) => Ok(Some(written)),
         Err(WriteError { kind, source }) => Err(format!(

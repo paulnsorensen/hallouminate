@@ -150,7 +150,8 @@ impl DaemonClient {
         &self,
         req: DaemonRequest,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_inner(req, FailureLog::Quiet).await
+        let op = req.payload.op_name();
+        self.call_raw_inner(req, FailureLog::Quiet(op)).await
     }
 
     async fn call_raw_inner(
@@ -252,7 +253,8 @@ impl DaemonClient {
         req: DaemonRequest,
         timeout: Duration,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_with_timeout_inner(req, timeout, FailureLog::Quiet)
+        let op = req.payload.op_name();
+        self.call_raw_with_timeout_inner(req, timeout, FailureLog::Quiet(op))
             .await
     }
 
@@ -319,7 +321,7 @@ impl DaemonClient {
 #[derive(Clone, Copy)]
 enum FailureLog {
     Warn(&'static str),
-    Quiet,
+    Quiet(&'static str),
 }
 
 fn warn_socket_failure(
@@ -347,8 +349,9 @@ fn log_decode_failure(failure_log: FailureLog, error: &serde_json::Error, messag
             column = error.column(),
             "{message}",
         ),
-        FailureLog::Quiet => tracing::debug!(
+        FailureLog::Quiet(op) => tracing::debug!(
             target: "hallouminate::client",
+            op,
             category = ?error.classify(),
             line = error.line(),
             column = error.column(),
@@ -731,6 +734,43 @@ mod tests {
         assert!(logs.contains(r#"op="read_markdown""#), "{logs}");
         assert!(logs.contains("kind=Internal"), "{logs}");
         assert!(!logs.contains(message), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn logging_quiet_malformed_reply_names_op_at_debug_without_reply_text() {
+        let marker = "private-quiet-reply-7a41";
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("quiet.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _addr) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(read_half)
+                .read_line(&mut request)
+                .await
+                .expect("read request");
+            write_half
+                .write_all(format!("{{\"status\":{marker}}}\n").as_bytes())
+                .await
+                .expect("write response");
+        });
+        let (capture, _guard) = crate::test_support::RenderedLogs::install("hallouminate=debug");
+        let client = DaemonClient { socket };
+        client
+            .call_raw_quiet(DaemonRequest {
+                cwd: tmp.path().to_path_buf(),
+                payload: DaemonRequestPayload::Ping,
+            })
+            .await
+            .expect_err("a malformed reply must fail");
+        server.await.expect("reply server");
+        let logs = capture.rendered();
+        assert!(!logs.contains(marker), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains(" DEBUG "), "{logs}");
+        assert!(logs.contains(r#"op="ping""#), "{logs}");
+        assert!(logs.contains("category=Syntax"), "{logs}");
     }
 
     #[tokio::test]
