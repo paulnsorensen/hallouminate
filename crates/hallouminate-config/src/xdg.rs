@@ -45,12 +45,14 @@ mod tests {
 
     #[test]
     fn state_dir_ends_with_the_channel_app_dir() {
+        let dir = state_dir();
         assert_eq!(
-            state_dir().file_name(),
+            dir.file_name(),
             Some(std::ffi::OsStr::new(
                 crate::channel::BUILD_CHANNEL.app_dir()
             ))
         );
+        assert!(dir.is_absolute(), "state dir must be absolute: {dir:?}");
     }
 
     #[test]

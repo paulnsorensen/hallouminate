@@ -108,7 +108,7 @@ pub fn init(
     role: LogRole,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<LogGuard> {
-    install(&state_dir(), role, std::process::id(), config)
+    install(&hallouminate_config::xdg::state_dir(), role, std::process::id(), config)
 }
 
 fn install(
@@ -1017,10 +1017,6 @@ fn reap_legacy_dated_log(entry: std::fs::DirEntry) -> std::io::Result<()> {
     remove_log_file(&entry.path())
 }
 
-fn state_dir() -> PathBuf {
-    hallouminate_config::xdg::state_dir()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,16 +1250,6 @@ mod tests {
             config.max_file_bytes
         );
         Ok(())
-    }
-
-    #[test]
-    fn state_dir_ends_under_hallouminate_subdir() {
-        let dir = state_dir();
-        assert!(
-            dir.ends_with(hallouminate_config::channel::BUILD_CHANNEL.app_dir()),
-            "state dir must terminate in the channel app subdir: {dir:?}"
-        );
-        assert!(dir.is_absolute(), "state dir must be absolute: {dir:?}");
     }
 
     #[test]
