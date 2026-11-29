@@ -4126,7 +4126,6 @@ async fn daemon_read_markdown_citation_miss_preserves_path_protections() {
     assert!(!message.contains("private-content-sentinel"), "{message}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -4136,9 +4135,16 @@ async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_o
     std::fs::create_dir_all(&root_b).expect("mkdir b");
     std::fs::write(root_b.join("notes.md"), "private-content-sentinel").expect("seed notes");
     std::fs::write(root_b.join("blocked.md"), "private-content-sentinel").expect("seed blocked");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(root_b.join("blocked.md"), root_a.join("blocked.md"))
         .expect("symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(root_b.join("blocked.md"), root_a.join("blocked.md"))
+        .expect("symlink");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&root_b, root_a.join("linked")).expect("symlink directory");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&root_b, root_a.join("linked")).expect("symlink directory");
     let mut cfg = cfg_two_root_corpus(&tmp.path().join("ground"), &root_a, &root_b);
     cfg.corpora[0].name = "wiki".into();
     let harness = DaemonHarness::spawn(cfg).await;
