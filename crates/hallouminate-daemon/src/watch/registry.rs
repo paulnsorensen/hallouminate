@@ -1485,7 +1485,7 @@ impl WatchRegistry {
         false
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn retired_runtime_count(&self) -> usize {
         self.retired_runtime.load(Ordering::SeqCst)
     }
