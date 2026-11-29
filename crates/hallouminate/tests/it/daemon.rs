@@ -5406,9 +5406,24 @@ fn file_identity(path: &Path) -> (u64, u64) {
 
 #[cfg(windows)]
 fn file_identity(path: &Path) -> (u64, u64) {
-    let file = std::fs::File::open(path).expect("open file");
-    let information = winapi_util::file::information(&file).expect("file information");
+    let handle = winapi_util::Handle::from_path_any(path).expect("open file or directory");
+    let information = winapi_util::file::information(&handle).expect("file information");
     (information.volume_serial_number(), information.file_index())
+}
+
+fn set_directory_modified(path: &Path, modified: std::time::SystemTime) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)?.set_modified(modified)
 }
 
 #[cfg(unix)]
@@ -5695,8 +5710,6 @@ async fn kill_migration_boot(ground: &Path, stop_at: &str) {
 }
 
 async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -5716,7 +5729,7 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
     kill_migration_boot(&ground, stop_at).await;
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
     assert_eq!(read_schema_version(&backup), stale);
     match stop_at {
         "publication" => assert!(
@@ -5733,22 +5746,15 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
 
     if interrupt_twice {
         let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
-        std::fs::File::open(&backup)
-            .expect("backup for age test")
-            .set_modified(aged)
-            .expect("age backup before interrupted restart");
+        set_directory_modified(&backup, aged).expect("age backup before interrupted restart");
         kill_migration_boot(&ground, "first_corpus").await;
         assert_eq!(
-            std::fs::metadata(&backup)
-                .expect("backup after second kill")
-                .ino(),
-            inode,
+            file_identity(&backup),
+            identity,
             "interrupted recovery must not move the backup again"
         );
         assert_eq!(read_schema_version(&backup), stale);
-        std::fs::File::open(&backup)
-            .expect("backup for completed recovery")
-            .set_modified(std::time::SystemTime::now())
+        set_directory_modified(&backup, std::time::SystemTime::now())
             .expect("renew backup age after incomplete restart");
     }
 
@@ -5769,7 +5775,7 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
     });
     let hit = signals.hits.get(chunk_id).expect("later Markdown hit");
     assert!(
-        hit.file_ref.ends_with("/later.md"),
+        Path::new(&hit.file_ref).ends_with("later.md"),
         "wrong result: {}",
         hit.file_ref
     );
@@ -5780,10 +5786,8 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
         Some("Later")
     );
     assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after recovery")
-            .ino(),
-        inode,
+        file_identity(&backup),
+        identity,
         "successful recovery must not publish the backup twice"
     );
 }
@@ -5985,8 +5989,6 @@ async fn stale_rebuild_overwrites_prior_backup() {
 
 #[tokio::test]
 async fn stale_rebuild_refuses_working_directory_without_moving_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -5997,13 +5999,13 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
     std::fs::write(&unrelated, "keep").expect("unrelated data");
     let lock = ground.join("store.lock");
     std::fs::write(&lock, "").expect("legacy lock");
-    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let identity = file_identity(&lock);
     let config = tmp.path().join("config.toml");
     std::fs::write(
         &config,
         format!(
-            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\n\n[storage]\nground_dir = \".\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-            corpus.display()
+            "[[corpus]]\nname = \"docs\"\npaths = [{}]\n\n[storage]\nground_dir = \".\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            toml_path(&corpus)
         ),
     )
     .expect("config");
@@ -6032,10 +6034,7 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         std::fs::read_to_string(&unrelated).expect("unrelated data"),
         "keep"
     );
-    assert_eq!(
-        std::fs::metadata(&lock).expect("lock metadata").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock), identity);
     assert!(
         !ground
             .with_file_name(format!("ground.bak-v{stale}"))
@@ -6045,8 +6044,6 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
 
 #[tokio::test]
 async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -6061,8 +6058,8 @@ async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
         std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
     }
     let identity = |path: &std::path::Path| {
-        let metadata = std::fs::metadata(path).expect("identity");
-        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+        let (dev, ino) = file_identity(path);
+        format!("{{\"dev\":{dev},\"ino\":{ino}}}")
     };
     std::fs::write(
         ground.join(".migration-published"),
@@ -6912,8 +6909,6 @@ model = "BAAI/bge-small-en-v1.5"
 
 #[tokio::test]
 async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_content() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -6926,7 +6921,7 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
     kill_migration_boot(&ground, "file_map").await;
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
     let mut cfg = interrupted_boot_config(&ground, &first, &tmp.path().join("later"));
     cfg.corpora.truncate(1);
     cfg.daemon.maintenance_interval_secs = 0;
@@ -6943,7 +6938,7 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
     assert_eq!(interrupted.count_rows().await.expect("content rows"), 1);
     let mapped = interrupted.list_files(&key).await.expect("file mapping");
     assert_eq!(mapped.len(), 1);
-    assert!(mapped[0].file_ref.ends_with("/first.md"));
+    assert!(Path::new(&mapped[0].file_ref).ends_with("first.md"));
     assert!(
         interrupted
             .retrieve_signals(&key, "first-unique-needle", 10)
@@ -6978,25 +6973,18 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
         .first()
         .expect("FTS hit after unchanged recovery");
     let hit = signals.hits.get(chunk_id).expect("mapped Markdown hit");
-    assert!(hit.file_ref.ends_with("/first.md"));
+    assert!(Path::new(&hit.file_ref).ends_with("first.md"));
     assert_eq!(
         hit.structure
             .as_ref()
             .and_then(|structure| structure.title.as_deref()),
         Some("First")
     );
-    assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after recovery")
-            .ino(),
-        inode
-    );
+    assert_eq!(file_identity(&backup), identity);
 }
 
 #[tokio::test]
 async fn interrupted_empty_boot_recovers_without_search_indexes() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -7005,7 +6993,7 @@ async fn interrupted_empty_boot_recovers_without_search_indexes() {
     write_stale_meta(&ground, stale);
     kill_migration_boot(&ground, "publication").await;
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
 
     let mut cfg = cfg_with_corpus(&ground, &first);
     cfg.daemon.maintenance_interval_secs = 0;
@@ -7024,13 +7012,11 @@ async fn interrupted_empty_boot_recovers_without_search_indexes() {
             .is_empty()
     );
     assert!(!ground.join(".migration-rebuild").exists());
-    assert_eq!(std::fs::metadata(&backup).expect("backup").ino(), inode);
+    assert_eq!(file_identity(&backup), identity);
 }
 
 #[tokio::test]
 async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -7043,11 +7029,9 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
     let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
-    std::fs::File::open(&backup)
-        .expect("backup for age test")
-        .set_modified(aged)
-        .expect("age backup before failed recovery");
+    set_directory_modified(&backup, aged).expect("age backup before failed recovery");
     let backup_metadata = std::fs::metadata(&backup).expect("published backup");
+    let identity = file_identity(&backup);
     let pending = ground.join(".migration-rebuild");
     let receipt = std::fs::read(&pending).expect("pending receipt");
     let collision = ground.join("chunks.lance/_indices");
@@ -7067,15 +7051,13 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
     );
     assert_eq!(std::fs::read(&pending).expect("pending receipt"), receipt);
     let retained = std::fs::metadata(&backup).expect("retained backup");
-    assert_eq!(retained.ino(), backup_metadata.ino());
+    assert_eq!(file_identity(&backup), identity);
     assert_eq!(
         retained.modified().expect("retained age"),
         backup_metadata.modified().expect("initial age")
     );
     assert_eq!(read_schema_version(&backup), stale);
-    std::fs::File::open(&backup)
-        .expect("backup for completed recovery")
-        .set_modified(std::time::SystemTime::now())
+    set_directory_modified(&backup, std::time::SystemTime::now())
         .expect("renew backup age before retry");
 
     let state = DaemonState::open(cfg, None)
@@ -7088,10 +7070,5 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
         .await
         .expect("ranked retrieval after retry");
     assert!(!signals.fts.is_empty(), "retry must restore FTS");
-    assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after retry")
-            .ino(),
-        backup_metadata.ino()
-    );
+    assert_eq!(file_identity(&backup), identity);
 }
