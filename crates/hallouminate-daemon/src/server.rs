@@ -121,7 +121,7 @@ async fn serve_with_config(
     }
     prepare_socket_dir(socket_path).await?;
     let lock_path = lock_path_for(socket_path);
-    let lock = match acquire_single_instance(&lock_path)? {
+    let lock = match acquire_single_instance_with_grace(&lock_path).await? {
         InstanceLock::Acquired(lock) => lock,
         InstanceLock::HeldByAnother => {
             tracing::info!(
@@ -977,6 +977,22 @@ pub(super) enum InstanceLock {
     HeldByAnother,
 }
 
+/// Retries a held lock briefly, so a short probe of the lock by `stop`
+/// never makes a freshly spawned daemon exit before the lock frees.
+async fn acquire_single_instance_with_grace(lock_path: &Path) -> anyhow::Result<InstanceLock> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match acquire_single_instance(lock_path)? {
+            InstanceLock::HeldByAnother if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            outcome @ (InstanceLock::Acquired(_) | InstanceLock::HeldByAnother) => {
+                return Ok(outcome);
+            }
+        }
+    }
+}
+
 /// Take a non-blocking advisory lock on the lockfile next to the socket.
 /// The acquired file holds the lock; closing the fd releases it (POSIX). A
 /// second daemon on the same socket sees `EWOULDBLOCK` and gets
@@ -1414,7 +1430,8 @@ mod tests {
         let logs = capture.rendered();
         let mut failures = Vec::new();
         for line in logs.lines() {
-            if line.contains("ground failed") || line.contains(" kind=") {
+            if line.contains(" ERROR ") || line.contains("ground failed") || line.contains(" kind=")
+            {
                 failures.push(line);
             }
         }

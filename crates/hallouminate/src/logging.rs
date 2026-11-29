@@ -59,8 +59,9 @@ const LEGACY_FAMILY: &str = "hallouminate";
 const PID_FAMILY_PREFIXES: [&str; 3] = ["daemon-", "serve-", "cli-"];
 const LOCK_ATTEMPTS: u32 = 50;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
-const CLI_FAMILY_PREFIX: &str = "cli-";
-const MAX_CLI_FAMILIES: usize = 32;
+const MAX_DEAD_FAMILIES: usize = 32;
+const RETENTION_WAIT_ATTEMPTS: u32 = 100;
+const LEGACY_ACTIVE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const OPEN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const RETENTION_LOCK: &str = ".log-retention";
 
@@ -109,7 +110,12 @@ pub fn init(
     role: LogRole,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<LogGuard> {
-    install(&state_dir(), role, std::process::id(), config)
+    install(
+        &hallouminate_config::xdg::state_dir(),
+        role,
+        std::process::id(),
+        config,
+    )
 }
 
 fn install(
@@ -185,6 +191,8 @@ fn log_writer(
         pid,
         config: *config,
         slot: Arc::clone(&slot),
+        stderr: StderrFallback::new(config.max_file_bytes),
+        reported_oversize: false,
     };
     // Stay lossy so a full log buffer does not block a tokio worker.
     // WorkerGuard attempts a bounded flush when LogGuard drops.
@@ -273,6 +281,30 @@ fn parse_log_name(name: &str) -> Option<(LogFamily, LogFileKind)> {
     Some((family, LogFileKind::Archive(index)))
 }
 
+impl LogFileKind {
+    fn is_archive(self) -> bool {
+        match self {
+            Self::Active => false,
+            Self::Archive(_) => true,
+        }
+    }
+
+    /// Orders one family's files oldest first: archives by index, then the active file.
+    fn age_rank(self) -> (u8, u64) {
+        match self {
+            Self::Archive(index) => (0, index),
+            Self::Active => (1, 0),
+        }
+    }
+}
+
+/// A log file name found in the directory, before any metadata read.
+struct LogName {
+    path: PathBuf,
+    family: LogFamily,
+    kind: LogFileKind,
+}
+
 struct LogFile {
     path: PathBuf,
     family: LogFamily,
@@ -281,27 +313,51 @@ struct LogFile {
     modified: SystemTime,
 }
 
-fn list_log_files(dir: &Path) -> io::Result<Vec<LogFile>> {
-    list_log_files_with(dir, |_| {})
+/// The log and lock file names of one directory, read in one pass.
+struct Scan {
+    logs: Vec<LogName>,
+    locks: Vec<LogFamily>,
 }
 
-fn list_log_files_with(
-    dir: &Path,
-    mut before_stat: impl FnMut(&LogFamily),
-) -> io::Result<Vec<LogFile>> {
-    let mut files = Vec::new();
+fn scan_dir(dir: &Path) -> io::Result<Scan> {
+    let mut scan = Scan {
+        logs: Vec::new(),
+        locks: Vec::new(),
+    };
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
+        if let Some(stem) = name.strip_suffix(".log.lock") {
+            if let Some(family) = LogFamily::parse(stem) {
+                scan.locks.push(family);
+            }
+            continue;
+        }
         let Some((family, kind)) = parse_log_name(name) else {
             continue;
         };
-        before_stat(&family);
-        let path = entry.path();
-        let metadata = match std::fs::symlink_metadata(&path) {
+        scan.logs.push(LogName {
+            path: entry.path(),
+            family,
+            kind,
+        });
+    }
+    Ok(scan)
+}
+
+/// Read metadata for each name. `before_stat` runs ahead of each read so a
+/// caller can claim the family lock first.
+fn stat_logs(
+    names: &[LogName],
+    mut before_stat: impl FnMut(&LogFamily),
+) -> io::Result<Vec<LogFile>> {
+    let mut files = Vec::new();
+    for name in names {
+        before_stat(&name.family);
+        let metadata = match std::fs::symlink_metadata(&name.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -310,9 +366,9 @@ fn list_log_files_with(
             continue;
         }
         files.push(LogFile {
-            path,
-            family,
-            kind,
+            path: name.path.clone(),
+            family: name.family.clone(),
+            kind: name.kind,
             bytes: metadata.len(),
             modified: metadata.modified()?,
         });
@@ -331,12 +387,13 @@ fn owned_locks() -> MutexGuard<'static, BTreeSet<PathBuf>> {
 }
 
 /// Print the first logging problem of this process on stderr and stay silent
-/// about later ones.
+/// about later ones. A failed stderr write is ignored, so a logging problem
+/// never panics the caller or the background writer.
 fn report_once(context: &str, error: &io::Error) {
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!("hallouminate: {context}: {error}");
+    let _ = writeln!(io::stderr().lock(), "hallouminate: {context}: {error}");
 }
 
 fn keep_first(slot: &mut Option<io::Error>, error: io::Error) {
@@ -427,11 +484,6 @@ impl Drop for FamilyLock {
     }
 }
 
-enum Owner {
-    Claimed { _lock: FamilyLock },
-    Live,
-}
-
 fn remove_log_file(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -440,18 +492,35 @@ fn remove_log_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Take the retention lock, waiting a bounded time. Returns `false` when a
+/// stuck holder keeps it, so the caller skips its pass.
+fn lock_retention(file: &File) -> io::Result<bool> {
+    for _ in 0..RETENTION_WAIT_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 /// Delete log files oldest-first until all of them fit in
 /// `max_total_bytes - max_file_bytes`, which leaves room for one active file.
 /// Only files of `own`'s archives and of families whose lock can be claimed
-/// are deleted. Without `own` (startup), it also keeps only the newest
-/// `MAX_CLI_FAMILIES` dead `cli-*` families and removes orphan lock files.
+/// are deleted. Legacy `hallouminate.log*` files also need an idle legacy
+/// active file, because an old-version process writes them without a lock.
+/// Without `own` (startup), it also keeps only the newest `MAX_DEAD_FAMILIES`
+/// dead families per pid-family kind and removes orphan lock files.
+/// A pass claims no lock when the files already fit the budget.
 /// A failed removal does not stop the pass; the first error is returned.
 fn prune(
     dir: &Path,
     own: Option<&LogFamily>,
     config: &hallouminate_config::LoggingConfig,
 ) -> io::Result<()> {
-    if list_log_files(dir)?.is_empty() && list_lock_families(dir)?.is_empty() {
+    let scan = scan_dir(dir)?;
+    if scan.logs.is_empty() && scan.locks.is_empty() {
         return Ok(());
     }
     let retention = OpenOptions::new()
@@ -460,27 +529,63 @@ fn prune(
         .create(true)
         .truncate(false)
         .open(dir.join(RETENTION_LOCK))?;
-    retention.lock()?;
+    if !lock_retention(&retention)? {
+        return Ok(());
+    }
+    let scan = scan_dir(dir)?;
 
     let budget = config.max_total_bytes.saturating_sub(config.max_file_bytes);
-    let mut owners = BTreeMap::new();
-    let files = list_log_files_with(dir, |family| {
-        if own != Some(family) {
-            claim_owner(dir, family, &mut owners);
+    let survey = stat_logs(&scan.logs, |_| {})?;
+    let mut total: u64 = 0;
+    let mut oversized = BTreeSet::new();
+    for file in &survey {
+        total = total.saturating_add(file.bytes);
+        if file.bytes > config.max_file_bytes && file.kind.is_archive() {
+            oversized.insert(file.family.clone());
         }
-    })?;
+    }
+    let over_cap = own.is_none() && has_excess_families(&survey);
+    let claim_all = total > budget || over_cap;
+    let mut owners = BTreeMap::new();
     let mut first_error = None;
+    let mut remaining = survey;
+    if claim_all || !oversized.is_empty() {
+        let claimed = scan_dir(dir)?;
+        let files = stat_logs(&claimed.logs, |family| {
+            if own != Some(family) && (claim_all || oversized.contains(family)) {
+                claim_owner(dir, family, &mut owners);
+            }
+        })?;
+        remaining = remove_excess(files, own, config, &owners, &mut first_error);
+    }
+    if own.is_none() {
+        prune_startup_extras(dir, &scan, &remaining, &mut owners, &mut first_error);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Remove oversized archives first, then eligible files oldest-first until the
+/// total fits the budget. Returns the files that remain.
+fn remove_excess(
+    files: Vec<LogFile>,
+    own: Option<&LogFamily>,
+    config: &hallouminate_config::LoggingConfig,
+    owners: &BTreeMap<LogFamily, Claim>,
+    first_error: &mut Option<io::Error>,
+) -> Vec<LogFile> {
+    let budget = config.max_total_bytes.saturating_sub(config.max_file_bytes);
+    let legacy = legacy_writer(&files);
     let mut eligible = Vec::new();
     for file in files {
-        let archive = match file.kind {
-            LogFileKind::Archive(_) => true,
-            LogFileKind::Active => false,
-        };
-        let oversized_archive =
-            file.bytes > config.max_file_bytes && archive && is_removable(own, &file, &owners);
+        let oversized_archive = file.bytes > config.max_file_bytes
+            && file.kind.is_archive()
+            && is_removable(own, &file, owners, legacy);
         if oversized_archive {
             if let Err(error) = remove_log_file(&file.path) {
-                keep_first(&mut first_error, error);
+                keep_first(first_error, error);
                 eligible.push(file);
             }
         } else {
@@ -494,40 +599,31 @@ fn prune(
     eligible.sort_by(|a, b| {
         a.modified
             .cmp(&b.modified)
-            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.family.cmp(&b.family))
+            .then_with(|| retention_rank(a).cmp(&retention_rank(b)))
     });
     let mut remaining = Vec::new();
     for file in eligible {
-        if total <= budget || !is_removable(own, &file, &owners) {
+        if total <= budget || !is_removable(own, &file, owners, legacy) {
             remaining.push(file);
             continue;
         }
         match remove_log_file(&file.path) {
             Ok(()) => total = total.saturating_sub(file.bytes),
             Err(error) => {
-                keep_first(&mut first_error, error);
+                keep_first(first_error, error);
                 remaining.push(file);
             }
         }
     }
-    if own.is_none() {
-        prune_startup_extras(dir, &remaining, &mut owners, &mut first_error)?;
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    remaining
 }
 
-fn prune_startup_extras(
-    dir: &Path,
-    remaining: &[LogFile],
-    owners: &mut BTreeMap<LogFamily, Owner>,
-    first_error: &mut Option<io::Error>,
-) -> io::Result<()> {
+/// Newest modification time of each family whose name starts with `prefix`.
+fn newest_by_family(files: &[LogFile], prefix: &str) -> BTreeMap<LogFamily, SystemTime> {
     let mut newest: BTreeMap<LogFamily, SystemTime> = BTreeMap::new();
-    for file in remaining {
-        if !file.family.0.starts_with(CLI_FAMILY_PREFIX) {
+    for file in files {
+        if !file.family.0.starts_with(prefix) {
             continue;
         }
         let modified = newest.entry(file.family.clone()).or_insert(file.modified);
@@ -535,51 +631,108 @@ fn prune_startup_extras(
             *modified = file.modified;
         }
     }
-    let mut dead = Vec::new();
-    for (family, modified) in newest {
-        if owner_is_dead(&family, owners) {
-            dead.push((modified, family));
-        }
-    }
-    dead.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, family) in dead.into_iter().skip(MAX_CLI_FAMILIES) {
-        for file in remaining {
-            if file.family != family {
-                continue;
-            }
-            if let Err(error) = remove_log_file(&file.path) {
-                keep_first(first_error, error);
-            }
-        }
-    }
-    for family in list_lock_families(dir)? {
-        claim_owner(dir, &family, owners);
-    }
-    Ok(())
+    newest
 }
 
-fn list_lock_families(dir: &Path) -> io::Result<Vec<LogFamily>> {
-    let mut families = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".log.lock") else {
-            continue;
-        };
-        if let Some(family) = LogFamily::parse(stem) {
-            families.push(family);
+fn has_excess_families(files: &[LogFile]) -> bool {
+    for prefix in PID_FAMILY_PREFIXES {
+        if newest_by_family(files, prefix).len() > MAX_DEAD_FAMILIES {
+            return true;
         }
     }
-    Ok(families)
+    false
+}
+
+fn prune_startup_extras(
+    dir: &Path,
+    scan: &Scan,
+    remaining: &[LogFile],
+    owners: &mut BTreeMap<LogFamily, Claim>,
+    first_error: &mut Option<io::Error>,
+) {
+    for prefix in PID_FAMILY_PREFIXES {
+        let newest = newest_by_family(remaining, prefix);
+        if newest.len() <= MAX_DEAD_FAMILIES {
+            continue;
+        }
+        let mut dead = Vec::new();
+        for (family, modified) in newest {
+            if owner_is_dead(&family, owners) {
+                dead.push((modified, family));
+            }
+        }
+        dead.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, family) in dead.into_iter().skip(MAX_DEAD_FAMILIES) {
+            for file in remaining {
+                if file.family != family {
+                    continue;
+                }
+                if let Err(error) = remove_log_file(&file.path) {
+                    keep_first(first_error, error);
+                }
+            }
+        }
+    }
+    release_orphan_locks(dir, scan, owners);
+}
+
+/// Claim every lock file. A claim that succeeds proves the owner is dead, and
+/// dropping the claim unlinks the orphan lock file when `prune` returns.
+fn release_orphan_locks(dir: &Path, scan: &Scan, owners: &mut BTreeMap<LogFamily, Claim>) {
+    for family in &scan.locks {
+        claim_owner(dir, family, owners);
+    }
+}
+
+/// Tie-break rank for files with the same modification time: lower ranks are
+/// removed first. The legacy `AppendCount` writer gave `.1` to the newest
+/// archive, so legacy archives rank by descending index.
+fn retention_rank(file: &LogFile) -> (u8, u64) {
+    let (tier, index) = file.kind.age_rank();
+    if file.family.0 == LEGACY_FAMILY {
+        return (tier, u64::MAX - index);
+    }
+    (tier, index)
+}
+
+/// Whether an old-version writer may still use the legacy family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyWriter {
+    /// No legacy active file exists, or it has been idle for
+    /// `LEGACY_ACTIVE_GRACE`.
+    Settled,
+    /// The legacy active file changed within `LEGACY_ACTIVE_GRACE`.
+    MaybeLive,
+}
+
+/// The old writer takes no lock and caches its archive names, so removing a
+/// legacy archive under it panics its next rotation. Its active file's idle
+/// time is the only signal that it has exited.
+fn legacy_writer(files: &[LogFile]) -> LegacyWriter {
+    for file in files {
+        let LogFileKind::Active = file.kind else {
+            continue;
+        };
+        if file.family.0 != LEGACY_FAMILY {
+            continue;
+        }
+        let idle = file
+            .modified
+            .elapsed()
+            .is_ok_and(|idle| idle >= LEGACY_ACTIVE_GRACE);
+        return match idle {
+            true => LegacyWriter::Settled,
+            false => LegacyWriter::MaybeLive,
+        };
+    }
+    LegacyWriter::Settled
 }
 
 fn is_removable(
     own: Option<&LogFamily>,
     file: &LogFile,
-    owners: &BTreeMap<LogFamily, Owner>,
+    owners: &BTreeMap<LogFamily, Claim>,
+    legacy: LegacyWriter,
 ) -> bool {
     if own == Some(&file.family) {
         return match file.kind {
@@ -587,25 +740,34 @@ fn is_removable(
             LogFileKind::Archive(_) => true,
         };
     }
-    owner_is_dead(&file.family, owners)
+    if !owner_is_dead(&file.family, owners) {
+        return false;
+    }
+    if file.family.0 == LEGACY_FAMILY {
+        return match legacy {
+            LegacyWriter::Settled => true,
+            LegacyWriter::MaybeLive => false,
+        };
+    }
+    true
 }
 
 /// Claim a lock before reading file metadata. Keep live families out of
 /// this pass and hold each claimed lock until all removals finish.
-fn claim_owner(dir: &Path, family: &LogFamily, owners: &mut BTreeMap<LogFamily, Owner>) {
+fn claim_owner(dir: &Path, family: &LogFamily, owners: &mut BTreeMap<LogFamily, Claim>) {
     if let Entry::Vacant(entry) = owners.entry(family.clone()) {
-        let owner = match FamilyLock::try_claim(dir, family) {
-            Ok(Claim::Acquired(lock)) => Owner::Claimed { _lock: lock },
-            Ok(Claim::Held) | Err(_) => Owner::Live,
+        let claim = match FamilyLock::try_claim(dir, family) {
+            Ok(claim) => claim,
+            Err(_) => Claim::Held,
         };
-        entry.insert(owner);
+        entry.insert(claim);
     }
 }
 
-fn owner_is_dead(family: &LogFamily, owners: &BTreeMap<LogFamily, Owner>) -> bool {
+fn owner_is_dead(family: &LogFamily, owners: &BTreeMap<LogFamily, Claim>) -> bool {
     match owners.get(family) {
-        Some(Owner::Claimed { _lock: _ }) => true,
-        Some(Owner::Live) | None => false,
+        Some(Claim::Acquired(_)) => true,
+        Some(Claim::Held) | None => false,
     }
 }
 
@@ -623,9 +785,43 @@ fn lock_slot(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
     }
 }
 
-fn write_stderr(buf: &[u8]) -> io::Result<usize> {
-    io::stderr().write_all(buf)?;
-    Ok(buf.len())
+/// Copies records to stderr while the log file is unavailable. The copy stops
+/// at a byte budget for the life of the process.
+struct StderrFallback {
+    remaining: u64,
+    exhausted: bool,
+}
+
+impl StderrFallback {
+    fn new(budget: u64) -> Self {
+        Self {
+            remaining: budget,
+            exhausted: false,
+        }
+    }
+
+    fn admit(&mut self, len: usize) -> bool {
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        if len <= self.remaining {
+            self.remaining = self.remaining.saturating_sub(len);
+            return true;
+        }
+        if !self.exhausted {
+            self.exhausted = true;
+            report_once(
+                "copy log records to stderr",
+                &io::Error::other("stderr budget spent; dropping further records"),
+            );
+        }
+        false
+    }
+
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.admit(buf.len()) {
+            io::stderr().write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
 }
 
 struct LogSink {
@@ -634,18 +830,31 @@ struct LogSink {
     pid: u32,
     config: hallouminate_config::LoggingConfig,
     slot: Arc<Mutex<Slot>>,
+    stderr: StderrFallback,
+    reported_oversize: bool,
 }
 
 impl Write for LogSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > self.config.max_file_bytes {
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if len > self.config.max_file_bytes {
+            if !self.reported_oversize {
+                self.reported_oversize = true;
+                report_once(
+                    "drop oversized log record",
+                    &io::Error::other(format!(
+                        "{len} bytes exceeds the {} byte file limit",
+                        self.config.max_file_bytes
+                    )),
+                );
+            }
             return Ok(buf.len());
         }
         let mut slot = lock_slot(&self.slot);
         match *slot {
             Slot::Failed { retry_at } if Instant::now() < retry_at => {
                 drop(slot);
-                return write_stderr(buf);
+                return self.stderr.write(buf);
             }
             Slot::Failed { retry_at: _ } => *slot = Slot::Unopened,
             Slot::Unopened | Slot::Open(_) | Slot::Closed => {}
@@ -659,7 +868,7 @@ impl Write for LogSink {
                     };
                     drop(slot);
                     report_once("open log file", &error);
-                    return write_stderr(buf);
+                    return self.stderr.write(buf);
                 }
             },
             Slot::Failed { retry_at: _ } | Slot::Open(_) | Slot::Closed => {}
@@ -678,7 +887,7 @@ impl Write for LogSink {
             };
             drop(slot);
             report_once("write log file", &error);
-            return write_stderr(buf);
+            return self.stderr.write(buf);
         }
         Ok(buf.len())
     }
@@ -703,12 +912,12 @@ struct ActiveLog {
 
 fn next_archive_index(dir: &Path, family: &LogFamily) -> io::Result<u64> {
     let mut next = 1;
-    for existing in list_log_files(dir)? {
-        let LogFile {
+    for name in scan_dir(dir)?.logs {
+        let LogName {
             family: existing_family,
             kind,
             ..
-        } = existing;
+        } = name;
         let LogFileKind::Archive(index) = kind else {
             continue;
         };
@@ -866,15 +1075,7 @@ fn reap_legacy_dated_log(entry: std::fs::DirEntry) -> std::io::Result<()> {
     if date.len() != 10 || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
         return Ok(());
     }
-    match std::fs::remove_file(entry.path()) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn state_dir() -> PathBuf {
-    hallouminate_config::xdg::state_dir()
+    remove_log_file(&entry.path())
 }
 
 #[cfg(test)]
@@ -903,13 +1104,12 @@ mod tests {
     fn family_lines(dir: &Path, family: &str) -> anyhow::Result<(usize, Vec<String>)> {
         let mut archives = BTreeMap::new();
         let mut active = None;
-        for file in list_log_files(dir)? {
-            let LogFile {
+        for name in scan_dir(dir)?.logs {
+            let LogName {
                 path,
                 family: LogFamily(name),
                 kind,
-                ..
-            } = file;
+            } = name;
             if name != family {
                 continue;
             }
@@ -1087,7 +1287,8 @@ mod tests {
         let path = dir.path().join("cli-1.log");
         std::fs::write(&path, b"old")?;
         let mut owners = BTreeMap::new();
-        let files = list_log_files_with(dir.path(), |family| {
+        let scan = scan_dir(dir.path())?;
+        let files = stat_logs(&scan.logs, |family| {
             claim_owner(dir.path(), family, &mut owners);
             assert!(owner_is_dead(family, &owners));
             std::fs::write(&path, b"replacement").expect("write replacement log");
@@ -1118,16 +1319,6 @@ mod tests {
             config.max_file_bytes
         );
         Ok(())
-    }
-
-    #[test]
-    fn state_dir_ends_under_hallouminate_subdir() {
-        let dir = state_dir();
-        assert!(
-            dir.ends_with(hallouminate_config::channel::BUILD_CHANNEL.app_dir()),
-            "state dir must terminate in the channel app subdir: {dir:?}"
-        );
-        assert!(dir.is_absolute(), "state dir must be absolute: {dir:?}");
     }
 
     #[test]
@@ -1261,6 +1452,7 @@ mod tests {
     }
 
     const CHILD_MODE_VAR: &str = "HALLOUMINATE_LOG_TEST_CHILD";
+    const PANIC_PAYLOAD: &str = "panic-probe-payload-7c1e";
     const CHILD_DIR_VAR: &str = "HALLOUMINATE_LOG_TEST_DIR";
     const CHILD_LINES: usize = 150;
     const HELD_FAMILY: &str = "serve-7";
@@ -1344,6 +1536,41 @@ mod tests {
                 prune(&dir, None, &config)?;
                 Ok(())
             }
+            "unopenable" => {
+                std::fs::create_dir(dir.join(format!("cli-{}.log", std::process::id())))?;
+                let config = LoggingConfig {
+                    max_file_bytes: 512,
+                    max_total_bytes: 4096,
+                    ..LoggingConfig::default()
+                };
+                let (writer, guard) = log_writer(&dir, LogRole::Cli, std::process::id(), &config)?;
+                let mut writer = writer.make_writer();
+                for _ in 0..200 {
+                    writer.write_all(format!("{}\n", "y".repeat(99)).as_bytes())?;
+                }
+                drop(writer);
+                drop(guard);
+                Ok(())
+            }
+            "report" => {
+                report_once("probe notice", &io::Error::other("probe error"));
+                Ok(())
+            }
+            "panic" => {
+                let config = LoggingConfig {
+                    max_file_bytes: 1 << 20,
+                    max_total_bytes: 4 << 20,
+                    ..LoggingConfig::default()
+                };
+                let guard = install(&dir, LogRole::Cli, std::process::id(), &config)?;
+                let joined = std::thread::Builder::new()
+                    .name("panic-probe".to_owned())
+                    .spawn(|| panic!("{PANIC_PAYLOAD}"))?
+                    .join();
+                anyhow::ensure!(joined.is_err(), "probe thread must panic");
+                drop(guard);
+                Ok(())
+            }
             other => anyhow::bail!("unknown child mode {other}"),
         }
     }
@@ -1406,6 +1633,11 @@ mod tests {
             captured < 4096,
             "oversized payload filled stderr: {captured} bytes"
         );
+        let notice = std::fs::read_to_string(&stderr)?;
+        assert!(
+            notice.contains("oversized log record"),
+            "dropped record left no notice: {notice:?}"
+        );
         let log = std::fs::read_to_string(dir.path().join("daemon.log"))?;
         assert!(log.contains("valid-marker"), "valid event was not logged");
         assert!(
@@ -1428,6 +1660,49 @@ mod tests {
             "failed-write child did not shut down cleanly"
         );
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notice_on_failing_stderr_does_not_panic() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = child_command("report", dir.path())?
+            .stdout(std::process::Stdio::null())
+            .stderr(File::options().write(true).open("/dev/full")?)
+            .spawn()?;
+        assert!(
+            wait_child(&mut child)?.success(),
+            "a stderr write failure must not panic the notice"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unopenable_log_copies_only_a_bounded_amount_to_stderr() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stderr = dir.path().join("stderr-capture");
+        let mut child = child_command("unopenable", dir.path())?
+            .stdout(std::process::Stdio::null())
+            .stderr(File::create(&stderr)?)
+            .spawn()?;
+        assert!(wait_child(&mut child)?.success(), "unopenable child failed");
+        let captured = std::fs::read_to_string(&stderr)?;
+        assert!(captured.contains("yyyy"), "no record reached stderr");
+        assert!(
+            captured.len() < 1024,
+            "stderr fallback ignored its budget: {} bytes",
+            captured.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stderr_fallback_admits_records_only_within_its_budget() {
+        let mut fallback = StderrFallback::new(10);
+        assert!(fallback.admit(6));
+        assert!(!fallback.admit(6));
+        assert!(fallback.admit(4));
+        assert!(!fallback.admit(1));
     }
 
     #[test]
@@ -1619,7 +1894,7 @@ mod tests {
     #[test]
     fn startup_keeps_only_the_newest_dead_cli_families() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let total = MAX_CLI_FAMILIES + 8;
+        let total = MAX_DEAD_FAMILIES + 8;
         for index in 0..total {
             let path = dir.path().join(format!("cli-{}.log", index + 100));
             std::fs::write(&path, b"x")?;
@@ -1644,12 +1919,12 @@ mod tests {
             if exists {
                 kept += 1;
                 assert!(
-                    index >= total - MAX_CLI_FAMILIES,
+                    index >= total - MAX_DEAD_FAMILIES,
                     "old family {index} survived"
                 );
             }
         }
-        assert_eq!(kept, MAX_CLI_FAMILIES);
+        assert_eq!(kept, MAX_DEAD_FAMILIES);
         Ok(())
     }
 
@@ -1809,35 +2084,167 @@ mod tests {
     }
 
     #[test]
-    fn panic_after_init_is_recorded_in_the_log_file() -> anyhow::Result<()> {
-        const PAYLOAD: &str = "panic-probe-payload-7c1e";
+    fn equal_mtime_archives_are_removed_lowest_index_first() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
+        let older = dir.path().join("cli-1.log.9");
+        let newer = dir.path().join("cli-1.log.10");
+        for path in [&older, &newer] {
+            std::fs::write(path, [b'x'; 40])?;
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1))?;
+        }
         let config = LoggingConfig {
-            max_file_bytes: 1 << 20,
-            max_total_bytes: 4 << 20,
+            max_file_bytes: 64,
+            max_total_bytes: 104,
             ..LoggingConfig::default()
         };
+        prune(dir.path(), None, &config)?;
+        assert!(!older.exists(), "lower-index archive survived the tie");
+        assert!(newer.exists(), "higher-index archive was removed first");
+        Ok(())
+    }
 
-        let guard = install(dir.path(), LogRole::Cli, 4242, &config)?;
-        let joined = std::thread::Builder::new()
-            .name("panic-probe".to_owned())
-            .spawn(|| panic!("{PAYLOAD}"))?
-            .join();
-        assert!(joined.is_err(), "probe thread must panic");
-        drop(guard);
+    #[test]
+    fn recently_written_legacy_family_survives_pruning() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("hallouminate.log");
+        let archive = dir.path().join("hallouminate.log.1");
+        for path in [&active, &archive] {
+            std::fs::write(path, [b'x'; 100])?;
+        }
+        File::options()
+            .write(true)
+            .open(&archive)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1))?;
+        let config = LoggingConfig {
+            max_file_bytes: 100,
+            max_total_bytes: 150,
+            ..LoggingConfig::default()
+        };
+        prune(dir.path(), None, &config)?;
+        assert!(
+            archive.exists(),
+            "legacy archive was removed while its writer may still rotate it"
+        );
+        assert!(active.exists(), "live legacy active file was removed");
+        Ok(())
+    }
 
-        let log = std::fs::read_to_string(dir.path().join("cli-4242.log"))?;
+    #[test]
+    fn startup_keeps_only_the_newest_dead_serve_families() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let total = MAX_DEAD_FAMILIES + 8;
+        for index in 0..total {
+            let path = dir.path().join(format!("serve-{}.log", index + 100));
+            std::fs::write(&path, b"x")?;
+            let age = u64::try_from(index + 1)?;
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(age * 1000))?;
+        }
+        let config = LoggingConfig {
+            max_file_bytes: 1024,
+            max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
+        };
+        prune(dir.path(), None, &config)?;
+        let mut kept = 0;
+        for index in 0..total {
+            if dir
+                .path()
+                .join(format!("serve-{}.log", index + 100))
+                .exists()
+            {
+                kept += 1;
+                assert!(
+                    index >= total - MAX_DEAD_FAMILIES,
+                    "old family {index} survived"
+                );
+            }
+        }
+        assert_eq!(kept, MAX_DEAD_FAMILIES);
+        Ok(())
+    }
+
+    #[test]
+    fn stuck_retention_lock_skips_the_pass_instead_of_blocking() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("cli-1.log.1");
+        std::fs::write(&archive, [b'x'; 128])?;
+        let retention = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(RETENTION_LOCK))?;
+        retention.lock()?;
+        let config = LoggingConfig {
+            max_file_bytes: 64,
+            max_total_bytes: 1024,
+            ..LoggingConfig::default()
+        };
+        let started = Instant::now();
+        prune(dir.path(), None, &config)?;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(archive.exists(), "a skipped pass removed a file");
+        drop(retention);
+        Ok(())
+    }
+
+    #[test]
+    fn panic_after_init_is_recorded_in_the_log_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = child_command("panic", dir.path())?
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        assert!(wait_child(&mut child)?.success(), "panic child failed");
+
+        let log = std::fs::read_to_string(dir.path().join(format!("cli-{pid}.log")))?;
         assert!(
             log.contains("thread 'panic-probe' panicked at"),
             "panic line missing from log:\n{log}"
         );
         assert!(
-            log.contains(PAYLOAD),
+            log.contains(PANIC_PAYLOAD),
             "panic payload missing from log:\n{log}"
         );
         assert!(
             log.contains("hallouminate::panic"),
             "panic target missing:\n{log}"
+        );
+        Ok(())
+    }
+
+    fn write_aged(path: &Path, age: SystemTime) -> anyhow::Result<()> {
+        std::fs::write(path, [b'x'; 64])?;
+        File::options().write(true).open(path)?.set_modified(age)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ties_remove_the_older_archive_first() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tie = UNIX_EPOCH + Duration::from_secs(1);
+        write_aged(&dir.path().join("hallouminate.log.1"), tie)?;
+        write_aged(&dir.path().join("hallouminate.log.2"), tie)?;
+        let config = LoggingConfig {
+            max_file_bytes: 64,
+            max_total_bytes: 128,
+            ..LoggingConfig::default()
+        };
+        prune(dir.path(), None, &config)?;
+        assert!(
+            dir.path().join("hallouminate.log.1").exists(),
+            "the newest legacy archive was removed"
+        );
+        assert!(
+            !dir.path().join("hallouminate.log.2").exists(),
+            "the oldest legacy archive was kept"
         );
         Ok(())
     }

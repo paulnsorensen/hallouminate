@@ -265,21 +265,26 @@ thin clients that talk to it over a Unix domain socket.
 - **Process logs** — each process writes its own file in
   `$XDG_STATE_HOME/hallouminate/` (default `~/.local/state/hallouminate/`).
   Development builds use `hallouminate-dev` instead. The daemon writes
-  `daemon.log`. MCP servers write `serve-<pid>.log`, and CLI commands that log
-  write `cli-<pid>.log`. New process logs and bootstrap captures are owner-only
-  on Unix. They can contain sensitive diagnostics, including panic payloads.
-  Each file rotates at 10 MiB into numbered archives. Pruning targets 100 MiB
-  across all files and skips files held by other writers. Lowering the file
-  limit removes oversized removable archives; another live writer's files stay.
-  Oversized records are dropped without copying their payload to stderr.
-  Panics are logged with a backtrace. Configure
+  `daemon.log`, or `daemon-<pid>.log` when another process holds the
+  `daemon.log` lock. MCP servers write `serve-<pid>.log`, and CLI commands that
+  log write `cli-<pid>.log`. New process logs and bootstrap captures are
+  owner-only on Unix. They can contain sensitive diagnostics, including panic
+  payloads. Each file rotates at 10 MiB into numbered archives. Pruning targets
+  100 MiB across all files and skips files held by other writers. Lowering the
+  file limit removes oversized removable archives; another live writer's files
+  stay. Oversized records are dropped without copying their payload to stderr.
+  Panics are logged as `hallouminate::panic` events when the log filter admits
+  that target. The event has a stack backtrace only when `RUST_BACKTRACE=1` or
+  `RUST_LIB_BACKTRACE=1` is set. Configure
   `[logging].max_file_bytes` / `max_total_bytes`, or override them with
   `HALLOUMINATE_LOG_MAX_FILE_BYTES` / `HALLOUMINATE_LOG_MAX_TOTAL_BYTES`.
   `[watch].failure_reminder_secs` defaults to 60 seconds; override it with
   `HALLOUMINATE_WATCH_FAILURE_REMINDER_SECS` or set `0` to disable suppression.
 - **Operations log** — each operation appends JSON rows to
-  `$XDG_STATE_HOME/hallouminate/operations-YYYY-MM-DD.jsonl` (read with the glob
-  `operations-*.jsonl`). Schema and examples:
+  `operations-YYYY-MM-DD.jsonl` in the same state directory (read with the glob
+  `operations-*.jsonl`). Disable it with `[logging].operations = false`.
+  `[logging].operations_max_total_bytes` caps all segments (default 50 MiB).
+  Schema and examples:
   [Operations log](https://paulnsorensen.github.io/hallouminate/operations-log/).
 - **Windows** — the daemon model is Unix-only; see
   [#48](https://github.com/paulnsorensen/hallouminate/issues/48).

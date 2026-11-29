@@ -10,6 +10,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 
 - [architecture](architecture.md) — five-crate sliced-bread workspace (app, daemon, config, domain, adapters), dependency direction, entry points.
 - [blocking-inference-offload](blocking-inference-offload.md) — which CPU-bound daemon paths hop off tokio workers and which still run inline; coverage gaps (#217, #219).
+- [build-channel-paths](build-channel-paths.md) — how the `HALLOUMINATE_RELEASE_CHANNEL` marker splits release and dev builds into `hallouminate` and `hallouminate-dev` paths and sockets, what stays shared, and the release guard (#790).
 - [claim-provenance-marks](claim-provenance-marks.md) — inline `<!--claim:STATUS-->` marks parsed at index time, stored per chunk in Lance and surfaced in `ground`; how they differ from page-level frontmatter.
 - [code-aware-chunking](code-aware-chunking.md) — deferred/future-phase plan for tree-sitter source-code indexing (not shipped today).
 - [config-layering](config-layering.md) — XDG baseline plus repo-layer merge; how a single daemon serves many repos.
@@ -22,6 +23,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [operation-outcome-record-003](operation-outcome-record-003.md) — why every MCP tool response carries the `request_id` and no timing block.
 - [daemon-version-skew](daemon-version-skew.md) — how `serve` compares build identities with a running daemon: restart only an older one within a channel, restart on any mismatch across nightly and release (#744).
 - [daemon-canonical-identity-003](daemon-canonical-identity-003.md) — store-lock owner diagnostics: what the `store.lock` metadata names, and why a second advisory guard proves it is current.
+- [daemon-canonical-identity-004](daemon-canonical-identity-004.md) — why the default daemon socket is one per build channel, so a dev build never adopts or restarts the installed daemon (#790).
 - [debt-observed-test-isolation](debt-observed-test-isolation.md) — why the process-wide `debt::OBSERVED` static makes any Hard-recording test break concurrent maintenance-defer tests.
 - [design-rationale](design-rationale.md) — what hallouminate deliberately *is* and *isn't*, and why — the "why this design not that one" page.
 - [domain-model](domain-model.md) — the `search_text`, root-aware `CorpusKey`, and schema-v4 model that shipped in #290 (issue #288's design).

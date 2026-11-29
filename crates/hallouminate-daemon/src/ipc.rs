@@ -571,6 +571,34 @@ pub enum TripState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn op_name_matches_the_wire_tag_for_every_variant() {
+        let payloads = [
+            serde_json::json!({"op": "ping"}),
+            serde_json::json!({"op": "ground", "query": "q"}),
+            serde_json::json!({"op": "index"}),
+            serde_json::json!({"op": "list_corpora"}),
+            serde_json::json!({"op": "list_files"}),
+            serde_json::json!({"op": "list_tree"}),
+            serde_json::json!({"op": "add_markdown", "corpus": "c", "path": "p.md", "content": "x"}),
+            serde_json::json!({"op": "add_markdown_batch", "corpus": "c", "items": []}),
+            serde_json::json!({"op": "read_markdown", "path": "p.md"}),
+            serde_json::json!({"op": "delete_markdown", "corpus": "c", "path": "p.md"}),
+            serde_json::json!({"op": "backlinks", "path": "p.md"}),
+            serde_json::json!({"op": "corpus_stats"}),
+            serde_json::json!({"op": "status"}),
+            serde_json::json!({"op": "shutdown"}),
+        ];
+        for value in payloads {
+            let tag = value["op"].as_str().expect("op tag").to_owned();
+            let payload: DaemonRequestPayload =
+                serde_json::from_value(value).expect("payload parses");
+            assert_eq!(payload.op_name(), tag);
+            let round_trip = serde_json::to_value(&payload).expect("payload serializes");
+            assert_eq!(round_trip["op"], tag.as_str());
+        }
+    }
+
     /// A payload whose `Serialize` impl always fails, standing in for any
     /// domain type that errors mid-serialization (e.g. a map with non-string
     /// keys nested deep in a response).

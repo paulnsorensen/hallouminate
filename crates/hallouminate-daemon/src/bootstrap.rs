@@ -170,7 +170,14 @@ fn open_bootstrap_capture(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    // `mode` applies only at creation, so tighten a capture from an older install.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Caps `daemon-bootstrap.log` at `max_bytes` before the next append. Called
@@ -180,11 +187,22 @@ fn open_bootstrap_capture(path: &Path) -> std::io::Result<std::fs::File> {
 /// A missing file (first run) is not an error.
 fn truncate_log_if_oversized(path: &Path, max_bytes: u64) -> std::io::Result<()> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > max_bytes => std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map(|_| ()),
+        Ok(meta) if meta.len() > max_bytes => truncate_existing(path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Truncates `path` without creating it. A capture that an external rotation
+/// moved after the size check is not an error; `open_bootstrap_capture`
+/// creates its replacement.
+fn truncate_existing(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -321,6 +339,15 @@ fn skew_verdict(ours: &str, resp: &DaemonResponse) -> SkewVerdict {
 mod tests {
     use super::*;
 
+    #[test]
+    fn truncating_a_vanished_capture_is_not_an_error() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("daemon-bootstrap.log");
+        truncate_existing(&path)?;
+        assert!(!path.exists(), "truncation must not create the capture");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn new_bootstrap_capture_is_owner_only() -> std::io::Result<()> {
@@ -402,6 +429,54 @@ mod tests {
         );
         assert_eq!(theirs.as_deref(), Some(super::super::ipc::BUILD_IDENTITY));
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn running_daemon_probe_emits_no_client_warning_on_unusable_replies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let server = tokio::spawn(async move {
+            for reply in [Some("not json\n"), None] {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut line = String::new();
+                    tokio::io::BufReader::new(read_half)
+                        .read_line(&mut line)
+                        .await
+                        .expect("read request");
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(reply) = reply {
+                        write_half
+                            .write_all(reply.as_bytes())
+                            .await
+                            .expect("write reply");
+                    }
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..2 {
+            let (verdict, theirs) = running_daemon_verdict(&socket).await;
+            assert_eq!(verdict, SkewVerdict::Restart);
+            assert_eq!(theirs, None);
+        }
+        server.await.expect("server task");
+
+        let events = capture.events_for("hallouminate::client");
+        for event in &events {
+            assert!(
+                event.level > tracing::Level::INFO,
+                "the probe must not log at WARN or above: {event:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -95,13 +95,22 @@ per-directory lock serializes retention passes across processes. Live files of
 other processes can keep the total above the limit until those processes exit.
 Records larger than `max_file_bytes` are dropped without stderr payload output.
 Both limits must be nonzero and the total must be at least the per-file limit.
-New process logs and bootstrap captures are owner-only on Unix. Existing file
-permissions are not changed. Stored diagnostics can contain sensitive panic
-payloads.
+New process logs are owner-only on Unix. The daemon bootstrap capture is
+owner-only on Unix, and each spawn tightens an existing capture to that mode.
+Existing process log files keep their permissions. Stored diagnostics can
+contain sensitive panic payloads.
+The first logging problem of a process prints one notice on stderr. Startup
+pruning errors and dropped records share this limit, so an earlier pruning
+error suppresses a later dropped-record notice. If a process cannot open
+its log file, it copies records to stderr until it has copied
+`max_file_bytes`, then drops the rest.
 
 A panic in any thread is logged as an `ERROR` event with target
 `hallouminate::panic`. The event carries the thread name, location, payload,
-and a backtrace. The panic message also still goes to stderr.
+and a backtrace. The panic message also still goes to stderr. A log filter
+that excludes `hallouminate::panic` drops the file event. The backtrace has
+stack frames only when `RUST_BACKTRACE=1` or `RUST_LIB_BACKTRACE=1` is set.
+Enable both before you reproduce a failure.
 
 `HALLOUMINATE_LOG_MAX_FILE_BYTES` and
 `HALLOUMINATE_LOG_MAX_TOTAL_BYTES` override the baseline limits. Invalid values
@@ -111,8 +120,9 @@ stop startup and name the offending variable. Log filtering remains
 ### Operations log
 
 Each operation appends one JSON row to a daily segment file
-`$XDG_STATE_HOME/hallouminate/operations-YYYY-MM-DD.jsonl`, named by UTC date.
-Read the log with the glob `operations-*.jsonl`.
+`operations-YYYY-MM-DD.jsonl`, named by UTC date. The segments are in the same
+build channel state directory as the process logs. Read the log with the glob
+`operations-*.jsonl`. Operation rows never go into a process log file.
 
 ```toml
 [logging]

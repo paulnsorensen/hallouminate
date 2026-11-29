@@ -1510,15 +1510,23 @@ ground_dir = "{g}"
 async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(client) = connect_at(socket).await
-            && client
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let attempt = timeout(remaining, async {
+            let client = connect_at(socket).await.ok()?;
+            let DaemonResponse::Ok { result: _ } = client
                 .call_raw(DaemonRequest::new(
                     cwd.to_path_buf(),
                     DaemonRequestPayload::Ping,
                 ))
                 .await
-                .is_ok()
-        {
+                .ok()?
+            else {
+                return None;
+            };
+            Some(client)
+        })
+        .await;
+        if let Ok(Some(client)) = attempt {
             return client;
         }
         assert!(
@@ -1528,6 +1536,24 @@ async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Matches the daemon log family: `daemon.log[.N]` and `daemon-<pid>.log[.N]`.
+/// Excludes `daemon-bootstrap.log` and lock files.
+fn is_daemon_log_name(name: &str) -> bool {
+    let Some((stem, rest)) = name.split_once(".log") else {
+        return false;
+    };
+    let is_digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let stem_matches = match stem.strip_prefix("daemon-") {
+        Some(pid) => is_digits(pid),
+        None => stem == "daemon",
+    };
+    let rest_matches = match rest.strip_prefix('.') {
+        Some(index) => is_digits(index),
+        None => rest.is_empty(),
+    };
+    stem_matches && rest_matches
 }
 
 fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
@@ -1543,50 +1569,72 @@ fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
         let is_log = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("daemon.log"));
+            .is_some_and(is_daemon_log_name);
         if is_log {
             logs.push(path);
         }
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_lock_race_emits_no_client_failure_warning() {
-    const DAEMONS: usize = 4;
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let cwd = seed_cwd(tmp.path());
-    let socket = tmp.path().join("daemon.sock");
-    let state_home = tmp.path().join("state");
-    let config = tmp.path().join("config.toml");
+type RaceDaemons = tokio::task::JoinSet<std::io::Result<std::process::Output>>;
+
+/// Spawns `count` daemons that race for one socket and single-instance lock.
+fn spawn_race_daemons(
+    tmp: &Path,
+    cwd: &Path,
+    socket: &Path,
+    count: usize,
+    log_filter: Option<&str>,
+) -> RaceDaemons {
+    let config = tmp.join("config.toml");
     std::fs::write(
         &config,
         format!(
             "[embeddings]\nenabled = false\ncache_dir = {cache:?}\n\n[storage]\nground_dir = {ground:?}\n",
-            cache = tmp.path().join("cache").display().to_string(),
-            ground = tmp.path().join("ground").display().to_string(),
+            cache = tmp.join("cache").display().to_string(),
+            ground = tmp.join("ground").display().to_string(),
         ),
     )
     .expect("write config");
 
     let mut daemons = tokio::task::JoinSet::new();
-    for _ in 0..DAEMONS {
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+    for _ in 0..count {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"));
+        command
             .arg("daemon")
             .arg("--config")
             .arg(&config)
-            .current_dir(&cwd)
-            .env("HALLOUMINATE_SOCKET", &socket)
-            .env("HALLOUMINATE_LOG", "hallouminate=info")
-            .env("XDG_STATE_HOME", &state_home)
-            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .current_dir(cwd)
+            .env("HALLOUMINATE_SOCKET", socket)
+            .env("XDG_STATE_HOME", tmp.join("state"))
+            .env("XDG_CONFIG_HOME", tmp.join("xdg-config"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn daemon");
+            .kill_on_drop(true);
+        if let Some(filter) = log_filter {
+            command.env("HALLOUMINATE_LOG", filter);
+        }
+        let child = command.spawn().expect("spawn daemon");
         daemons.spawn(child.wait_with_output());
     }
+    daemons
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_lock_race_emits_no_daemon_warning_or_error() {
+    const DAEMONS: usize = 4;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = seed_cwd(tmp.path());
+    let socket = tmp.path().join("daemon.sock");
+    let state_home = tmp.path().join("state");
+    let mut daemons = spawn_race_daemons(
+        tmp.path(),
+        &cwd,
+        &socket,
+        DAEMONS,
+        Some("hallouminate=info"),
+    );
 
     for _ in 1..DAEMONS {
         let output = timeout(Duration::from_secs(60), daemons.join_next())
@@ -1628,15 +1676,19 @@ async fn lost_lock_race_emits_no_client_failure_warning() {
     for log in &logs {
         contents.push_str(&std::fs::read_to_string(log).expect("read daemon log"));
     }
+    let lost_race = contents
+        .lines()
+        .find(|line| line.contains("holds the single-instance lock"));
+    let Some(lost_race) = lost_race else {
+        panic!("a losing daemon must log the lost race, got: {contents}");
+    };
     assert!(
-        contents.contains("holds the single-instance lock"),
-        "a losing daemon must log the lost race at info level, got: {contents}"
+        lost_race.contains(" INFO "),
+        "a losing daemon must log the lost race at info level, got: {lost_race}"
     );
     for line in contents.lines() {
-        let client_warning = line.contains("WARN") && line.contains("hallouminate::client");
-        let daemon_error = line.contains("ERROR");
         assert!(
-            !client_warning && !daemon_error,
+            !line.contains("WARN") && !line.contains("ERROR"),
             "a lost lock race must emit no failure event, got: {line}"
         );
     }
@@ -1648,35 +1700,7 @@ async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = seed_cwd(tmp.path());
     let socket = tmp.path().join("daemon.sock");
-    let config = tmp.path().join("config.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[embeddings]\nenabled = false\ncache_dir = {cache:?}\n\n[storage]\nground_dir = {ground:?}\n",
-            cache = tmp.path().join("cache").display().to_string(),
-            ground = tmp.path().join("ground").display().to_string(),
-        ),
-    )
-    .expect("write config");
-
-    let mut daemons = tokio::task::JoinSet::new();
-    for _ in 0..DAEMONS {
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
-            .arg("daemon")
-            .arg("--config")
-            .arg(&config)
-            .current_dir(&cwd)
-            .env("HALLOUMINATE_SOCKET", &socket)
-            .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn daemon");
-        daemons.spawn(child.wait_with_output());
-    }
+    let mut daemons = spawn_race_daemons(tmp.path(), &cwd, &socket, DAEMONS, None);
 
     let mut losers = Vec::new();
     for _ in 1..DAEMONS {
@@ -1703,10 +1727,10 @@ async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
 
     let client = ping_until_ready(&socket, &cwd).await;
     let stopping = client
-        .call_raw(DaemonRequest::new(
-            cwd.clone(),
-            DaemonRequestPayload::Shutdown,
-        ))
+        .call_raw_with_timeout(
+            DaemonRequest::new(cwd.clone(), DaemonRequestPayload::Shutdown),
+            Duration::from_secs(60),
+        )
         .await
         .expect("shutdown transport ok");
     match stopping {
@@ -5562,10 +5586,8 @@ async fn migration_kill_child() {
     let Ok(ground) = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_GROUND") else {
         return;
     };
-    let stop_at = match std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT")
-        .expect("kill boundary")
-        .as_str()
-    {
+    let boundary = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT").expect("kill boundary");
+    let stop_at = match boundary.as_str() {
         "publication" => "moved stale ground store aside",
         "first_corpus" => "rebuild: reindexed",
         "file_map" => "file map committed before search indexes",
@@ -5574,7 +5596,7 @@ async fn migration_kill_child() {
     let ground = PathBuf::from(ground);
     let parent = ground.parent().expect("ground parent");
     let mut cfg = interrupted_boot_config(&ground, &parent.join("first"), &parent.join("later"));
-    if stop_at == "file_map" {
+    if boundary == "file_map" {
         cfg.corpora.truncate(1);
     }
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5948,6 +5970,11 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         .expect("daemon must refuse promptly")
         .expect("daemon output");
     assert!(!output.status.success(), "daemon must refuse cwd store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to move daemon working directory or ancestor"),
+        "daemon must name the cwd refusal, got: {stderr}"
+    );
     assert_eq!(read_schema_version(&ground), stale);
     assert_eq!(
         std::fs::read_to_string(&unrelated).expect("unrelated data"),
@@ -5962,6 +5989,51 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
             .with_file_name(format!("ground.bak-v{stale}"))
             .exists()
     );
+}
+
+#[tokio::test]
+async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
+    let stage = ground.join(".migration-stage");
+    let next = stage.join("next");
+    std::fs::create_dir_all(&next).expect("staged next");
+    for name in ["chunks.lance", "meta.toml"] {
+        std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
+    }
+    let identity = |path: &std::path::Path| {
+        let metadata = std::fs::metadata(path).expect("identity");
+        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+    };
+    std::fs::write(
+        ground.join(".migration-published"),
+        format!(
+            "{{\"version\":{stale},\"stage\":{},\"next\":{},\"previous\":null}}",
+            identity(&stage),
+            identity(&next)
+        ),
+    )
+    .expect("proof");
+
+    DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
+        .await
+        .expect("an interrupted migration must roll back and reopen");
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    assert!(
+        backup.join("chunks.lance").is_dir(),
+        "restored data moves to the backup"
+    );
+    assert_eq!(read_schema_version(&backup), stale);
+    assert!(!stage.exists());
+    assert!(!ground.join(".migration-published").exists());
 }
 
 #[tokio::test]

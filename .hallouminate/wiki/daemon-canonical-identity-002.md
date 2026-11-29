@@ -1,6 +1,6 @@
 # Central daemon discovery and migration
 
-<certain> Every default client and lifecycle entry point resolves the one canonical socket through `daemon_socket_path`. **Shipped in PR #320**; the one-release legacy XDG probe was removed by issue #323.[^2]
+<certain> Every default client and lifecycle entry point resolves the one canonical socket through `daemon_socket_path`. **Shipped in PR #320**; the one-release legacy XDG probe was removed by issue #323.[^2] Since PR #790, "the one canonical socket" means one per build channel; see [[daemon-canonical-identity-004]].
 
 ## ADR-002: Centralize discovery and retire the legacy probe  [status: shipped in #320; probe removed in #323]
 
@@ -11,5 +11,5 @@
 
 <certain> Releases v0.10.0 through v0.11.1 contain the canonical socket and the legacy probe, so the one-release migration window has passed.
 
-[^1]: `crates/hallouminate-daemon/src/socket.rs:11-18`; `crates/hallouminate-daemon/src/client.rs:30-84`; `crates/hallouminate-daemon/src/bootstrap.rs:43-115`; `crates/hallouminate-daemon/src/lifecycle.rs:38-45,70-80`.
+[^1]: As of #320: `crates/hallouminate-daemon/src/socket.rs:11-18`; `crates/hallouminate-daemon/src/client.rs:30-84`; `crates/hallouminate-daemon/src/bootstrap.rs:43-115`; `crates/hallouminate-daemon/src/lifecycle.rs:38-45,70-80`. At `c5f8e94` the seam is `daemon_socket_path` (`socket.rs:26-43`).
 [^2]: [Issue #323 — remove legacy XDG socket probing after migration](https://github.com/paulnsorensen/hallouminate/issues/323). The `primary` / `sibling` naming and the `DaemonSocketPaths` pair are gone with the probe.

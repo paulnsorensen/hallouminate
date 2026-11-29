@@ -136,7 +136,10 @@ impl Default for EmbeddingsConfig {
 /// Process-wide file logging limits loaded from the XDG baseline config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Maximum bytes in any one log file, active or archived (default 10 MiB).
+    /// Write and rotation limit for one log file (default 10 MiB). The writer
+    /// rotates before an append would pass it. Pruning removes oversized
+    /// archives of families it can claim; it does not remove a file at an
+    /// active path only because of its size.
     #[serde(default = "default_max_log_file_bytes")]
     pub max_file_bytes: u64,
     /// Target for the bytes retained across all hallouminate log files in the
@@ -1456,10 +1459,14 @@ fn parse(text: &str, source: Option<&Path>) -> Result<Config> {
 }
 
 fn normalize(cfg: &mut Config) -> Result<()> {
-    cfg.storage.ground_dir = isolate_dev_ground_dir(
-        channel::BUILD_CHANNEL,
-        std::mem::take(&mut cfg.storage.ground_dir),
-    );
+    let configured = std::mem::take(&mut cfg.storage.ground_dir);
+    cfg.storage.ground_dir = isolate_dev_ground_dir(channel::BUILD_CHANNEL, configured.clone());
+    if cfg.storage.ground_dir != configured {
+        eprintln!(
+            "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
+            cfg.storage.ground_dir
+        );
+    }
     cfg.embeddings.model = canonical_model_name(&cfg.embeddings.model)?.to_string();
     Ok(())
 }
