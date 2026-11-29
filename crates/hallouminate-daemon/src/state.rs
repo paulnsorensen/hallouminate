@@ -317,11 +317,32 @@ struct ResourceKey {
 impl ResourceKey {
     fn from_config(cfg: &Config) -> Self {
         Self {
-            ground_dir: expand_tilde(&cfg.storage.ground_dir),
+            ground_dir: canonical_ground_dir(expand_tilde(&cfg.storage.ground_dir)),
             model: cfg.embeddings.model.clone(),
             quantized: cfg.embeddings.quantized,
             enabled: cfg.embeddings.enabled,
         }
+    }
+}
+
+/// Resolves symlinks and `..` in the longest existing prefix of `path`, so
+/// the resource key, the in-process ground lock, and the store lock agree on
+/// store identity even before the directory exists.
+fn canonical_ground_dir(path: PathBuf) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |real, part| real.join(part));
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return path;
+        };
+        missing.push(name);
+        existing = parent;
     }
 }
 
@@ -961,6 +982,12 @@ impl DaemonState {
         }
         let store_lock = LanceStore::lock(&ground_dir, &self.inner.store_lock_owner).await?;
         let stale = check_ground_dir(cfg, &ground_dir).await?;
+        if path_exists_no_follow(&pending_boot_marker(&ground_dir))? {
+            anyhow::bail!(
+                "pending boot rebuild at {}; restart the daemon with this ground_dir as its baseline",
+                ground_dir.display()
+            );
+        }
         let cache_dir = expand_tilde(&cfg.embeddings.cache_dir);
         let embedder = if cfg.embeddings.enabled {
             Some(
@@ -993,7 +1020,7 @@ impl DaemonState {
             .await?;
         }
         let store = open_ground_store(cfg, &ground_dir, embedder, store_lock).await?;
-        if stale.is_some() || path_exists_no_follow(&pending_boot_marker(&ground_dir))? {
+        if stale.is_some() {
             self.watch_registry().mark_reconcile_due_all();
         }
         prune_stale_backups_logged(&ground_dir).await;
@@ -1374,21 +1401,16 @@ async fn check_ground_dir(cfg: &Config, ground_dir: &Path) -> anyhow::Result<Opt
             .map_err(|e| anyhow::anyhow!("create ground dir parent: {e}"))?;
     }
     let ground_dir = ground_dir.canonicalize()?;
+    recover_interrupted_migration(&ground_dir)?;
     let migration = verify_published_migration(&ground_dir)?;
     let pending_boot = match &migration {
         Some(migration) => migration.marker == pending_boot_marker(&ground_dir),
         None => false,
     };
-    if let Some(migration) = migration
+    if let Some(migration) = &migration
         && !pending_boot
-        && let Err(error) = cleanup_published_migration(&migration)
     {
-        tracing::warn!(
-            target: "hallouminate::daemon",
-            ground_dir = %ground_dir.display(),
-            error = %error,
-            "published store backup cleanup deferred",
-        );
+        cleanup_published_migration_logged(migration);
     }
     match LanceStore::validate_existing_metadata(
         &ground_dir,
@@ -1564,7 +1586,7 @@ async fn remove_partial_store(
     let path = ground_dir.to_path_buf();
     let cleanup = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         store_lock.validate_path(&path)?;
-        for name in ["chunks.lance", "root_files.lance", "meta.toml"] {
+        for name in LanceStore::managed_entries() {
             let entry = path.join(name);
             let metadata = match std::fs::symlink_metadata(&entry) {
                 Ok(metadata) => metadata,
@@ -1669,7 +1691,8 @@ struct MigrationProof {
 }
 
 fn directory_identity(path: &Path) -> anyhow::Result<DirectoryIdentity> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| anyhow::anyhow!("read migration path {}: {error}", path.display()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         anyhow::bail!("migration path is not a real directory: {}", path.display());
     }
@@ -1722,6 +1745,12 @@ fn verify_published_migration(ground_dir: &Path) -> anyhow::Result<Option<Publis
         cleanup_marker
     };
     let proof = migration_proof(&marker)?;
+    if path_exists_no_follow(&stage.join("next"))? {
+        anyhow::bail!(
+            "migration still has staged next directory: {}",
+            stage.display()
+        );
+    }
     let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
     if directory_identity(&backup)? != proof.next {
         anyhow::bail!("migration backup identity changed: {}", backup.display());
@@ -1730,12 +1759,6 @@ fn verify_published_migration(ground_dir: &Path) -> anyhow::Result<Option<Publis
     if path_exists_no_follow(&stage)? {
         if directory_identity(&stage)? != proof.stage {
             anyhow::bail!("migration stage identity changed: {}", stage.display());
-        }
-        if path_exists_no_follow(&stage.join("next"))? {
-            anyhow::bail!(
-                "migration still has staged next directory: {}",
-                stage.display()
-            );
         }
         for entry in std::fs::read_dir(&stage)? {
             let entry = entry?;
@@ -1778,6 +1801,116 @@ fn cleanup_published_migration(migration: &PublishedMigration) -> anyhow::Result
     Ok(())
 }
 
+fn cleanup_published_migration_logged(migration: &PublishedMigration) {
+    if let Err(error) = cleanup_published_migration(migration) {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            ground_dir = %migration.stage.parent().unwrap_or(&migration.stage).display(),
+            backup = %migration.backup.display(),
+            error = %error,
+            "published store backup cleanup deferred",
+        );
+    }
+}
+
+fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
+    for path in paths {
+        std::fs::File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Rolls back a migration that stopped before it published the backup. The
+/// proof marker is written before any entry moves, so a staged `next`
+/// directory means the moves are incomplete and the entries return to the
+/// active directory. A published migration, or no stage at all, changes nothing.
+fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
+    let stage = migration_stage(ground_dir);
+    let cleanup_marker = migration_marker(ground_dir);
+    let boot_marker = pending_boot_marker(ground_dir);
+    let cleanup_exists = path_exists_no_follow(&cleanup_marker)?;
+    let boot_exists = path_exists_no_follow(&boot_marker)?;
+    if cleanup_exists && boot_exists {
+        anyhow::bail!("ambiguous migration receipts in {}", ground_dir.display());
+    }
+    if !path_exists_no_follow(&stage)? {
+        return Ok(());
+    }
+    let next = stage.join("next");
+    let next_staged = path_exists_no_follow(&next)?;
+    let marker = if boot_exists {
+        Some(boot_marker)
+    } else if cleanup_exists {
+        Some(cleanup_marker)
+    } else {
+        None
+    };
+    if marker.is_some() && !next_staged {
+        return Ok(());
+    }
+    let previous = stage.join("previous");
+    match &marker {
+        Some(marker) => {
+            let proof = migration_proof(marker)?;
+            if directory_identity(&stage)? != proof.stage {
+                anyhow::bail!("migration stage identity changed: {}", stage.display());
+            }
+            if path_exists_no_follow(&previous)? {
+                let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
+                if path_exists_no_follow(&backup)? {
+                    anyhow::bail!(
+                        "cannot restore prior backup {}: {} already exists",
+                        previous.display(),
+                        backup.display()
+                    );
+                }
+                std::fs::rename(&previous, &backup)?;
+            }
+        }
+        None => {
+            if path_exists_no_follow(&previous)? {
+                anyhow::bail!(
+                    "interrupted store migration at {} holds a prior backup but no proof; recover it manually",
+                    stage.display()
+                );
+            }
+        }
+    }
+    if next_staged {
+        for name in LanceStore::managed_entries() {
+            let staged = next.join(&name);
+            if !path_exists_no_follow(&staged)? {
+                continue;
+            }
+            let active = ground_dir.join(&name);
+            if path_exists_no_follow(&active)? {
+                anyhow::bail!(
+                    "cannot restore {}: {} already exists",
+                    staged.display(),
+                    active.display()
+                );
+            }
+            std::fs::rename(&staged, &active)?;
+        }
+        std::fs::remove_dir(&next).map_err(|error| {
+            anyhow::anyhow!("staged next {} is not empty: {error}", next.display())
+        })?;
+    }
+    if let Some(marker) = &marker {
+        std::fs::remove_file(marker)?;
+    }
+    std::fs::remove_dir(&stage).map_err(|error| {
+        anyhow::anyhow!("migration stage {} is not empty: {error}", stage.display())
+    })?;
+    sync_dirs(&[ground_dir])?;
+    tracing::warn!(
+        target: "hallouminate::daemon",
+        ground_dir = %ground_dir.display(),
+        "rolled back an interrupted store migration",
+    );
+    Ok(())
+}
+
 fn acknowledge_boot_rebuild(ground_dir: &Path) -> anyhow::Result<()> {
     let migration = verify_published_migration(ground_dir)?
         .ok_or_else(|| anyhow::anyhow!("pending boot rebuild receipt disappeared"))?;
@@ -1790,14 +1923,7 @@ fn acknowledge_boot_rebuild(ground_dir: &Path) -> anyhow::Result<()> {
     std::fs::rename(&migration.marker, migration_marker(ground_dir))?;
     let migration = verify_published_migration(ground_dir)?
         .ok_or_else(|| anyhow::anyhow!("published migration receipt disappeared"))?;
-    if let Err(error) = cleanup_published_migration(&migration) {
-        tracing::warn!(
-            target: "hallouminate::daemon",
-            backup = %migration.backup.display(),
-            error = %error,
-            "published store backup cleanup deferred",
-        );
-    }
+    cleanup_published_migration_logged(&migration);
     Ok(())
 }
 
@@ -1884,33 +2010,10 @@ async fn move_stale_store(
         let mut marker_created = false;
         let result = (|| -> anyhow::Result<()> {
             std::fs::DirBuilder::new().mode(0o700).create(&next)?;
-            for name in ["chunks.lance", "root_files.lance", "meta.toml"] {
-                let source = ground_dir.join(name);
-                match std::fs::symlink_metadata(&source) {
-                    Ok(metadata) => {
-                        if metadata.file_type().is_symlink() {
-                            anyhow::bail!("refusing symlink store entry {}", source.display());
-                        }
-                        let destination = next.join(name);
-                        std::fs::rename(&source, &destination)?;
-                        moves.push((source, destination));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if name == "meta.toml" {
-                            anyhow::bail!("stale store metadata disappeared: {}", source.display());
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            std::fs::File::open(&next)?.set_modified(SystemTime::now())?;
             let stage_identity = directory_identity(&stage)?;
             let next_identity = directory_identity(&next)?;
             let previous_identity = if path_exists_no_follow(&backup)? {
-                let prior = directory_identity(&backup)?;
-                std::fs::rename(&backup, &previous)?;
-                moves.push((backup.clone(), previous.clone()));
-                Some(prior)
+                Some(directory_identity(&backup)?)
             } else {
                 None
             };
@@ -1930,8 +2033,39 @@ async fn move_stale_store(
                 },
             )?;
             proof.sync_all()?;
+            sync_dirs(&[&next, &stage, &ground_dir])?;
+            for name in LanceStore::managed_entries() {
+                let source = ground_dir.join(&name);
+                match std::fs::symlink_metadata(&source) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            anyhow::bail!("refusing symlink store entry {}", source.display());
+                        }
+                        let destination = next.join(&name);
+                        std::fs::rename(&source, &destination)?;
+                        moves.push((source, destination));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if name == "meta.toml" {
+                            anyhow::bail!("stale store metadata disappeared: {}", source.display());
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            std::fs::File::open(&next)?.set_modified(SystemTime::now())?;
+            sync_dirs(&[&next, &ground_dir])?;
+            if previous_identity.is_some() {
+                std::fs::rename(&backup, &previous)?;
+                moves.push((backup.clone(), previous.clone()));
+                sync_dirs(&[&stage])?;
+            }
             std::fs::rename(&next, &backup)?;
             moves.push((next.clone(), backup.clone()));
+            sync_dirs(&[&stage])?;
+            if let Some(parent) = backup.parent() {
+                sync_dirs(&[parent])?;
+            }
             store_lock.validate_path(&path)?;
             Ok(())
         })();
@@ -1964,15 +2098,8 @@ async fn move_stale_store(
         }
         let migration = verify_published_migration(&ground_dir)?
             .ok_or_else(|| anyhow::anyhow!("published migration proof disappeared"))?;
-        if let MigrationPurpose::Request = purpose
-            && let Err(error) = cleanup_published_migration(&migration)
-        {
-            tracing::warn!(
-                target: "hallouminate::daemon",
-                backup = %migration.backup.display(),
-                error = %error,
-                "published store backup cleanup deferred",
-            );
+        if let MigrationPurpose::Request = purpose {
+            cleanup_published_migration_logged(&migration);
         }
         Ok(backup)
     })
@@ -2021,7 +2148,18 @@ async fn prune_stale_backups(
             continue;
         }
         let name = file_name.to_string_lossy();
-        let file_type = entry.file_type().await?;
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hallouminate::daemon",
+                    entry = %name,
+                    error = %e,
+                    "skipping stale-backup entry: failed to read file type",
+                );
+                continue;
+            }
+        };
         if !file_type.is_dir() {
             continue;
         }

@@ -1442,10 +1442,14 @@ fn parse(text: &str, source: Option<&Path>) -> Result<Config> {
 }
 
 fn normalize(cfg: &mut Config) -> Result<()> {
-    cfg.storage.ground_dir = isolate_dev_ground_dir(
-        channel::BUILD_CHANNEL,
-        std::mem::take(&mut cfg.storage.ground_dir),
-    );
+    let configured = std::mem::take(&mut cfg.storage.ground_dir);
+    cfg.storage.ground_dir = isolate_dev_ground_dir(channel::BUILD_CHANNEL, configured.clone());
+    if cfg.storage.ground_dir != configured {
+        eprintln!(
+            "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
+            cfg.storage.ground_dir
+        );
+    }
     cfg.embeddings.model = canonical_model_name(&cfg.embeddings.model)?.to_string();
     Ok(())
 }

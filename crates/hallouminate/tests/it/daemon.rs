@@ -5854,6 +5854,51 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
 }
 
 #[tokio::test]
+async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
+    let stage = ground.join(".migration-stage");
+    let next = stage.join("next");
+    std::fs::create_dir_all(&next).expect("staged next");
+    for name in ["chunks.lance", "meta.toml"] {
+        std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
+    }
+    let identity = |path: &std::path::Path| {
+        let metadata = std::fs::metadata(path).expect("identity");
+        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+    };
+    std::fs::write(
+        ground.join(".migration-published"),
+        format!(
+            "{{\"version\":{stale},\"stage\":{},\"next\":{},\"previous\":null}}",
+            identity(&stage),
+            identity(&next)
+        ),
+    )
+    .expect("proof");
+
+    DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
+        .await
+        .expect("an interrupted migration must roll back and reopen");
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    assert!(
+        backup.join("chunks.lance").is_dir(),
+        "restored data moves to the backup"
+    );
+    assert_eq!(read_schema_version(&backup), stale);
+    assert!(!stage.exists());
+    assert!(!ground.join(".migration-published").exists());
+}
+
+#[tokio::test]
 async fn failed_store_move_preserves_prior_backup_and_active_data() {
     use std::os::unix::fs::MetadataExt;
 
