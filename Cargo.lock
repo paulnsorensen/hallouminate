@@ -7115,9 +7115,9 @@ dependencies = [
 
 [[package]]
 name = "text-splitter"
-version = "0.33.4"
+version = "0.33.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4325375276a06ccc43f6f14efedd40a2f7ce6f3a5dafd44ab79ff13cae4614cf"
+checksum = "10aa65e74d3a2e3f6b0be7ed511eee0d751584575c884983ee754ff31af6d9fe"
 dependencies = [
  "ahash",
  "auto_enums",
