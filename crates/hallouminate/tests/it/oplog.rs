@@ -1062,9 +1062,9 @@ async fn rows_written_when_operations_key_absent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_unauthorized_peer() {
     let Fixture {
+        _tmp,
         harness,
         corpus_root,
-        ..
     } = fixture().await;
     let euid = rustix::process::geteuid().as_raw();
     harness
@@ -1091,7 +1091,7 @@ async fn rejected_request_unauthorized_peer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_unparsable_line() {
-    let Fixture { harness, .. } = fixture().await;
+    let Fixture { _tmp, harness, .. } = fixture().await;
     let response = send_raw_line(&harness, b"{not json\n").await;
     assert_eq!(error_kind(&response), Some(ErrorKind::InvalidParams));
     let rows = rows_with_op(&harness, "unknown", 1).await;
@@ -1108,7 +1108,7 @@ async fn rejected_request_unparsable_line() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_oversized_line() {
-    let Fixture { harness, .. } = fixture().await;
+    let Fixture { _tmp, harness, .. } = fixture().await;
     let line = vec![b'a'; IPC_LINE_CAP_BYTES + 64 * 1024];
     let response = send_raw_line(&harness, &line).await;
     assert_eq!(error_kind(&response), Some(ErrorKind::InvalidParams));
@@ -1120,9 +1120,9 @@ async fn rejected_request_oversized_line() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_malformed_request_id() {
     let Fixture {
+        _tmp,
         harness,
         corpus_root,
-        ..
     } = fixture().await;
     let request = add_markdown(&harness, "bad-id.md", "# Bad id\n");
     let malformed = [
@@ -1163,9 +1163,9 @@ async fn rejected_request_malformed_request_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_disconnect_keeps_operation_outcome() {
     let Fixture {
+        _tmp,
         harness,
         corpus_root,
-        ..
     } = fixture().await;
     let lane = harness.state().write_lane();
     let permits = u32::try_from(lane.available_permits()).expect("permit count");
