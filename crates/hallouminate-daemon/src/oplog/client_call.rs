@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use super::{
-    Client, ClientCallFields, Millis, OpLog, OperationRecord, Outcome, RecordKind, RequestId,
-    SCHEMA_VERSION, Stages,
+    Client, ClientCallFields, Millis, OpLog, OperationRecord, Outcome, Reason, RecordKind,
+    RequestId, SCHEMA_VERSION, Stages,
 };
 
 const SETUP_STAGE: &str = "setup";
@@ -23,6 +23,9 @@ pub(crate) struct Answer {
 /// The `setup` stage runs from [`ClientCall::start`] until
 /// [`ClientCall::ready`]. The `render` stage runs from the last daemon answer
 /// until [`ClientCall::finish`].
+///
+/// A call that drops without [`ClientCall::finish`], such as a cancelled MCP
+/// tool call, writes a `cancelled` row without answer fields.
 #[derive(Debug)]
 pub struct ClientCall {
     log: OpLog,
@@ -37,6 +40,27 @@ pub struct ClientCall {
     outcome: Option<Outcome>,
     round_trip: Duration,
     response_bytes: u64,
+    state: CallState,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CallState {
+    Open,
+    Written,
+}
+
+/// The first outcome that is not `ok` wins over every later outcome.
+fn keep_first_failure(recorded: Option<Outcome>, next: Outcome) -> Outcome {
+    match recorded {
+        None | Some(Outcome::Ok) => next,
+        Some(
+            failure @ (Outcome::InvalidParams
+            | Outcome::Internal
+            | Outcome::Retryable
+            | Outcome::Cancelled(_)
+            | Outcome::Unavailable),
+        ) => failure,
+    }
 }
 
 impl ClientCall {
@@ -55,6 +79,7 @@ impl ClientCall {
             outcome: None,
             round_trip: Duration::ZERO,
             response_bytes: 0,
+            state: CallState::Open,
         }
     }
 
@@ -86,16 +111,7 @@ impl ClientCall {
     /// Records the outcome of one daemon call. The first outcome that is not
     /// `ok` stays the outcome of the row.
     pub(crate) fn record(&mut self, outcome: Outcome, answer: Option<Answer>) {
-        match self.outcome {
-            None | Some(Outcome::Ok) => self.outcome = Some(outcome),
-            Some(
-                Outcome::InvalidParams
-                | Outcome::Internal
-                | Outcome::Retryable
-                | Outcome::Cancelled(_)
-                | Outcome::Unavailable,
-            ) => {}
-        }
+        self.outcome = Some(keep_first_failure(self.outcome, outcome));
         let Some(Answer {
             round_trip,
             response_bytes,
@@ -111,64 +127,58 @@ impl ClientCall {
     /// Writes the row with [`OpLog::append`]. `fallback` is the outcome of the
     /// caller result. A `fallback` that is not `ok` replaces a recorded `ok`.
     /// A recorded outcome that is not `ok` stays.
-    pub fn finish(self, fallback: Outcome) {
+    pub fn finish(mut self, fallback: Outcome) {
+        self.write(fallback);
+    }
+
+    fn write(&mut self, fallback: Outcome) {
+        self.state = CallState::Written;
         let end = Instant::now();
-        let Self {
-            log,
-            client,
-            tool,
-            op,
-            corpus,
-            request_id,
-            start,
-            ready_at,
-            answered_at,
-            outcome,
-            round_trip,
-            response_bytes,
-        } = self;
-        let outcome = match outcome {
-            Some(Outcome::Ok) | None => fallback,
-            Some(
-                recorded @ (Outcome::InvalidParams
-                | Outcome::Internal
-                | Outcome::Retryable
-                | Outcome::Cancelled(_)
-                | Outcome::Unavailable),
-            ) => recorded,
-        };
+        let outcome = keep_first_failure(self.outcome, fallback);
         let mut stages = Stages::default();
-        if let Some(ready_at) = ready_at {
-            stages.add(SETUP_STAGE, Millis::from_duration(ready_at - start));
+        if let Some(ready_at) = self.ready_at {
+            stages.add(SETUP_STAGE, Millis::from_duration(ready_at - self.start));
         }
-        if let Some(answered_at) = answered_at {
+        if let Some(answered_at) = self.answered_at {
             stages.add(RENDER_STAGE, Millis::from_duration(end - answered_at));
         }
-        let (daemon_round_trip_ms, response_bytes) = match answered_at {
+        let (daemon_round_trip_ms, response_bytes) = match self.answered_at {
             Some(_) => (
-                Some(Millis::from_duration(round_trip)),
-                Some(response_bytes),
+                Some(Millis::from_duration(self.round_trip)),
+                Some(self.response_bytes),
             ),
             None => (None, None),
         };
         let record = OperationRecord {
             schema_version: SCHEMA_VERSION,
             ts: Utc::now(),
-            request_id,
-            op,
+            request_id: self.request_id.clone(),
+            op: self.op.clone(),
             outcome,
-            duration_ms: Millis::from_duration(end - start),
-            corpus,
+            duration_ms: Millis::from_duration(end - self.start),
+            corpus: self.corpus.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             kind: RecordKind::ClientCall(ClientCallFields {
-                client,
-                tool,
+                client: self.client,
+                tool: self.tool.clone(),
                 stages,
                 daemon_round_trip_ms,
                 response_bytes,
             }),
         };
-        log.append(&record);
+        self.log.append(&record);
+    }
+}
+
+impl Drop for ClientCall {
+    fn drop(&mut self) {
+        match self.state {
+            CallState::Written => {}
+            CallState::Open => {
+                self.answered_at = None;
+                self.write(Outcome::Cancelled(Reason::Shutdown));
+            }
+        }
     }
 }
 
@@ -247,6 +257,26 @@ mod tests {
         assert_eq!(fields.response_bytes, Some(42));
         let stages = serde_json::to_value(&fields.stages).expect("stages");
         assert!(stages.get(RENDER_STAGE).is_some(), "render stage kept");
+    }
+
+    #[test]
+    fn dropped_call_writes_a_cancelled_row_without_answer_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut call = call(dir.path());
+        call.record(Outcome::Ok, Some(answer()));
+        drop(call);
+        let row = written_row(dir.path());
+        assert_eq!(row.outcome, Outcome::Cancelled(Reason::Shutdown));
+        let fields = client_fields(row);
+        assert_eq!(fields.daemon_round_trip_ms, None);
+        assert_eq!(fields.response_bytes, None);
+    }
+
+    #[test]
+    fn finished_call_writes_one_row_when_it_drops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        call(dir.path()).finish(Outcome::Ok);
+        assert_eq!(written_row(dir.path()).outcome, Outcome::Ok);
     }
 
     #[test]

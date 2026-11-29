@@ -32,6 +32,7 @@ pub struct DaemonHarness {
     handle: Option<JoinHandle<anyhow::Result<()>>>,
     shutdown: Option<oneshot::Sender<()>>,
     row_runtime: Option<RowRuntime>,
+    row_log: Option<OpLog>,
 }
 
 enum RowCapture {
@@ -133,11 +134,16 @@ impl DaemonHarness {
                 }
             }
         };
-        let (handle, row_runtime) = match capture(&state_dir) {
-            RowCapture::Off => (tokio::spawn(served), None),
+        let (handle, row_runtime, row_log) = match capture(&state_dir) {
+            RowCapture::Off => (tokio::spawn(served), None, None),
             RowCapture::On(log) => {
+                let row_log = log.clone();
                 let row_runtime = RowRuntime::new(log);
-                (row_runtime.runtime.spawn(served), Some(row_runtime))
+                (
+                    row_runtime.runtime.spawn(served),
+                    Some(row_runtime),
+                    Some(row_log),
+                )
             }
         };
         // Wait for a successful Ping round-trip, not just socket-path
@@ -169,6 +175,7 @@ impl DaemonHarness {
             handle: Some(handle),
             shutdown: Some(tx),
             row_runtime,
+            row_log,
         }
     }
 
@@ -215,12 +222,22 @@ impl DaemonHarness {
 
     /// Directory that receives the operations-log segments of a daemon from
     /// [`Self::spawn_with_oplog`]. It does not exist before the first row.
+    /// The call first waits for the row writer to append every queued row.
     pub fn state_dir(&self) -> &Path {
+        self.flush_rows();
         &self.state_dir
+    }
+
+    /// Waits until the row writer has appended every queued row.
+    pub fn flush_rows(&self) {
+        if let Some(log) = &self.row_log {
+            log.flush();
+        }
     }
 
     /// Every row in the operations-log segments under [`Self::state_dir`].
     pub fn rows(&self) -> Vec<OperationRecord> {
+        self.flush_rows();
         read_segment_rows(&self.state_dir)
     }
 

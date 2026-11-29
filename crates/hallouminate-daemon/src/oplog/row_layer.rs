@@ -1,4 +1,7 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -26,6 +29,8 @@ pub const STAGE_SPAN: &str = "stage";
 pub const UNKNOWN_OP: &str = "unknown";
 
 const CODE_SEPARATOR: &str = ",";
+/// Rows that wait for the writer thread before the layer drops new rows.
+const QUEUE_CAPACITY: usize = 1024;
 
 /// Opens the root span of one daemon operation.
 ///
@@ -84,18 +89,90 @@ pub fn stage(name: &'static str) -> Span {
 /// Builds the layer that writes one `daemon_op` row through `log` when a span
 /// from [`root_span`] closes.
 ///
-/// The layer sees only spans and events with target [`TARGET`].
+/// The layer sees only spans and events with target [`TARGET`]. It hands each
+/// row to one writer thread through a bounded queue, so closing a span never
+/// does file I/O. A full queue drops the new row. Dropping the layer writes
+/// the queued rows and stops the thread; [`OpLog::flush`] waits for the queue
+/// to drain while the layer lives.
 pub fn layer<S>(log: OpLog) -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    RowLayer { log }.with_filter(RowFilter(
+    RowLayer {
+        queue: RowQueue::spawn(log),
+    }
+    .with_filter(RowFilter(
         Targets::new().with_target(TARGET, tracing::Level::INFO),
     ))
 }
 
 struct RowLayer {
+    queue: RowQueue,
+}
+
+/// Bounded queue of finished rows and the thread that appends them.
+struct RowQueue {
     log: OpLog,
+    sender: Option<SyncSender<OperationRecord>>,
+    writer: Option<JoinHandle<()>>,
+    dropped: AtomicU64,
+}
+
+impl RowQueue {
+    fn spawn(log: OpLog) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<OperationRecord>(QUEUE_CAPACITY);
+        let writer_log = log.clone();
+        let spawned = std::thread::Builder::new()
+            .name("oplog-writer".to_owned())
+            .spawn(move || {
+                for record in receiver {
+                    writer_log.append_and_enforce_cap(&record);
+                    writer_log.row_settled();
+                }
+            });
+        let (sender, writer) = match spawned {
+            Ok(writer) => (Some(sender), Some(writer)),
+            Err(error) => {
+                tracing::warn!(%error, "operations log writer thread did not start; rows are dropped");
+                (None, None)
+            }
+        };
+        Self {
+            log,
+            sender,
+            writer,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn enqueue(&self, record: OperationRecord) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        self.log.row_queued();
+        match sender.try_send(record) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_row)) => {
+                self.log.row_settled();
+                if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(
+                        capacity = QUEUE_CAPACITY,
+                        "operations log queue is full; rows are dropped"
+                    );
+                }
+            }
+            Err(TrySendError::Disconnected(_row)) => self.log.row_settled(),
+        }
+    }
+}
+
+impl Drop for RowQueue {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(writer) = self.writer.take() {
+            let _joined = writer.join();
+        }
+    }
 }
 
 /// Per-layer filter that never gives a callsite of [`TARGET`] the interest
@@ -125,8 +202,7 @@ impl<S> Filter<S> for RowFilter {
 
 struct Pending {
     start: Instant,
-    end: Option<Instant>,
-    end_ts: Option<DateTime<Utc>>,
+    end: Option<(Instant, DateTime<Utc>)>,
     fields: RowFields,
     stages: Stages,
     stage_slot: StageSlot,
@@ -201,7 +277,6 @@ impl Pending {
         let Pending {
             start,
             end,
-            end_ts,
             fields:
                 RowFields {
                     request_id,
@@ -215,10 +290,10 @@ impl Pending {
             stages,
             stage_slot: _,
         } = self;
-        let end = end.unwrap_or_else(Instant::now);
+        let (end, end_ts) = end.unwrap_or_else(|| (Instant::now(), Utc::now()));
         OperationRecord {
             schema_version: SCHEMA_VERSION,
-            ts: end_ts.unwrap_or_else(Utc::now),
+            ts: end_ts,
             request_id: request_id.unwrap_or_else(RequestId::generate),
             op: op.unwrap_or_else(|| UNKNOWN_OP.to_owned()),
             outcome: parse_outcome(outcome.as_deref(), reason.as_deref()),
@@ -306,7 +381,6 @@ where
                 span.extensions_mut().insert(Pending {
                     start: Instant::now(),
                     end: None,
-                    end_ts: None,
                     fields,
                     stages: Stages::default(),
                     stage_slot: StageSlot::Free,
@@ -327,8 +401,7 @@ where
         };
         values.record(&mut pending.fields);
         if pending.end.is_none() && pending.fields.outcome.is_some() {
-            pending.end = Some(Instant::now());
-            pending.end_ts = Some(Utc::now());
+            pending.end = Some((Instant::now(), Utc::now()));
         }
     }
 
@@ -344,7 +417,7 @@ where
         let Some(pending) = span.extensions_mut().remove::<Pending>() else {
             return;
         };
-        self.log.append_and_enforce_cap(&pending.into_record());
+        self.queue.enqueue(pending.into_record());
     }
 }
 

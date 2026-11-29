@@ -2,7 +2,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
 use hallouminate_config::LoggingConfig;
@@ -13,6 +14,10 @@ const SEGMENT_PREFIX: &str = "operations-";
 const SEGMENT_SUFFIX: &str = ".jsonl";
 const SEGMENT_DATE_FORMAT: &str = "%Y-%m-%d";
 const LOCK_NAME: &str = "operations.lock";
+/// Time that a failed cap scan waits before the next scan.
+const CAP_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Longest wait of [`OpLog::flush`].
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Switch {
@@ -39,9 +44,26 @@ pub struct OpLog {
 
 #[derive(Debug, Default)]
 struct Shared {
-    older_segments: Mutex<Option<OlderSegments>>,
+    cap_cache: Mutex<CapCache>,
     append_failure: FailureLatch,
     cap_failure: FailureLatch,
+    queued_rows: Mutex<usize>,
+    queue_drained: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct CapCache {
+    older: Option<OlderSegments>,
+    retry_at: Option<Instant>,
+}
+
+impl CapCache {
+    fn scan_blocked(&self, now: Instant) -> bool {
+        match self.retry_at {
+            Some(retry_at) => now < retry_at,
+            None => false,
+        }
+    }
 }
 
 /// Sizes of the segments older than `current` and of the segments dated
@@ -114,6 +136,43 @@ impl OpLog {
             max_total_bytes: operations_max_total_bytes,
             shared: Arc::default(),
         }
+    }
+
+    /// Counts one row that a writer thread has yet to append.
+    pub(super) fn row_queued(&self) {
+        *self
+            .shared
+            .queued_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+
+    /// Counts one queued row as appended or dropped.
+    pub(super) fn row_settled(&self) {
+        let mut queued = self
+            .shared
+            .queued_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *queued = queued.saturating_sub(1);
+        if *queued == 0 {
+            self.shared.queue_drained.notify_all();
+        }
+    }
+
+    /// Waits up to five seconds until the writer thread has appended every
+    /// row that the row layer queued so far.
+    pub fn flush(&self) {
+        let queued = self
+            .shared
+            .queued_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _settled = self
+            .shared
+            .queue_drained
+            .wait_timeout_while(queued, FLUSH_TIMEOUT, |queued| *queued > 0)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 
     /// Appends `record` as one line to the segment for the current UTC date.
@@ -250,15 +309,18 @@ impl OpLog {
     }
 
     fn enforce_cap(&self, current: NaiveDate) {
-        let mut older = self
+        let mut cache = self
             .shared
-            .older_segments
+            .cap_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let result = match self.check_cached(*older, current) {
+        if cache.scan_blocked(Instant::now()) {
+            return;
+        }
+        let result = match self.check_cached(cache.older, current) {
             Ok(CapCheck::Within) => Ok(()),
             Ok(CapCheck::Scan) => self.scan_and_delete(current).map(|(bytes, newer_bytes)| {
-                *older = Some(OlderSegments {
+                cache.older = Some(OlderSegments {
                     current,
                     bytes,
                     newer_bytes,
@@ -267,9 +329,13 @@ impl OpLog {
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => self.shared.cap_failure.reset(),
+            Ok(()) => {
+                cache.retry_at = None;
+                self.shared.cap_failure.reset();
+            }
             Err(error) => {
-                *older = None;
+                cache.older = None;
+                cache.retry_at = Some(Instant::now() + CAP_RETRY_DELAY);
                 match self.shared.cap_failure.trip() {
                     Failure::First => {
                         tracing::warn!(dir = %self.dir.display(), %error, "operations log cap enforcement failed");
@@ -392,8 +458,8 @@ fn recover_unterminated_row(file: &mut File) -> io::Result<()> {
     }
     match row {
         Ok(_value) => file.write_all(b"\n"),
-        Err(error) if error.is_eof() => file.set_len(start),
-        Err(error) => Err(error.into()),
+        Err(error) if error.is_io() => Err(error.into()),
+        Err(_torn_or_corrupt_tail) => file.set_len(start),
     }
 }
 
@@ -741,6 +807,51 @@ mod tests {
                 row.request_id
             );
         }
+    }
+
+    #[test]
+    fn append_discards_a_corrupt_unterminated_tail_and_keeps_writing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = capped_log(dir.path(), u64::MAX);
+        let path = writer.segment_path(date(16));
+        let before = serde_json::to_string(&record()).expect("serialize first row");
+        let mut contents = format!("{before}\n").into_bytes();
+        contents.extend_from_slice(&[0; 64]);
+        std::fs::write(&path, contents).expect("write row and NUL padding");
+        let row = record();
+        writer
+            .write_line(date(16), &row)
+            .expect("write after a corrupt tail");
+        let after = serde_json::to_string(&row).expect("serialize second row");
+        let contents = std::fs::read_to_string(&path).expect("read recovered segment");
+        assert_eq!(contents, format!("{before}\n{after}\n"));
+    }
+
+    #[test]
+    fn failed_cap_scan_blocks_rescans_until_the_retry_time() {
+        let now = Instant::now();
+        let cache = CapCache {
+            older: None,
+            retry_at: Some(now + CAP_RETRY_DELAY),
+        };
+        assert!(cache.scan_blocked(now));
+        assert!(!cache.scan_blocked(now + CAP_RETRY_DELAY));
+        assert!(!CapCache::default().scan_blocked(now));
+    }
+
+    #[test]
+    fn flush_returns_once_every_queued_row_settles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = capped_log(dir.path(), u64::MAX);
+        log.row_queued();
+        let settler = log.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            settler.row_settled();
+        });
+        log.flush();
+        assert_eq!(*log.shared.queued_rows.lock().expect("queued"), 0);
+        thread.join().expect("settler thread");
     }
 
     #[test]

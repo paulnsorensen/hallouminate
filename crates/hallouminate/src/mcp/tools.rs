@@ -864,8 +864,29 @@ impl HallouminateTools {
         }
     }
 
-    fn start_call(&self, tool: &str, op: &str, corpus: Option<&str>) -> ClientCall {
-        ClientCall::start(&self.oplog, Client::Mcp, tool, op, corpus)
+    /// Runs one tool call. The `client_call` row takes `tool` as its `op`,
+    /// starts before `body`, and finishes with the result of `body`.
+    async fn call_tool(
+        &self,
+        tool: &str,
+        corpus: Option<&str>,
+        body: impl AsyncFnOnce(&mut ClientCall) -> Result<CallToolResult, ErrorData>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_tool_as(tool, tool, corpus, body).await
+    }
+
+    /// Like [`Self::call_tool`], for a tool whose row `op` differs from the
+    /// tool name.
+    async fn call_tool_as(
+        &self,
+        tool: &str,
+        op: &str,
+        corpus: Option<&str>,
+        body: impl AsyncFnOnce(&mut ClientCall) -> Result<CallToolResult, ErrorData>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut call = ClientCall::start(&self.oplog, Client::Mcp, tool, op, corpus);
+        let result = body(&mut call).await;
+        finish_call(call, result)
     }
 
     /// Shared per-call preamble: validate the request's `cwd`, then dial the
@@ -907,10 +928,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<GroundParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("ground", "ground", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("ground", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::Ground(GroundRequest {
@@ -930,14 +950,13 @@ impl HallouminateTools {
             // chunk snippet in `roll_up`, so the response is already filtered,
             // trimmed, and rendered for every transport.
             let result: GroundResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let structured = to_structured(&result.response)?;
-            Ok::<_, ErrorData>(tool_ok(result.outline, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(result.outline, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -954,10 +973,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<IndexParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("index", "index", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("index", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::Index(IndexRequest {
@@ -968,15 +986,14 @@ impl HallouminateTools {
                 }),
             );
             let report: hallouminate_daemon::IndexReport = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let summary = index_summary(&report);
             let structured = to_structured(&report)?;
-            Ok::<_, ErrorData>(tool_ok(summary, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(summary, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -996,10 +1013,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<ListTreeParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("list_tree", "list_tree", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("list_tree", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::ListTree(ListTreeRequest {
@@ -1007,7 +1023,7 @@ impl HallouminateTools {
                 }),
             );
             let result: ListTreeResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let mut outline = String::new();
@@ -1016,10 +1032,9 @@ impl HallouminateTools {
                 outline.push_str(&format!("warning: {warning}\n"));
             }
             let structured = to_structured(&result)?;
-            Ok::<_, ErrorData>(tool_ok(outline, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(outline, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1036,10 +1051,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<ListFilesParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("list_files", "list_files", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("list_files", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::ListFiles(ListFilesRequest {
@@ -1047,7 +1061,7 @@ impl HallouminateTools {
                 }),
             );
             let entries: ListFilesResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let mut text = String::new();
@@ -1058,10 +1072,9 @@ impl HallouminateTools {
                 text.push_str(e.path.as_str());
             }
             let structured = serde_json::json!({ "files": &entries });
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1081,20 +1094,20 @@ impl HallouminateTools {
         let params = match params {
             AddMarkdownParams::Single(params) => params,
             AddMarkdownParams::Batch(params) => {
-                let mut call = self.start_call(
-                    "add_markdown",
-                    "add_markdown_batch",
-                    Some(params.corpus.as_str()),
-                );
-                let result = self.add_markdown_batch(params, &mut call).await;
-                return finish_call(call, result);
+                let corpus = Some(params.corpus.clone());
+                return self
+                    .call_tool_as(
+                        "add_markdown",
+                        "add_markdown_batch",
+                        corpus.as_deref(),
+                        async move |call| self.add_markdown_batch(params, call).await,
+                    )
+                    .await;
             }
         };
-        let mut call =
-            self.start_call("add_markdown", "add_markdown", Some(params.corpus.as_str()));
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = Some(params.corpus.clone());
+        self.call_tool("add_markdown", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
@@ -1109,15 +1122,14 @@ impl HallouminateTools {
                 }),
             );
             let response: AddMarkdownResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let text = render_add_markdown(&response);
             let structured = to_structured(&response)?;
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1137,16 +1149,17 @@ impl HallouminateTools {
         let params = match params {
             ReadMarkdownParams::Single(params) => params,
             ReadMarkdownParams::Batch(params) => {
-                let mut call =
-                    self.start_call("read_markdown", "read_markdown", params.corpus.as_deref());
-                let result = self.read_markdown_batch(params, &mut call).await;
-                return finish_call(call, result);
+                let corpus = params.corpus.clone();
+                return self
+                    .call_tool("read_markdown", corpus.as_deref(), async move |call| {
+                        self.read_markdown_batch(params, call).await
+                    })
+                    .await;
             }
         };
-        let mut call = self.start_call("read_markdown", "read_markdown", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("read_markdown", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
@@ -1155,7 +1168,7 @@ impl HallouminateTools {
                 }),
             );
             let response: ReadMarkdownResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let structured = to_structured(&response)?;
@@ -1165,10 +1178,9 @@ impl HallouminateTools {
             } else {
                 body
             };
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1185,14 +1197,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<DeleteMarkdownParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call(
-            "delete_markdown",
-            "delete_markdown",
-            Some(params.corpus.as_str()),
-        );
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = Some(params.corpus.clone());
+        self.call_tool("delete_markdown", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::DeleteMarkdown(DeleteMarkdownRequest {
@@ -1201,15 +1208,14 @@ impl HallouminateTools {
                 }),
             );
             let response: DeleteMarkdownResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let text = format!("deleted {} from corpus {}", response.path, response.corpus);
             let structured = to_structured(&response)?;
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1239,10 +1245,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<CorpusStatsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("corpus_stats", "corpus_stats", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("corpus_stats", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::CorpusStats {
@@ -1250,15 +1255,14 @@ impl HallouminateTools {
                 },
             );
             let result: CorpusStatsResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let text = render_corpus_stats_text(&result);
             let structured = to_structured(&result)?;
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1275,14 +1279,13 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<ListCorporaParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("list_corpora", "list_corpora", None);
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus: Option<String> = None;
+        self.call_tool("list_corpora", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let entries: ListCorporaResult = client
                 .call_logged(
                     DaemonRequest::new(cwd, DaemonRequestPayload::ListCorpora),
-                    call_ref,
+                    call,
                 )
                 .await
                 .map_err(map_daemon_err)?;
@@ -1292,10 +1295,9 @@ impl HallouminateTools {
                 .collect::<Vec<_>>()
                 .join("\n");
             let structured = serde_json::json!({ "corpora": &entries });
-            Ok::<_, ErrorData>(tool_ok(names, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(names, structured))
+        })
+        .await
     }
 
     #[tool(
@@ -1312,10 +1314,9 @@ impl HallouminateTools {
         _cwd: RequireCwd,
         Parameters(params): Parameters<BacklinksParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut call = self.start_call("backlinks", "backlinks", params.corpus.as_deref());
-        let call_ref = &mut call;
-        let result = async move {
-            let (client, cwd) = self.tool_setup(&params.cwd, call_ref).await?;
+        let corpus = params.corpus.clone();
+        self.call_tool("backlinks", corpus.as_deref(), async move |call| {
+            let (client, cwd) = self.tool_setup(&params.cwd, call).await?;
             let req = DaemonRequest::new(
                 cwd,
                 DaemonRequestPayload::Backlinks(BacklinksRequest {
@@ -1324,7 +1325,7 @@ impl HallouminateTools {
                 }),
             );
             let response: BacklinksResult = client
-                .call_logged(req, call_ref)
+                .call_logged(req, call)
                 .await
                 .map_err(map_daemon_err)?;
             let structured = to_structured(&response)?;
@@ -1333,10 +1334,9 @@ impl HallouminateTools {
             } else {
                 response.backlinks.join("\n")
             };
-            Ok::<_, ErrorData>(tool_ok(text, structured))
-        }
-        .await;
-        finish_call(call, result)
+            Ok(tool_ok(text, structured))
+        })
+        .await
     }
 }
 
