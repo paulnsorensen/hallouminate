@@ -237,7 +237,7 @@ async fn single_add_markdown_row(fixture: McpFixture, arguments: Value, outcome:
     let response = tool(&mut mcp, 2, "add_markdown", arguments).await;
     let id = response_request_id(&response);
 
-    let rows = mcp.client_rows_with(&id).await;
+    let rows = mcp.client_rows();
     let [client] = rows.as_slice() else {
         panic!("one client row per tool call: {rows:?}");
     };
@@ -326,7 +326,7 @@ async fn client_row_batch_read_records_tool_outcome() {
         .expect("results");
     assert_eq!(results[1]["error"]["code"], INVALID_PARAMS, "{response}");
 
-    let rows = mcp.client_rows_with(&id).await;
+    let rows = mcp.client_rows();
     let [client] = rows.as_slice() else {
         panic!("one client row per batch call: {rows:?}");
     };
@@ -513,7 +513,7 @@ async fn client_side_rejection_writes_client_row_only() {
     assert_eq!(error_code(&response), Some(INVALID_PARAMS), "{response}");
     let id = error_request_id(&response);
 
-    let client = row_with_id(&mcp.client_rows_with(&id).await, &id);
+    let client = row_with_id(&mcp.client_rows(), &id);
     assert_eq!(client.op, "add_markdown_batch");
     assert_eq!(client_fields(&client).tool, "add_markdown");
     assert_unanswered(&client, Outcome::InvalidParams, &["setup"]);
@@ -551,7 +551,7 @@ async fn oversize_response_is_invalid_params_on_both_rows() {
     assert_eq!(error_code(&response), Some(INVALID_PARAMS), "{response}");
     let id = error_request_id(&response);
 
-    let client = row_with_id(&mcp.client_rows_with(&id).await, &id);
+    let client = row_with_id(&mcp.client_rows(), &id);
     let daemon = harness.row_for(&id).await;
     assert_joined(
         &client,
@@ -799,7 +799,7 @@ async fn handler_stages_setup_and_render() {
     )
     .await;
     let id = ok_request_id(&response);
-    let mcp_row = row_with_id(&mcp.client_rows_with(&id).await, &id);
+    let mcp_row = row_with_id(&mcp.client_rows(), &id);
     let cli_row = cli_ground_row(&harness, tmp.path()).await;
 
     for (row, client, tool_name) in [
