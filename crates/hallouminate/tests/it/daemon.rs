@@ -4157,14 +4157,21 @@ async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_o
         "{message}"
     );
     assert!(!message.contains("private-content-sentinel"), "{message}");
+    // On Windows `:` is a reserved path character, so the sandbox refuses the
+    // citation path itself. The refusal still gives no hint and no content.
+    let reserved = "path contains a Windows reserved character";
     let message = read_miss_message(&client, harness.cwd(), "blocked.md:12").await;
     assert!(
-        message.starts_with("blocked.md:12 does not exist"),
+        message.starts_with("blocked.md:12 does not exist")
+            || (cfg!(windows) && message == reserved),
         "{message}"
     );
     assert!(!message.contains("Use path="), "{message}");
     let message = read_miss_message(&client, harness.cwd(), "linked/notes.md:12").await;
-    assert!(message.contains("symlink"), "{message}");
+    assert!(
+        message.contains("symlink") || (cfg!(windows) && message == reserved),
+        "{message}"
+    );
     assert!(!message.contains("Use path="), "{message}");
     assert!(!message.contains("contains:"), "{message}");
 }
@@ -6198,9 +6205,17 @@ async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
         names.push(entry.file_name().to_str().expect("guard name").to_owned());
     }
     names.sort();
+    // On Windows the owner metadata lives beside the lock, not inside it.
+    #[cfg(unix)]
+    let guards = ["store.lock", "store.lock.diagnostics"];
+    #[cfg(windows)]
+    let guards = [
+        "store.lock",
+        "store.lock.diagnostics",
+        "store.lock.owner.json",
+    ];
     assert_eq!(
-        names,
-        ["store.lock", "store.lock.diagnostics"],
+        names, guards,
         "failed rebuild must leave only the shared lock guards"
     );
 }

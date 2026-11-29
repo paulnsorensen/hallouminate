@@ -944,8 +944,13 @@ async fn row_values_are_well_formed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warnings_are_counted_and_coded() {
+    // `"` cannot be part of a Windows path.
+    #[cfg(unix)]
+    let prefix = "oplog-\"quoted\"-";
+    #[cfg(windows)]
+    let prefix = "oplog-'quoted'-";
     let tmp = tempfile::Builder::new()
-        .prefix("oplog-\"quoted\"-")
+        .prefix(prefix)
         .tempdir()
         .expect("quoted tempdir");
     let Fixture {

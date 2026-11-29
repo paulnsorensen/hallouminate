@@ -4295,7 +4295,8 @@ path = "."
             ground_dir_for(channel::BuildChannel::Release),
             expanded.into_owned(),
         ] {
-            let cfg = parse(&format!("[storage]\nground_dir = \"{written}\"\n"), None)
+            let value = toml::Value::String(written.clone());
+            let cfg = parse(&format!("[storage]\nground_dir = {value}\n"), None)
                 .expect("old template ground_dir");
             assert_eq!(
                 cfg.storage.ground_dir,
