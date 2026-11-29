@@ -1644,9 +1644,15 @@ async fn lost_lock_race_emits_no_client_failure_warning() {
     for log in &logs {
         contents.push_str(&std::fs::read_to_string(log).expect("read daemon log"));
     }
+    let lost_race = contents
+        .lines()
+        .find(|line| line.contains("holds the single-instance lock"));
+    let Some(lost_race) = lost_race else {
+        panic!("a losing daemon must log the lost race, got: {contents}");
+    };
     assert!(
-        contents.contains("holds the single-instance lock"),
-        "a losing daemon must log the lost race at info level, got: {contents}"
+        lost_race.contains(" INFO "),
+        "a losing daemon must log the lost race at info level, got: {lost_race}"
     );
     for line in contents.lines() {
         let client_warning = line.contains("WARN") && line.contains("hallouminate::client");

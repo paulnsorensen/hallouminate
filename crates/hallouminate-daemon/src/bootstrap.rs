@@ -187,11 +187,22 @@ fn open_bootstrap_capture(path: &Path) -> std::io::Result<std::fs::File> {
 /// A missing file (first run) is not an error.
 fn truncate_log_if_oversized(path: &Path, max_bytes: u64) -> std::io::Result<()> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > max_bytes => std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map(|_| ()),
+        Ok(meta) if meta.len() > max_bytes => truncate_existing(path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Truncates `path` without creating it. A capture that an external rotation
+/// moved after the size check is not an error; `open_bootstrap_capture`
+/// creates its replacement.
+fn truncate_existing(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -327,6 +338,15 @@ fn skew_verdict(ours: &str, resp: &DaemonResponse) -> SkewVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncating_a_vanished_capture_is_not_an_error() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("daemon-bootstrap.log");
+        truncate_existing(&path)?;
+        assert!(!path.exists(), "truncation must not create the capture");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

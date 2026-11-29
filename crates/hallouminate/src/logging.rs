@@ -108,7 +108,12 @@ pub fn init(
     role: LogRole,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<LogGuard> {
-    install(&hallouminate_config::xdg::state_dir(), role, std::process::id(), config)
+    install(
+        &hallouminate_config::xdg::state_dir(),
+        role,
+        std::process::id(),
+        config,
+    )
 }
 
 fn install(
@@ -375,12 +380,13 @@ fn owned_locks() -> MutexGuard<'static, BTreeSet<PathBuf>> {
 }
 
 /// Print the first logging problem of this process on stderr and stay silent
-/// about later ones.
+/// about later ones. A failed stderr write is ignored, so a logging problem
+/// never panics the caller or the background writer.
 fn report_once(context: &str, error: &io::Error) {
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!("hallouminate: {context}: {error}");
+    let _ = writeln!(io::stderr().lock(), "hallouminate: {context}: {error}");
 }
 
 fn keep_first(slot: &mut Option<io::Error>, error: io::Error) {
@@ -495,8 +501,8 @@ fn lock_retention(file: &File) -> io::Result<bool> {
 /// Delete log files oldest-first until all of them fit in
 /// `max_total_bytes - max_file_bytes`, which leaves room for one active file.
 /// Only files of `own`'s archives and of families whose lock can be claimed
-/// are deleted. A legacy `hallouminate.log` active file also needs an idle
-/// grace period, because an old-version process writes it without a lock.
+/// are deleted. Legacy `hallouminate.log*` files also need an idle legacy
+/// active file, because an old-version process writes them without a lock.
 /// Without `own` (startup), it also keeps only the newest `MAX_DEAD_FAMILIES`
 /// dead families per pid-family kind and removes orphan lock files.
 /// A pass claims no lock when the files already fit the budget.
@@ -519,6 +525,7 @@ fn prune(
     if !lock_retention(&retention)? {
         return Ok(());
     }
+    let scan = scan_dir(dir)?;
 
     let budget = config.max_total_bytes.saturating_sub(config.max_file_bytes);
     let survey = stat_logs(&scan.logs, |_| {})?;
@@ -536,7 +543,8 @@ fn prune(
     let mut first_error = None;
     let mut remaining = survey;
     if claim_all || !oversized.is_empty() {
-        let files = stat_logs(&scan.logs, |family| {
+        let claimed = scan_dir(dir)?;
+        let files = stat_logs(&claimed.logs, |family| {
             if own != Some(family) && (claim_all || oversized.contains(family)) {
                 claim_owner(dir, family, &mut owners);
             }
@@ -562,11 +570,12 @@ fn remove_excess(
     first_error: &mut Option<io::Error>,
 ) -> Vec<LogFile> {
     let budget = config.max_total_bytes.saturating_sub(config.max_file_bytes);
+    let legacy = legacy_writer(&files);
     let mut eligible = Vec::new();
     for file in files {
         let oversized_archive = file.bytes > config.max_file_bytes
             && file.kind.is_archive()
-            && is_removable(own, &file, owners);
+            && is_removable(own, &file, owners, legacy);
         if oversized_archive {
             if let Err(error) = remove_log_file(&file.path) {
                 keep_first(first_error, error);
@@ -584,11 +593,11 @@ fn remove_excess(
         a.modified
             .cmp(&b.modified)
             .then_with(|| a.family.cmp(&b.family))
-            .then_with(|| a.kind.age_rank().cmp(&b.kind.age_rank()))
+            .then_with(|| retention_rank(a).cmp(&retention_rank(b)))
     });
     let mut remaining = Vec::new();
     for file in eligible {
-        if total <= budget || !is_removable(own, &file, owners) {
+        if total <= budget || !is_removable(own, &file, owners, legacy) {
             remaining.push(file);
             continue;
         }
@@ -668,10 +677,55 @@ fn release_orphan_locks(dir: &Path, scan: &Scan, owners: &mut BTreeMap<LogFamily
     }
 }
 
+/// Tie-break rank for files with the same modification time: lower ranks are
+/// removed first. The legacy `AppendCount` writer gave `.1` to the newest
+/// archive, so legacy archives rank by descending index.
+fn retention_rank(file: &LogFile) -> (u8, u64) {
+    let (tier, index) = file.kind.age_rank();
+    if file.family.0 == LEGACY_FAMILY {
+        return (tier, u64::MAX - index);
+    }
+    (tier, index)
+}
+
+/// Whether an old-version writer may still use the legacy family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyWriter {
+    /// No legacy active file exists, or it has been idle for
+    /// `LEGACY_ACTIVE_GRACE`.
+    Settled,
+    /// The legacy active file changed within `LEGACY_ACTIVE_GRACE`.
+    MaybeLive,
+}
+
+/// The old writer takes no lock and caches its archive names, so removing a
+/// legacy archive under it panics its next rotation. Its active file's idle
+/// time is the only signal that it has exited.
+fn legacy_writer(files: &[LogFile]) -> LegacyWriter {
+    for file in files {
+        let LogFileKind::Active = file.kind else {
+            continue;
+        };
+        if file.family.0 != LEGACY_FAMILY {
+            continue;
+        }
+        let idle = file
+            .modified
+            .elapsed()
+            .is_ok_and(|idle| idle >= LEGACY_ACTIVE_GRACE);
+        return match idle {
+            true => LegacyWriter::Settled,
+            false => LegacyWriter::MaybeLive,
+        };
+    }
+    LegacyWriter::Settled
+}
+
 fn is_removable(
     own: Option<&LogFamily>,
     file: &LogFile,
     owners: &BTreeMap<LogFamily, Claim>,
+    legacy: LegacyWriter,
 ) -> bool {
     if own == Some(&file.family) {
         return match file.kind {
@@ -682,13 +736,13 @@ fn is_removable(
     if !owner_is_dead(&file.family, owners) {
         return false;
     }
-    match file.kind {
-        LogFileKind::Active if file.family.0 == LEGACY_FAMILY => file
-            .modified
-            .elapsed()
-            .is_ok_and(|idle| idle >= LEGACY_ACTIVE_GRACE),
-        LogFileKind::Active | LogFileKind::Archive(_) => true,
+    if file.family.0 == LEGACY_FAMILY {
+        return match legacy {
+            LegacyWriter::Settled => true,
+            LegacyWriter::MaybeLive => false,
+        };
     }
+    true
 }
 
 /// Claim a lock before reading file metadata. Keep live families out of
@@ -1381,6 +1435,7 @@ mod tests {
     }
 
     const CHILD_MODE_VAR: &str = "HALLOUMINATE_LOG_TEST_CHILD";
+    const PANIC_PAYLOAD: &str = "panic-probe-payload-7c1e";
     const CHILD_DIR_VAR: &str = "HALLOUMINATE_LOG_TEST_DIR";
     const CHILD_LINES: usize = 150;
     const HELD_FAMILY: &str = "serve-7";
@@ -1475,6 +1530,24 @@ mod tests {
                 drop(guard);
                 Ok(())
             }
+            "report" => {
+                report_once("probe notice", &io::Error::other("probe error"));
+                Ok(())
+            }
+            "panic" => {
+                let config = LoggingConfig {
+                    max_file_bytes: 1 << 20,
+                    max_total_bytes: 4 << 20,
+                };
+                let guard = install(&dir, LogRole::Cli, std::process::id(), &config)?;
+                let joined = std::thread::Builder::new()
+                    .name("panic-probe".to_owned())
+                    .spawn(|| panic!("{PANIC_PAYLOAD}"))?
+                    .join();
+                anyhow::ensure!(joined.is_err(), "probe thread must panic");
+                drop(guard);
+                Ok(())
+            }
             other => anyhow::bail!("unknown child mode {other}"),
         }
     }
@@ -1562,6 +1635,21 @@ mod tests {
         assert!(
             wait_child(&mut child)?.success(),
             "failed-write child did not shut down cleanly"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notice_on_failing_stderr_does_not_panic() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = child_command("report", dir.path())?
+            .stdout(std::process::Stdio::null())
+            .stderr(File::options().write(true).open("/dev/full")?)
+            .spawn()?;
+        assert!(
+            wait_child(&mut child)?.success(),
+            "a stderr write failure must not panic the notice"
         );
         Ok(())
     }
@@ -1988,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn recently_written_legacy_active_file_survives_pruning() -> anyhow::Result<()> {
+    fn recently_written_legacy_family_survives_pruning() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let active = dir.path().join("hallouminate.log");
         let archive = dir.path().join("hallouminate.log.1");
@@ -2004,7 +2092,10 @@ mod tests {
             max_total_bytes: 150,
         };
         prune(dir.path(), None, &config)?;
-        assert!(!archive.exists(), "legacy archive survived the budget");
+        assert!(
+            archive.exists(),
+            "legacy archive was removed while its writer may still rotate it"
+        );
         assert!(active.exists(), "live legacy active file was removed");
         Ok(())
     }
@@ -2071,33 +2162,54 @@ mod tests {
 
     #[test]
     fn panic_after_init_is_recorded_in_the_log_file() -> anyhow::Result<()> {
-        const PAYLOAD: &str = "panic-probe-payload-7c1e";
         let dir = tempfile::tempdir()?;
-        let config = LoggingConfig {
-            max_file_bytes: 1 << 20,
-            max_total_bytes: 4 << 20,
-        };
+        let mut child = child_command("panic", dir.path())?
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        assert!(wait_child(&mut child)?.success(), "panic child failed");
 
-        let guard = install(dir.path(), LogRole::Cli, 4242, &config)?;
-        let joined = std::thread::Builder::new()
-            .name("panic-probe".to_owned())
-            .spawn(|| panic!("{PAYLOAD}"))?
-            .join();
-        assert!(joined.is_err(), "probe thread must panic");
-        drop(guard);
-
-        let log = std::fs::read_to_string(dir.path().join("cli-4242.log"))?;
+        let log = std::fs::read_to_string(dir.path().join(format!("cli-{pid}.log")))?;
         assert!(
             log.contains("thread 'panic-probe' panicked at"),
             "panic line missing from log:\n{log}"
         );
         assert!(
-            log.contains(PAYLOAD),
+            log.contains(PANIC_PAYLOAD),
             "panic payload missing from log:\n{log}"
         );
         assert!(
             log.contains("hallouminate::panic"),
             "panic target missing:\n{log}"
+        );
+        Ok(())
+    }
+
+    fn write_aged(path: &Path, age: SystemTime) -> anyhow::Result<()> {
+        std::fs::write(path, [b'x'; 64])?;
+        File::options().write(true).open(path)?.set_modified(age)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ties_remove_the_older_archive_first() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tie = UNIX_EPOCH + Duration::from_secs(1);
+        write_aged(&dir.path().join("hallouminate.log.1"), tie)?;
+        write_aged(&dir.path().join("hallouminate.log.2"), tie)?;
+        let config = LoggingConfig {
+            max_file_bytes: 64,
+            max_total_bytes: 128,
+        };
+        prune(dir.path(), None, &config)?;
+        assert!(
+            dir.path().join("hallouminate.log.1").exists(),
+            "the newest legacy archive was removed"
+        );
+        assert!(
+            !dir.path().join("hallouminate.log.2").exists(),
+            "the oldest legacy archive was kept"
         );
         Ok(())
     }
