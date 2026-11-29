@@ -434,7 +434,10 @@ fn insert_into_tree(node: &mut TreeNode, rel: &Path, entry: FileEntry, root_abs:
             } else {
                 format!("{}/{}", node.path, head_str)
             };
-            let child_abs = root_abs.join(&child_rel);
+            let mut child_abs = root_abs.to_path_buf();
+            for part in child_rel.split('/') {
+                child_abs.push(part);
+            }
             node.subdirs.push(TreeNode {
                 path: child_rel,
                 absolute_path: child_abs.to_string_lossy().into_owned(),
@@ -2572,6 +2575,32 @@ mod tests {
         assert_eq!(adapters.subdirs.len(), 1);
         assert_eq!(adapters.subdirs[0].path, "adapters/nested");
         assert_eq!(adapters.subdirs[0].files[0].path, "adapters/nested/deep.md");
+    }
+
+    #[test]
+    fn build_corpus_tree_joins_nested_absolute_paths_by_component() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(root.join("a").join("b").join("file.md"), "# File").unwrap();
+        let corpus = CorpusConfig {
+            name: "nested".into(),
+            paths: vec![root.to_string_lossy().into_owned()],
+            globs: vec!["**/*.md".into()],
+            exclude: vec![],
+            global: false,
+        };
+        let tree = build_corpus_tree(&corpus).unwrap();
+        let canonical_root = std::fs::canonicalize(root).unwrap();
+        let nested = &tree.subdirs[0].subdirs[0];
+        assert_eq!(nested.path, "a/b");
+        let expected = canonical_root.join("a").join("b");
+        assert_eq!(PathBuf::from(&nested.absolute_path), expected);
+        assert!(
+            Path::new(&nested.absolute_path).is_dir(),
+            "nested absolute_path must exist: {}",
+            nested.absolute_path
+        );
     }
 
     #[test]
