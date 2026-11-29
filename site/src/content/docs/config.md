@@ -130,12 +130,15 @@ operations = true                    # set false to write no rows
 operations_max_total_bytes = 52428800 # 50 MiB across all segments
 ```
 
-The log is on by default. When the segments together pass
-`operations_max_total_bytes`, the daemon deletes the oldest segments after its
-own append. It never deletes the segment for the current UTC date, and other
-processes never delete segments. Each process reads both keys once at its
-start. Both keys are baseline-owned like the rest of `[logging]`, so a
-repository configuration that sets them to a non-default value is an error.
+The log is on by default. Rows are best effort: when the daemon row queue is
+full or a row write fails, the row is dropped and the operation result does
+not change. A missing row does not prove that an operation did not run. When the
+segments together pass `operations_max_total_bytes`, the daemon deletes the
+oldest segments after its own append. It never deletes the segment for the
+current UTC date, and other processes never delete segments. Each process
+reads both keys once at its start. Both keys are baseline-owned like the rest
+of `[logging]`, so a repository configuration that sets them to a non-default
+value is an error.
 
 See [Operations log](/hallouminate/operations-log/) for the row schema.
 

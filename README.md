@@ -283,7 +283,10 @@ thin clients that talk to it over a Unix domain socket.
 - **Operations log** — each operation appends JSON rows to
   `operations-YYYY-MM-DD.jsonl` in the same state directory (read with the glob
   `operations-*.jsonl`). Disable it with `[logging].operations = false`.
-  `[logging].operations_max_total_bytes` caps all segments (default 50 MiB).
+  `[logging].operations_max_total_bytes` is a retention target for all
+  segments (default 50 MiB). The daemon deletes the oldest segments toward
+  it, but it keeps the segment for the current UTC date, and clients do not
+  delete segments.
   Schema and examples:
   [Operations log](https://paulnsorensen.github.io/hallouminate/operations-log/).
 - **Windows** — the daemon model is Unix-only; see

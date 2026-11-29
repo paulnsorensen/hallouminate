@@ -6,6 +6,11 @@ Hallouminate appends one JSON row for each daemon operation and one for each
 client call to a local operations log. A row says how an operation ended and
 where its time went. This page is the stable contract for **schema version 1**.
 
+Rows are best effort. When the daemon row queue is full or a row write fails,
+the row is dropped and the operation result does not change. The row counts
+and the joins on this page are therefore not guaranteed. A missing row does
+not prove that an operation did not run.
+
 ## Where the log lives
 
 The log is a set of daily segment files in the state directory of the build
@@ -32,8 +37,10 @@ operations = true                     # default; set false to write no rows
 operations_max_total_bytes = 52428800 # default; 50 MiB across all segments
 ```
 
-Both keys are baseline-owned like the rest of `[logging]`, so a repository
-config that sets them is an error. See [Configuration](/hallouminate/config/).
+Both keys are baseline-owned like the rest of `[logging]`. A repository config
+that sets them to a non-default value is an error. A repository config that
+sets them to their default values merges, and the baseline values stay in use.
+See [Configuration](/hallouminate/config/).
 When `[logging] operations` is `false`, the `request_id` is still generated and
 returned. Only the daemon deletes old segments, oldest first, and it never
 deletes the segment for the current UTC date.
@@ -54,7 +61,8 @@ line, or invalid UTF-8) writes one `daemon_op` row with outcome
 request line writes no row.
 
 `daemon status`, `daemon stop`, and `daemon restart` each write a `client_call`
-row. The internal `Ping` probe of the daemon bootstrap writes none.
+row. The internal `Ping` probe of the daemon bootstrap writes no `client_call`
+row. The daemon still writes one `daemon_op` row with op `ping` for it.
 
 ## Common fields
 
@@ -95,7 +103,7 @@ error, and the row records that outcome with the stages that ran.
 | `client` | `mcp` for the MCP server, `cli` for a CLI command. |
 | `tool` | MCP tool name on an `mcp` row, subcommand name on a `cli` row. |
 | `stages` | Object that maps a handler stage name to milliseconds. |
-| `daemon_round_trip_ms` | Time from the send of the request to the answer, or `null` when no answer arrived. |
+| `daemon_round_trip_ms` | Time from the socket connect to the arrival of the reply line, or `null` when no answer arrived. |
 | `response_bytes` | Byte length of the daemon response that the client received, or `null` when no answer arrived. |
 
 The `outcome` of a `client_call` row is the result that the caller receives.
@@ -233,11 +241,15 @@ reached. It has no `render` stage:
 ## Join the two rows with DuckDB
 
 DuckDB reads the segments directly. This query shows, for each call with an
-`ok` outcome, the server time, the client time, and the time that passed
-outside the daemon. A batch can be `ok` when some items got no answer. For
-such a batch, `daemon_ms` includes the unanswered items, so the transport time
-can be low or negative. It sums the `daemon_op` rows of each
-`request_id` first, because a batch call has one `daemon_op` row per item:
+`ok` outcome, the server time, the client time, and the residual time outside
+the measured daemon operation. `transport_ms` is the round trip minus
+`daemon_ms`. It includes the socket exchange and the daemon-side work before
+and after the measured operation, such as the write of the response. It does
+not isolate the time outside the daemon process. A batch can be `ok` when some
+items got no answer. For such a batch, `daemon_ms` includes the unanswered
+items, so the transport time can be low or negative. It sums the `daemon_op`
+rows of each `request_id` first, because a batch call has one `daemon_op` row
+per item:
 
 ```sql
 WITH ops AS (
