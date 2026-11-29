@@ -118,6 +118,8 @@ fn render_outline(response: &GroundResponse, strip_prefix: Option<&str>) -> Stri
 fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Option<&str>) {
     let display_path = match strip_prefix {
         Some(prefix) => match std::path::Path::new(path).strip_prefix(prefix) {
+            // A corpus root that is one file equals the document path.
+            Ok(relative) if relative.as_os_str().is_empty() => path.to_string(),
             Ok(relative) => relative.display().to_string(),
             Err(_error) => path.to_string(),
         },
@@ -261,6 +263,21 @@ mod tests {
         assert!(
             !out.contains("/home/u/.cheese/research/cheese-flow/"),
             "no residual prefix: {out}"
+        );
+    }
+
+    #[test]
+    fn outline_keeps_the_path_when_the_prefix_is_the_document() {
+        let response = fixture();
+        let document = "/home/u/.cheese/research/cheese-flow/INDEX.md";
+        let opts = RenderOpts {
+            path_prefix_strip: Some(document.into()),
+            ..Default::default()
+        };
+        let out = render(&response, Format::Outline, &opts);
+        assert!(
+            out.contains(&format!("{document}  (0.873)")),
+            "a corpus root that is one file keeps its path: {out}"
         );
     }
 
