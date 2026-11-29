@@ -197,7 +197,7 @@ test("AC-20 Windows CI runners and timeout", () => {
   const jobBody = (name) => ci.match(new RegExp(`^  ${name}:\\n((?:    .*\\n|\\n)+)`, "m"))[1];
   const windowsJob = jobBody("windows");
   assert.match(windowsJob, /^    runs-on: windows-2022$/m);
-  assert.match(windowsJob, /^    timeout-minutes: 60$/m);
+  assert.match(windowsJob, /^    timeout-minutes: 90$/m);
   assert.match(jobBody("npm-installer"), /os: \[[^\]]*windows-2022[^\]]*\]/);
   assert.match(jobBody("verification-lease"), /os: \[[^\]]*windows-2022[^\]]*\]/);
   assert.equal(ci.includes("windows-latest"), false);

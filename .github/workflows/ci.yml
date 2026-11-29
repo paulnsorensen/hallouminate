@@ -28,7 +28,10 @@ jobs:
   windows:
     name: Windows MSVC verification
     runs-on: windows-2022
-    timeout-minutes: 60
+    # A run with no build cache takes about 60 minutes: `just verify` builds
+    # with one Cargo job. A job that is cancelled at the limit saves no cache,
+    # so each later run would be cold too.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
