@@ -295,6 +295,14 @@ impl OpLog {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(windows)]
+        {
+            // An append-only handle cannot truncate a torn row on Windows.
+            // Every write follows a seek to the end under the file lock.
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+            options.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE);
+        }
         let mut file = options.open(self.segment_path(date))?;
         file.lock()?;
         recover_unterminated_row(&mut file)?;
@@ -459,7 +467,11 @@ fn recover_unterminated_row(file: &mut File) -> io::Result<()> {
     match row {
         Ok(_row) => file.write_all(b"\n"),
         Err(error) if error.is_io() => Err(error.into()),
-        Err(_torn_or_corrupt_tail) => file.set_len(start),
+        Err(_torn_or_corrupt_tail) => {
+            file.set_len(start)?;
+            file.seek(SeekFrom::End(0))?;
+            Ok(())
+        }
     }
 }
 
