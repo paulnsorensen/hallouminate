@@ -22,16 +22,20 @@ Nightly and stable are both release channels. They share one set of directories 
 | Default ground dir | `~/.local/share/hallouminate/ground` | `~/.local/share/hallouminate-dev/ground` |
 | Default socket | `<account-home>/.cache/hallouminate/daemon.sock` | `<account-home>/.cache/hallouminate-dev/daemon.sock` |
 | State dir | `$XDG_STATE_HOME/hallouminate` (or `~/.local/state/hallouminate`) | same, with `hallouminate-dev` |
-| Process log | `<state dir>/hallouminate.log` | same |
+| Process logs | `<state dir>/daemon.log`, `serve-<pid>.log`, `cli-<pid>.log` | same |
+| Operations log | `<state dir>/operations-YYYY-MM-DD.jsonl` | same |
 | Bootstrap log | `<state dir>/daemon-bootstrap.log` | same |
 | Embed cache | `~/.cache/hallouminate/fastembed` | shared, the same path |
+
+Before 2026-11-29, every process wrote one shared `<state dir>/hallouminate.log`. PR #788 replaced it with one file per process. See [[per-process-log-files]]. The operations log shipped on the same date in PR #755. See [[operations-log-implementation]].
 
 Evidence:
 
 - Ground dir: `ground_dir_for` formats `~/.local/share/{app_dir}/ground` (`crates/hallouminate-config/src/lib.rs:1643-1645`).
 - Socket: `canonical_socket_path` joins `.cache/<app_dir>/daemon.sock` to the account home (`crates/hallouminate-daemon/src/socket.rs:112-117`). See [[daemon-canonical-identity-004]].
 - State dir: `xdg::state_dir()` joins `app_dir` (`crates/hallouminate-config/src/xdg.rs:17-25`).
-- Process log: `logging::init` passes `state_dir()` to `log_writer` (`crates/hallouminate/src/logging.rs:35`), which opens `hallouminate.log` (`logging.rs:67`). The module doc at `logging.rs:3-5` still names `$XDG_STATE_HOME/hallouminate/`; the code is channel-aware.
+- Process logs: `logging::init` passes `xdg::state_dir()` to `install` (`crates/hallouminate/src/logging.rs:117-127`). The module doc names the three file families (`logging.rs:1-36`). It still names `$XDG_STATE_HOME/hallouminate/` (`logging.rs:3-4`); the code is channel-aware.
+- Operations log: `OpLog::from_config` resolves the state directory (`crates/hallouminate-daemon/src/oplog/writer.rs:117`).
 - Bootstrap log: `crates/hallouminate-daemon/src/bootstrap.rs:83`.
 
 A dev build has its own socket. So its `serve` never connects to, or restarts, the installed daemon.
@@ -67,7 +71,8 @@ The release guard was rehearsed on a PR before it shipped. See [[release-ceremon
 - [[daemon-canonical-identity-004]] — the default socket is one per build channel.
 - [[daemon-and-cli]] — socket resolution and the single-instance lock.
 - [[config-layering]] — `storage.ground_dir` and `embeddings.cache_dir` are baseline-only.
+- [[per-process-log-files]] — the process log files and their retention.
 
 [^790]: PR #790, merge commit `c5f8e94` ("fix(daemon): isolate dev-build data dirs and quiet lock-race losers").
 
-_Source: PR #790 · Updated: 2026-11-29_
+_Source: PR #790; PR #788; PR #755 · Updated: 2026-11-29 · Supersedes: the shared `hallouminate.log` row (before 2026-11-29)_
