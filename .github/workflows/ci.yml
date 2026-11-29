@@ -197,7 +197,8 @@ jobs:
         # #[ignore]-gated and is not run here.
         env:
           HF_HUB_OFFLINE: "1"
-        run: cargo nextest run --workspace --locked
+        # DIAGNOSTIC ONLY, never merge: list every failing test in one run.
+        run: cargo nextest run --workspace --locked --no-fail-fast
       - name: Doctests
         # nextest does not run doctests; run them separately so the doc
         # examples in hallouminate-domain stay covered.
