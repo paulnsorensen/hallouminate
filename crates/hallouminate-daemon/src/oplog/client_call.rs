@@ -176,6 +176,17 @@ impl Drop for ClientCall {
             CallState::Written => {}
             CallState::Open => {
                 self.answered_at = None;
+                self.outcome = match self.outcome {
+                    Some(Outcome::Cancelled(reason)) => Some(Outcome::Cancelled(reason)),
+                    Some(
+                        Outcome::Ok
+                        | Outcome::InvalidParams
+                        | Outcome::Internal
+                        | Outcome::Retryable
+                        | Outcome::Unavailable,
+                    )
+                    | None => None,
+                };
                 self.write(Outcome::Cancelled(Reason::Shutdown));
             }
         }
@@ -240,6 +251,26 @@ mod tests {
         call.finish(Outcome::Ok);
         let row = written_row(dir.path());
         assert_eq!(row.outcome, Outcome::Retryable);
+    }
+
+    #[test]
+    fn drop_after_a_recorded_failure_writes_a_cancelled_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut call = call(dir.path());
+        call.record(Outcome::InvalidParams, Some(answer()));
+        drop(call);
+        let row = written_row(dir.path());
+        assert_eq!(row.outcome, Outcome::Cancelled(Reason::Shutdown));
+    }
+
+    #[test]
+    fn drop_after_a_recorded_timeout_keeps_the_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut call = call(dir.path());
+        call.unanswered(Outcome::Cancelled(Reason::Timeout));
+        drop(call);
+        let row = written_row(dir.path());
+        assert_eq!(row.outcome, Outcome::Cancelled(Reason::Timeout));
     }
 
     #[test]
