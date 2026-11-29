@@ -58,10 +58,12 @@ const LEGACY_LOG_SUFFIX: &str = ".log";
 const DAEMON_FAMILY: &str = "daemon";
 const LEGACY_FAMILY: &str = "hallouminate";
 const PID_FAMILY_PREFIXES: [&str; 3] = ["daemon-", "serve-", "cli-"];
-const LOCK_ATTEMPTS: u32 = 50;
+/// Wall-clock budget to claim one log family. It stays below the 1 s that
+/// `WorkerGuard` waits at shutdown, so a first write still lands in a file.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_DEAD_FAMILIES: usize = 32;
-const RETENTION_WAIT_ATTEMPTS: u32 = 100;
+const RETENTION_WAIT: Duration = Duration::from_secs(1);
 const LEGACY_ACTIVE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const OPEN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const RETENTION_LOCK: &str = ".log-retention";
@@ -476,13 +478,10 @@ impl FamilyLock {
     }
 
     fn wait_for(dir: &Path, family: &LogFamily) -> io::Result<Option<Self>> {
-        for _ in 0..LOCK_ATTEMPTS {
-            match Self::try_claim(dir, family)? {
-                Claim::Acquired(lock) => return Ok(Some(lock)),
-                Claim::Held => std::thread::sleep(LOCK_RETRY_DELAY),
-            }
-        }
-        Ok(None)
+        retry_until(LOCK_WAIT, || match Self::try_claim(dir, family)? {
+            Claim::Acquired(lock) => Ok(Some(lock)),
+            Claim::Held => Ok(None),
+        })
     }
 }
 
@@ -501,17 +500,37 @@ fn remove_log_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Repeat `attempt` until it returns a value or `budget` of wall-clock time
+/// passes. Returns `None` when the budget runs out.
+///
+/// The budget is a deadline, not an attempt count, because a short sleep can
+/// take many times its length on a loaded host.
+fn retry_until<T>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(value) = attempt()? {
+            return Ok(Some(value));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(LOCK_RETRY_DELAY));
+    }
+}
+
 /// Take the retention lock, waiting a bounded time. Returns `false` when a
 /// stuck holder keeps it, so the caller skips its pass.
 fn lock_retention(file: &File) -> io::Result<bool> {
-    for _ in 0..RETENTION_WAIT_ATTEMPTS {
-        match file.try_lock() {
-            Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(false)
+    let locked = retry_until(RETENTION_WAIT, || match file.try_lock() {
+        Ok(()) => Ok(Some(())),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    })?;
+    Ok(locked.is_some())
 }
 
 /// Delete log files oldest-first until all of them fit in
@@ -2175,6 +2194,25 @@ mod tests {
             }
         }
         assert_eq!(kept, MAX_DEAD_FAMILIES);
+        Ok(())
+    }
+
+    #[test]
+    fn lock_wait_ends_by_its_deadline_when_each_attempt_oversleeps() -> anyhow::Result<()> {
+        let mut attempts = 0_u32;
+        let started = Instant::now();
+        let claimed = retry_until(LOCK_WAIT, || {
+            attempts += 1;
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(None::<()>)
+        })?;
+        let elapsed = started.elapsed();
+        assert!(claimed.is_none());
+        assert!(attempts > 1, "the wait made only {attempts} attempt");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the wait took {elapsed:?}, longer than the WorkerGuard shutdown window"
+        );
         Ok(())
     }
 
