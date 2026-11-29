@@ -1059,7 +1059,7 @@ impl ActiveLog {
             }
             Err(error) => {
                 report_once("rotate log file", &error);
-                self.file.set_len(0)?;
+                truncate_active(&self.file, &active)?;
             }
         }
         self.len = 0;
@@ -1076,6 +1076,18 @@ fn open_append(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+#[cfg(unix)]
+fn truncate_active(file: &File, _active: &Path) -> io::Result<()> {
+    file.set_len(0)
+}
+
+/// An append-only handle cannot truncate on Windows. A second handle with
+/// write access can, and the append handle then writes at the new end.
+#[cfg(windows)]
+fn truncate_active(_file: &File, active: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(active)?.set_len(0)
 }
 
 fn reap_legacy_dated_logs(dir: &Path) -> std::io::Result<()> {
