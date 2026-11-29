@@ -32,8 +32,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Install protobuf compiler and ripgrep
-        run: choco install protoc ripgrep --yes --no-progress
+      - name: Install protoc
+        # From GitHub releases, like the other jobs. lancedb needs it.
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install ripgrep
+        # The Chocolatey feed can time out and still exit 0 with nothing
+        # installed. Retry until `rg` is on PATH.
+        shell: pwsh
+        run: |
+          foreach ($attempt in 1..5) {
+            choco install ripgrep --yes --no-progress
+            if (Get-Command rg -ErrorAction SilentlyContinue) {
+              rg --version
+              exit 0
+            }
+            Write-Output "ripgrep install failed (attempt $attempt/5) - retrying in 20s"
+            Start-Sleep -Seconds 20
+          }
+          Write-Output "::error::could not install ripgrep after 5 attempts"
+          exit 1
       - name: Install Rust components
         run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2

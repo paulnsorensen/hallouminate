@@ -160,7 +160,11 @@ jobs:
           exit 1
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
-        run: choco install protoc --yes --no-progress
+        # protoc from GitHub releases, like ci.yml. The Chocolatey feed can
+        # time out and still exit 0 with nothing installed.
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Expose Xcode compiler runtime
         if: ${{ startsWith(matrix.runner, 'macos-') }}
         # The prebuilt onnxruntime (ort-sys) uses Objective-C `@available`, which
