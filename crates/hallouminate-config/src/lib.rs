@@ -135,10 +135,18 @@ impl Default for EmbeddingsConfig {
 /// Process-wide file logging limits loaded from the XDG baseline config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Maximum bytes in the active log or any numbered archive (default 10 MiB).
+    /// Write and rotation limit for one log file (default 10 MiB). The writer
+    /// rotates before an append would pass it. Pruning removes oversized
+    /// archives of families it can claim; it does not remove a file at an
+    /// active path only because of its size.
     #[serde(default = "default_max_log_file_bytes")]
     pub max_file_bytes: u64,
-    /// Maximum bytes retained across the active log and all archives (default 100 MiB).
+    /// Target for the bytes retained across all hallouminate log files in the
+    /// state directory (default 100 MiB).
+    ///
+    /// This is a soft bound. Pruning reserves room for one active file and
+    /// never deletes files of a live process, so the directory can reach
+    /// `max_total_bytes` plus `max_file_bytes` for each live process.
     #[serde(default = "default_max_log_total_bytes")]
     pub max_total_bytes: u64,
 }
