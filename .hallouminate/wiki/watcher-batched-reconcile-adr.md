@@ -16,6 +16,17 @@ These are the decisions for the approved `watcher-batched-reconcile` spec (mold 
   - `canonical_event_path` picks the deepest match across both the `watched` and `canonical_watched` forms, so a nested symlinked root wins over a shallower plain root.
   - Each batch sorts its operations by path, so the batch order and the `remaining` split are deterministic.
 
+## Missing-root retirement and failure log coalescing (PR #786)
+
+Registrations for deleted temp directories and removed worktrees used to stay forever. The watcher retried each one on every tick. One incident logged about 790 `reconcile pass failed` warnings. A symlinked file logged about 316 `no-follow read failed` warnings, one for each event. PR #786 fixed both in `crates/hallouminate-daemon/src/watch/mod.rs`.
+
+- **Decision:** <certain> Each reconcile tick counts root absence for every retirable registration. After `MISSING_ROOT_RETIRE_TICKS` (3) consecutive absent ticks, the registration retires through `cleanup_retired_registration`. The watcher logs one `info!` with the corpus and root. A root that exists resets the count. A root whose `try_exists` call fails also resets the count.
+- **Retirable means nothing will declare the registration again.** It is a repo-layer registration whose `.hallouminate/config.toml` is gone. It is also a baseline registration that the baseline config does not declare. A declared baseline root stays registered while absent, so the watch-on-creation contract of ADR-004 still holds. A repo-layer root whose config file exists is never retired.
+- **Why the config check matters:** `reload_repo_layer` runs on each tick. Without the check, it would add a retired repo-layer corpus again on the next tick.
+- **Amendment to ADR-004:** this is a second deletion rule. ADR-004 in [[worktree-index-provisioning-adr]] rejected a second rule. The rule is narrow: it applies only after three absent ticks and only to undeclared registrations.
+- **Log coalescing:** `repeats_last_error` in `watch/registry.rs` logs an identical repeated catch-up error at `debug`, not `warn`. `report_path_failure` sends the symlink no-follow failure through `FailureCoalescer`. The no-follow defense itself is unchanged.
+- **Test seam:** the tick body moved into `run_reconcile_tick`, so tests drive the real tick path.
+
 ## Related
 
 - The watch registry design: `worktree-index-provisioning-adr.md` ADR-004.
@@ -24,5 +35,5 @@ These are the decisions for the approved `watcher-batched-reconcile` spec (mold 
 
 [^restart-recovery]: `crates/hallouminate-daemon/src/watch/mod.rs`: `build_reconcile_ops`, `apply_reconcile_ops`, and `degrade_installed`.
 
-_Source: PR #535 review and native registration recovery; pins bumped by PR #734 · Updated: 2026-11-15 · Supersedes: clearing installed registrations after stream restart failure._
+_Source: PR #535 review and native registration recovery; pins bumped by PR #734; missing-root retirement by PR #786 · Updated: 2026-11-15 · Supersedes: clearing installed registrations after stream restart failure._
 

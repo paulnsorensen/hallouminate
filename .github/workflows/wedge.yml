@@ -29,14 +29,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.8"
+          version: "0.13.9"
           enable-cache: false
       - name: ingest-ledger CLI tests
         working-directory: plugins/hallouminate/skills/wiki-ingest
         run: uv run --locked --project . python -m unittest discover -s tests -v
-      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@bdeeaed45cb5ae18ffee5c648aca1c7c1dc2a031 # main
+      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@dc30037b79e78437e24a6fb1d189a386a51379d1 # main
         with:
           command: check
           roots: plugins/hallouminate/skills
@@ -58,7 +58,7 @@ jobs:
           persist-credentials: false
       # `branch: main` refuses a commit that main does not contain, so a
       # workflow_dispatch from another ref cannot publish.
-      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@bdeeaed45cb5ae18ffee5c648aca1c7c1dc2a031 # main
+      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@dc30037b79e78437e24a6fb1d189a386a51379d1 # main
         with:
           command: publish
           roots: plugins/hallouminate/skills

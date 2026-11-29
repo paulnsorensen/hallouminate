@@ -83,19 +83,12 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
     // anything emitted before the subscriber installs (panics, early
     // config errors) and is the fallback diagnostic when the daemon
     // refuses to come up.
-    let log_path = hallouminate_config::xdg::xdg_path(
-        "XDG_STATE_HOME",
-        "~/.local/state",
-        &["hallouminate", "daemon-bootstrap.log"],
-    );
+    let log_path = hallouminate_config::xdg::state_dir().join("daemon-bootstrap.log");
     if let Some(dir) = log_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     truncate_log_if_oversized(&log_path, MAX_BOOTSTRAP_LOG_BYTES)?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    let log = open_bootstrap_capture(&log_path)?;
     let log_err = log.try_clone()?;
 
     let exe = std::env::current_exe()?;
@@ -187,6 +180,24 @@ pub(super) fn has_explicit_socket_override(env_value: Option<&std::ffi::OsStr>) 
     env_value.is_some_and(|v| !v.is_empty())
 }
 
+fn open_bootstrap_capture(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // `mode` applies only at creation, so tighten a capture from an older install.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// Caps `daemon-bootstrap.log` at `max_bytes` before the next append. Called
 /// once per `ensure_daemon_running` invocation, right before the log is
 /// (re)opened in append mode, so a log that grew past the cap on a prior
@@ -194,7 +205,22 @@ pub(super) fn has_explicit_socket_override(env_value: Option<&std::ffi::OsStr>) 
 /// A missing file (first run) is not an error.
 fn truncate_log_if_oversized(path: &Path, max_bytes: u64) -> std::io::Result<()> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > max_bytes => std::fs::File::create(path).map(|_| ()),
+        Ok(meta) if meta.len() > max_bytes => truncate_existing(path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Truncates `path` without creating it. A capture that an external rotation
+/// moved after the size check is not an error; `open_bootstrap_capture`
+/// creates its replacement.
+fn truncate_existing(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -224,10 +250,10 @@ async fn running_daemon_verdict(socket: &Path) -> (SkewVerdict, Option<String>) 
             return (SkewVerdict::Restart, None);
         }
     };
-    let probe = client.call_raw(DaemonRequest {
-        cwd: std::env::current_dir().unwrap_or_default(),
-        payload: DaemonRequestPayload::Ping,
-    });
+    let probe = client.call_raw_quiet(DaemonRequest::new(
+        std::env::current_dir().unwrap_or_default(),
+        DaemonRequestPayload::Ping,
+    ));
     match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
         Ok(Ok(resp)) => (
             skew_verdict(super::ipc::BUILD_IDENTITY, &resp),
@@ -332,6 +358,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncating_a_vanished_capture_is_not_an_error() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("daemon-bootstrap.log");
+        truncate_existing(&path)?;
+        assert!(!path.exists(), "truncation must not create the capture");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_bootstrap_capture_is_owner_only() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("daemon-bootstrap.log");
+        open_bootstrap_capture(&path)?;
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "bootstrap capture permits group or other access"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unset_socket_env_does_not_bypass_spawn() {
         assert!(!has_explicit_socket_override(None));
     }
@@ -395,6 +447,149 @@ mod tests {
         );
         assert_eq!(theirs.as_deref(), Some(super::super::ipc::BUILD_IDENTITY));
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn running_daemon_probe_emits_no_client_warning_on_unusable_replies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
+        let server = tokio::spawn(async move {
+            for reply in [Some("not json\n"), None] {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut line = String::new();
+                    tokio::io::BufReader::new(read_half)
+                        .read_line(&mut line)
+                        .await
+                        .expect("read request");
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(reply) = reply {
+                        write_half
+                            .write_all(reply.as_bytes())
+                            .await
+                            .expect("write reply");
+                    }
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..2 {
+            let (verdict, theirs) = running_daemon_verdict(&socket).await;
+            assert_eq!(verdict, SkewVerdict::Restart);
+            assert_eq!(theirs, None);
+        }
+        server.await.expect("server task");
+
+        let events = capture.events_for("hallouminate::client");
+        for event in &events {
+            assert!(
+                event.level > tracing::Level::INFO,
+                "the probe must not log at WARN or above: {event:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn version_probe_writes_no_client_row_and_status_writes_one() {
+        use super::super::ipc::{DebtLevel, PongResult, StatusReport, TripState, WatcherCounters};
+        use super::super::lifecycle::status_with;
+        use super::super::oplog::{
+            Client, ClientCall, OpLog, OperationRecord, Outcome, RecordKind,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let log_dir = dir.path().join("state");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
+        let server = tokio::spawn(async move {
+            let responses = [
+                DaemonResponse::ok(&PongResult {
+                    version: super::super::ipc::BUILD_IDENTITY.to_string(),
+                }),
+                DaemonResponse::ok(&StatusReport {
+                    per_task: Vec::new(),
+                    debt: DebtLevel::Ok,
+                    defer_count: 0,
+                    watcher: WatcherCounters::default(),
+                    trips: TripState::None,
+                    degraded_watch_roots: 0,
+                }),
+            ];
+            for response in responses {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(read_half);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.expect("read request");
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let mut response =
+                        serde_json::to_string(&response).expect("serialize response");
+                    response.push('\n');
+                    write_half
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("write response");
+                    break;
+                }
+            }
+        });
+        let oplog = OpLog::in_dir(&log_dir, &hallouminate_config::LoggingConfig::default());
+        let rows = |dir: &Path| -> Vec<OperationRecord> {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut rows = Vec::new();
+            for entry in entries {
+                let path = entry.expect("log dir entry").path();
+                for line in std::fs::read_to_string(&path)
+                    .expect("read segment")
+                    .lines()
+                {
+                    rows.push(serde_json::from_str::<OperationRecord>(line).expect("row json"));
+                }
+            }
+            rows
+        };
+
+        let (verdict, _) = running_daemon_verdict(&socket).await;
+
+        assert_eq!(
+            verdict,
+            SkewVerdict::Adopt,
+            "the probe reached the test daemon"
+        );
+        assert!(
+            rows(&log_dir).is_empty(),
+            "the bootstrap version probe must write no client_call row"
+        );
+
+        let mut call = ClientCall::start(&oplog, Client::Cli, "status", "status", None);
+        status_with(&socket, Some(&mut call))
+            .await
+            .expect("status call");
+        call.finish(Outcome::Ok);
+        server.await.expect("server task");
+
+        let [row] = <[OperationRecord; 1]>::try_from(rows(&log_dir))
+            .expect("the lifecycle status command writes exactly one row");
+        assert_eq!(row.op, "status");
+        assert_eq!(row.outcome, Outcome::Ok);
+        let RecordKind::ClientCall(fields) = row.kind else {
+            panic!("status row must be a client_call row, got {:?}", row.kind);
+        };
+        assert_eq!(fields.client, Client::Cli);
     }
 
     // ── Curd C: version-skew detection ───────────────────────────────────

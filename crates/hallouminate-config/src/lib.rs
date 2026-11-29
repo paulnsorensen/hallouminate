@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod xdg;
 use std::path::{Path, PathBuf};
 
@@ -24,8 +25,8 @@ const DEFAULT_FAILURE_REMINDER_SECS: u64 = 60;
 const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 60;
 const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_LOG_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+const DEFAULT_OPERATIONS_MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_EMBED_CACHE: &str = "~/.cache/hallouminate/fastembed";
-const DEFAULT_GROUND_DIR: &str = "~/.local/share/hallouminate/ground";
 // #139: crossencoder rerank timeout, configurable via `[search].rerank_timeout_ms`.
 // 2s covers the measured ~1.25s median rerank for the default N=50 candidate
 // pool — see `domain::search::crossencoder` for the latency rationale.
@@ -108,7 +109,8 @@ pub struct EmbeddingsConfig {
     #[serde(default)]
     pub quantized: bool,
     /// Directory where fastembed caches downloaded model files
-    /// (default `~/.cache/hallouminate/fastembed`).
+    /// (default `~/.cache/hallouminate/fastembed`). Release and dev builds
+    /// share it: model files are immutable downloads with no store schema.
     #[serde(default = "default_embed_cache")]
     pub cache_dir: String,
     /// Deprecated — does nothing. Session eviction was removed (ADR-001):
@@ -134,12 +136,26 @@ impl Default for EmbeddingsConfig {
 /// Process-wide file logging limits loaded from the XDG baseline config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Maximum bytes in the active log or any numbered archive (default 10 MiB).
+    /// Write and rotation limit for one log file (default 10 MiB). The writer
+    /// rotates before an append would pass it. Pruning removes oversized
+    /// archives of families it can claim; it does not remove a file at an
+    /// active path only because of its size.
     #[serde(default = "default_max_log_file_bytes")]
     pub max_file_bytes: u64,
-    /// Maximum bytes retained across the active log and all archives (default 100 MiB).
+    /// Target for the bytes retained across all hallouminate log files in the
+    /// state directory (default 100 MiB).
+    ///
+    /// This is a soft bound. Pruning reserves room for one active file and
+    /// never deletes files of a live process, so the directory can reach
+    /// `max_total_bytes` plus `max_file_bytes` for each live process.
     #[serde(default = "default_max_log_total_bytes")]
     pub max_total_bytes: u64,
+    /// Append rows to the operations log (default `true`).
+    #[serde(default = "default_operations")]
+    pub operations: bool,
+    /// Maximum bytes retained across all operations log segments (default 50 MiB).
+    #[serde(default = "default_operations_max_total_bytes")]
+    pub operations_max_total_bytes: u64,
 }
 
 impl Default for LoggingConfig {
@@ -147,6 +163,8 @@ impl Default for LoggingConfig {
         Self {
             max_file_bytes: DEFAULT_MAX_LOG_FILE_BYTES,
             max_total_bytes: DEFAULT_MAX_LOG_TOTAL_BYTES,
+            operations: default_operations(),
+            operations_max_total_bytes: DEFAULT_OPERATIONS_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -337,7 +355,8 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     /// Directory holding the ground (markdown wiki) store
-    /// (default `~/.local/share/hallouminate/ground`).
+    /// (default `~/.local/share/hallouminate/ground` for a release build and
+    /// `~/.local/share/hallouminate-dev/ground` for any other build).
     #[serde(default = "default_ground_dir")]
     pub ground_dir: String,
 }
@@ -345,7 +364,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            ground_dir: DEFAULT_GROUND_DIR.into(),
+            ground_dir: default_ground_dir(),
         }
     }
 }
@@ -1440,6 +1459,14 @@ fn parse(text: &str, source: Option<&Path>) -> Result<Config> {
 }
 
 fn normalize(cfg: &mut Config) -> Result<()> {
+    let configured = std::mem::take(&mut cfg.storage.ground_dir);
+    cfg.storage.ground_dir = isolate_dev_ground_dir(channel::BUILD_CHANNEL, configured.clone());
+    if cfg.storage.ground_dir != configured {
+        eprintln!(
+            "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
+            cfg.storage.ground_dir
+        );
+    }
     cfg.embeddings.model = canonical_model_name(&cfg.embeddings.model)?.to_string();
     Ok(())
 }
@@ -1615,6 +1642,14 @@ fn default_max_log_file_bytes() -> u64 {
 fn default_max_log_total_bytes() -> u64 {
     DEFAULT_MAX_LOG_TOTAL_BYTES
 }
+
+fn default_operations() -> bool {
+    true
+}
+
+fn default_operations_max_total_bytes() -> u64 {
+    DEFAULT_OPERATIONS_MAX_TOTAL_BYTES
+}
 fn default_enabled() -> bool {
     true
 }
@@ -1628,7 +1663,25 @@ fn default_idle_evict_secs() -> u64 {
     300
 }
 fn default_ground_dir() -> String {
-    DEFAULT_GROUND_DIR.into()
+    ground_dir_for(channel::BUILD_CHANNEL)
+}
+fn ground_dir_for(channel: channel::BuildChannel) -> String {
+    format!("~/.local/share/{}/ground", channel.app_dir())
+}
+/// Old config templates wrote the release ground directory explicitly. A dev
+/// build treats that value as unset so it never opens the release store.
+fn isolate_dev_ground_dir(channel: channel::BuildChannel, ground_dir: String) -> String {
+    match channel {
+        channel::BuildChannel::Release => ground_dir,
+        channel::BuildChannel::Dev => {
+            let release = ground_dir_for(channel::BuildChannel::Release);
+            if ground_dir == release || expand_tilde(&ground_dir) == expand_tilde(&release) {
+                ground_dir_for(channel::BuildChannel::Dev)
+            } else {
+                ground_dir
+            }
+        }
+    }
 }
 fn default_idle_exit_secs() -> u64 {
     900
@@ -1823,7 +1876,10 @@ ground_dir = "~/.local/share/hallouminate/ground"
         assert_eq!(cfg.embeddings.cache_dir, "~/.cache/hallouminate/fastembed");
 
         assert_eq!(cfg.watch.debounce_ms, 500);
-        assert_eq!(cfg.storage.ground_dir, "~/.local/share/hallouminate/ground");
+        assert_eq!(
+            cfg.storage.ground_dir,
+            ground_dir_for(channel::BUILD_CHANNEL)
+        );
     }
 
     #[test]
@@ -1853,6 +1909,25 @@ ground_dir = "~/.local/share/hallouminate/ground"
         assert_eq!(explicit.logging.max_file_bytes, 64);
         assert_eq!(explicit.logging.max_total_bytes, 192);
         assert_eq!(explicit.watch.failure_reminder_secs, 0);
+    }
+
+    #[test]
+    fn operations_cap_defaults_to_50_mib() {
+        let defaults = parse("[logging]\nmax_file_bytes = 64\n", None).expect("config parses");
+        assert!(defaults.logging.operations);
+        assert_eq!(defaults.logging.operations_max_total_bytes, 52_428_800);
+        assert_eq!(
+            LoggingConfig::default().operations_max_total_bytes,
+            52_428_800
+        );
+
+        let explicit = parse(
+            "[logging]\noperations = false\noperations_max_total_bytes = 4096\n",
+            None,
+        )
+        .expect("explicit operations keys parse");
+        assert!(!explicit.logging.operations);
+        assert_eq!(explicit.logging.operations_max_total_bytes, 4096);
     }
 
     #[test]
@@ -3191,6 +3266,33 @@ path = "/b"
     }
 
     #[test]
+    fn repo_layer_operations_keys_are_rejected() {
+        let baseline = Config::default();
+        let repo_p = Path::new("/work/.hallouminate/config.toml");
+        for text in [
+            "[logging]\noperations = false\n",
+            "[logging]\noperations_max_total_bytes = 1024\n",
+        ] {
+            let repo = parse(text, None).expect("repo");
+            let err = merge_layers_with_sources(&baseline, &repo, None, Some(repo_p))
+                .expect_err("repo [logging] operations keys must fail");
+            match err {
+                HallouminateError::Config(msg) => {
+                    assert!(
+                        msg.contains("[logging] is baseline-owned"),
+                        "{text}: got {msg}"
+                    );
+                    assert!(
+                        msg.contains("/work/.hallouminate/config.toml"),
+                        "{text}: got {msg}"
+                    );
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn merge_layers_allows_default_repo_logging_and_keeps_baseline() {
         let mut baseline = Config::default();
         baseline.logging.max_file_bytes = 2048;
@@ -4070,7 +4172,7 @@ path = "."
         );
         assert!(!msg.contains("set by baseline"), "got: {msg}");
         assert!(
-            msg.contains("active = \"~/.local/share/hallouminate/ground\""),
+            msg.contains(&format!("active = \"{}\"", default_ground_dir())),
             "got: {msg}"
         );
         assert!(
@@ -4129,5 +4231,101 @@ path = "."
                 "got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn release_channel_keeps_the_installed_default_paths() {
+        assert_eq!(
+            ground_dir_for(channel::BuildChannel::Release),
+            "~/.local/share/hallouminate/ground"
+        );
+    }
+
+    #[test]
+    fn dev_channel_defaults_differ_from_release_defaults() {
+        assert_eq!(
+            ground_dir_for(channel::BuildChannel::Dev),
+            "~/.local/share/hallouminate-dev/ground"
+        );
+    }
+
+    #[test]
+    fn compiled_defaults_follow_the_build_channel() {
+        let cfg = parse("", None).expect("defaults");
+        assert_eq!(cfg, Config::default());
+        let release_ground = ground_dir_for(channel::BuildChannel::Release);
+        match channel::BUILD_CHANNEL {
+            channel::BuildChannel::Release => assert_eq!(cfg.storage.ground_dir, release_ground),
+            channel::BuildChannel::Dev => assert_ne!(cfg.storage.ground_dir, release_ground),
+        }
+        assert_eq!(cfg.embeddings.cache_dir, "~/.cache/hallouminate/fastembed");
+    }
+
+    #[test]
+    fn explicit_storage_paths_win_over_channel_defaults() {
+        let cfg = parse(
+            "[storage]\nground_dir = \"/explicit/ground\"\n[embeddings]\ncache_dir = \"/explicit/cache\"\n",
+            None,
+        )
+        .expect("explicit paths");
+        assert_eq!(cfg.storage.ground_dir, "/explicit/ground");
+        assert_eq!(cfg.embeddings.cache_dir, "/explicit/cache");
+    }
+
+    #[test]
+    fn old_template_ground_dir_follows_the_build_channel() {
+        let expanded = expand_tilde(&ground_dir_for(channel::BuildChannel::Release));
+        let expanded = expanded.to_string_lossy();
+        for written in [
+            ground_dir_for(channel::BuildChannel::Release),
+            expanded.into_owned(),
+        ] {
+            let cfg = parse(&format!("[storage]\nground_dir = \"{written}\"\n"), None)
+                .expect("old template ground_dir");
+            assert_eq!(
+                cfg.storage.ground_dir,
+                ground_dir_for(channel::BUILD_CHANNEL),
+                "written as {written}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_layer_legacy_ground_dir_follows_the_build_channel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_root = canon(dir.path());
+        write_repo_config(
+            &repo_root,
+            "[storage]\nground_dir = \"~/.local/share/hallouminate/ground\"\n",
+        );
+
+        let (effective, layers) =
+            resolve_for_cwd(&Config::default(), &repo_root, None).expect("resolve legacy config");
+        assert_eq!(
+            layers.repo_path,
+            Some(repo_root.join(".hallouminate/config.toml"))
+        );
+        assert_eq!(
+            effective.storage.ground_dir,
+            ground_dir_for(channel::BUILD_CHANNEL)
+        );
+    }
+
+    #[test]
+    fn dev_build_redirects_only_the_release_ground_dir() {
+        let release = ground_dir_for(channel::BuildChannel::Release);
+        let dev = ground_dir_for(channel::BuildChannel::Dev);
+        assert_eq!(
+            isolate_dev_ground_dir(channel::BuildChannel::Dev, release.clone()),
+            dev
+        );
+        assert_eq!(
+            isolate_dev_ground_dir(channel::BuildChannel::Release, release.clone()),
+            release
+        );
+        assert_eq!(
+            isolate_dev_ground_dir(channel::BuildChannel::Dev, "/explicit/ground".into()),
+            "/explicit/ground"
+        );
     }
 }

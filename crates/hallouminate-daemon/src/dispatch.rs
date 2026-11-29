@@ -58,6 +58,7 @@ use hallouminate_domain::repository::{RepoCorpusKind, repo_corpus_name};
 use hallouminate_domain::repository::{RepositoryConfig, default_wiki_for_cwd};
 use hallouminate_domain::search::validate_phrase;
 
+use super::failure_log::escape_controls;
 use super::ipc::{
     AddMarkdownBatchResult, AddMarkdownItem, AddMarkdownRequest, AddMarkdownResult, BUILD_IDENTITY,
     BacklinksRequest, BacklinksResult, CorpusEntry, CorpusStatsResult, DaemonRequest,
@@ -65,6 +66,7 @@ use super::ipc::{
     GroundRequest, GroundResult, IndexRequest, LineRange, ListFilesRequest, ListTreeRequest,
     ListTreeResult, PongResult, Position, ReadMarkdownRequest, ReadMarkdownResult,
 };
+use super::oplog;
 use super::state::MAX_CONCURRENT_COVERAGE_CHECKS;
 use super::state::{
     DaemonState, IdleClock, RequestResources, WorkClass, corpus_lock_keys, path_lock_keys,
@@ -89,20 +91,32 @@ pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse
     // bootstrap can detect cross-version skew; that probe must succeed
     // regardless of the probing client's cwd, hence the early return.
     if let DaemonRequestPayload::Shutdown = req.payload {
+        let _operation = oplog::stage("operation");
         state.shutdown_token().cancel();
         return DaemonResponse::ok(&"stopping");
     }
     if let DaemonRequestPayload::Ping = req.payload {
+        let _operation = oplog::stage("operation");
         return DaemonResponse::ok(&PongResult {
             version: BUILD_IDENTITY.to_string(),
         });
     }
+    let layout = stage_layout(&req.payload);
+    let resolve = oplog::stage(match layout {
+        StageLayout::Ground | StageLayout::Generic => "resolve",
+        StageLayout::Mutation => "validate",
+    });
     let req_cwd = req.cwd.clone();
     let (effective, layers) =
         match resolve_for_cwd(state.baseline(), &req.cwd, state.baseline_xdg_path()) {
             Ok(resolved) => resolved,
             Err(e) => return DaemonResponse::invalid_params(e.to_string()),
         };
+    drop(resolve);
+    let _operation = match layout {
+        StageLayout::Ground | StageLayout::Mutation => None,
+        StageLayout::Generic => Some(oplog::stage("operation")),
+    };
     match req.payload {
         DaemonRequestPayload::Ping => {
             // Handled before `resolve_for_cwd` above; unreachable here.
@@ -138,6 +152,37 @@ pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse
             // Handled before `resolve_for_cwd` above; unreachable here.
             DaemonResponse::ok(&"stopping")
         }
+    }
+}
+
+/// Stage spans of one operation in its `daemon_op` row.
+enum StageLayout {
+    /// `resolve`, then the stages the ground handler opens.
+    Ground,
+    /// Configuration resolution counts as `validate`; the handler opens the
+    /// other stages.
+    Mutation,
+    /// `resolve`, then one `operation` stage.
+    Generic,
+}
+
+fn stage_layout(payload: &DaemonRequestPayload) -> StageLayout {
+    match payload {
+        DaemonRequestPayload::Ground(_) => StageLayout::Ground,
+        DaemonRequestPayload::AddMarkdown(_) | DaemonRequestPayload::AddMarkdownBatch { .. } => {
+            StageLayout::Mutation
+        }
+        DaemonRequestPayload::Ping
+        | DaemonRequestPayload::Index(_)
+        | DaemonRequestPayload::ListCorpora
+        | DaemonRequestPayload::ListFiles(_)
+        | DaemonRequestPayload::ListTree(_)
+        | DaemonRequestPayload::ReadMarkdown(_)
+        | DaemonRequestPayload::DeleteMarkdown(_)
+        | DaemonRequestPayload::Backlinks(_)
+        | DaemonRequestPayload::CorpusStats { .. }
+        | DaemonRequestPayload::Status
+        | DaemonRequestPayload::Shutdown => StageLayout::Generic,
     }
 }
 
@@ -682,6 +727,7 @@ async fn handle_ground(
     cwd: &Path,
     req: GroundRequest,
 ) -> DaemonResponse {
+    let resolve = oplog::stage("resolve");
     match req.match_mode {
         GroundMatch::Ranked => {}
         GroundMatch::Phrase => {
@@ -727,8 +773,10 @@ async fn handle_ground(
         Ok(r) => r,
         Err(e) => return DaemonResponse::internal(e.to_string()),
     };
+    drop(resolve);
     let store = &res.store;
     if cfg.search.cold_wait_ms > 0 {
+        let _cold_wait = oplog::stage("cold_wait");
         let wait = Duration::from_millis(cfg.search.cold_wait_ms);
         let waited_from = std::time::Instant::now();
         let completed = state
@@ -747,11 +795,13 @@ async fn handle_ground(
         GroundMatch::Ranked => EligibleSets::Build,
         GroundMatch::Phrase => EligibleSets::Skip,
     };
+    let inventory_stage = oplog::stage("inventory");
     let RequestInventory {
         inventory,
         scan_warnings,
         coverage_warnings,
     } = request_inventory(state, store, grounded, eligible).await;
+    drop(inventory_stage);
 
     // Crossencoder admission is best-effort. Construction and rerank run
     // inside the ground timeout, and busy or failed slots use fusion fallback.
@@ -794,8 +844,9 @@ async fn handle_ground(
     .await;
     let mut response = match response {
         Ok(r) => r,
-        Err(e) => return DaemonResponse::internal(e.to_string()),
+        Err(e) => return ground_failure_response(&e),
     };
+    let _render = oplog::stage("render");
     if crossencoder_unavailable {
         response.warnings.push(Warning {
             code: warning_codes::CROSSENCODER_UNAVAILABLE.to_string(),
@@ -853,6 +904,27 @@ async fn handle_ground(
         },
     );
     DaemonResponse::ok(&GroundResult { outline, response })
+}
+
+/// Builds the Ground error response without echoing queries.
+fn ground_failure_response(
+    error: &hallouminate_domain::common::HallouminateError,
+) -> DaemonResponse {
+    use hallouminate_domain::common::HallouminateError;
+    let (class, echoes_query) = match error {
+        HallouminateError::Io(_) => ("io", false),
+        HallouminateError::Db(_) => ("db", false),
+        HallouminateError::StoreSchemaStale { .. } => ("store schema", false),
+        HallouminateError::Embed(_) => ("embed", true),
+        HallouminateError::Config(_) => ("config", true),
+        HallouminateError::Indexer(_) => ("indexer", true),
+        HallouminateError::Search(_) => ("search", true),
+    };
+    if echoes_query {
+        DaemonResponse::internal(format!("ground failed ({class} error)"))
+    } else {
+        DaemonResponse::internal(format!("ground failed ({class} error): {error}"))
+    }
 }
 
 /// Map a mutation-guard acquisition failure onto the wire. The Hard-debt
@@ -1024,34 +1096,18 @@ async fn read_existing_text(
                             "{mode_label} requires an existing file; {rel_disp} not found"
                         ))
                     } else {
-                        tracing::error!(
-                            target: "hallouminate::daemon",
-                            error = %source,
-                            path = %rel_disp,
-                            "read_existing_text io error",
-                        );
                         DaemonResponse::internal(format!("failed to read {rel_disp}: {source}"))
                     }
                 }
                 WriteErrorKind::Symlink | WriteErrorKind::InvalidPath => {
                     DaemonResponse::invalid_params(format!("refusing unsafe path {rel_disp}"))
                 }
-                WriteErrorKind::Exists => {
-                    tracing::error!(
-                        target: "hallouminate::daemon",
-                        path = %rel_disp,
-                        "read_existing_text: unexpected Exists variant on read path",
-                    );
-                    DaemonResponse::internal("unexpected Exists on read")
-                }
+                WriteErrorKind::Exists => DaemonResponse::internal(format!(
+                    "unexpected Exists variant on read of {rel_disp}"
+                )),
             });
         }
         Err(e) => {
-            tracing::error!(
-                target: "hallouminate::daemon",
-                error = %e,
-                "read_existing_text read task panicked",
-            );
             return Err(DaemonResponse::internal(format!("read task panicked: {e}")));
         }
     };
@@ -1095,8 +1151,15 @@ async fn handle_add_markdown_batch(
         requests.push(request);
     }
     let mut results = Vec::with_capacity(requests.len());
-    for request in requests {
-        results.push(handle_add_markdown(state, cfg, request).await);
+    for (index, request) in requests.into_iter().enumerate() {
+        let path = request.path.clone();
+        let response = handle_add_markdown(state, cfg, request).await;
+        super::failure_log::log_item_error_response(
+            Some("add_markdown_batch"),
+            Some(super::failure_log::BatchItem { index, path: &path }),
+            &response,
+        );
+        results.push(response);
     }
     DaemonResponse::ok(&AddMarkdownBatchResult { results })
 }
@@ -1106,6 +1169,7 @@ async fn handle_add_markdown(
     cfg: &Config,
     mut req: AddMarkdownRequest,
 ) -> DaemonResponse {
+    let validate = oplog::stage("validate");
     let corpora = match effective_corpora(cfg) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1120,6 +1184,7 @@ async fn handle_add_markdown(
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    drop(validate);
 
     // Acquire the per-corpus mutation guard before any read-modify-write so the
     // entire read → compose → write sequence is atomic. Without this ordering
@@ -1148,6 +1213,7 @@ async fn handle_add_markdown(
             req.overwrite
         }
         EditMode::UnderHeading(heading, position) => {
+            let _edit = oplog::stage("edit");
             let existing =
                 match read_existing_text(root.clone(), relative.clone(), "under_heading").await {
                     Ok(s) => s,
@@ -1176,6 +1242,7 @@ async fn handle_add_markdown(
             true
         }
         EditMode::ReplaceLines(range) => {
+            let _edit = oplog::stage("edit");
             let existing =
                 match read_existing_text(root.clone(), relative.clone(), "replace_lines").await {
                     Ok(s) => s,
@@ -1197,6 +1264,7 @@ async fn handle_add_markdown(
             true
         }
         EditMode::ReplaceMatch(needle) => {
+            let _edit = oplog::stage("edit");
             let existing =
                 match read_existing_text(root.clone(), relative.clone(), "replace_match").await {
                     Ok(s) => s,
@@ -1225,6 +1293,7 @@ async fn handle_add_markdown(
     // Advisory-only lint of the verbatim content. Never blocks or rewrites the
     // write — the messages ride back in the response so the author can fix in
     // a follow-up instead of discovering breakage on a later read.
+    let lint = oplog::stage("validate");
     let mut warnings = hallouminate_domain::corpus::lint_markdown(&req.content);
     warnings.extend(hallouminate_domain::corpus::lint_frontmatter(&req.content));
     warnings.extend(hallouminate_domain::corpus::lint_claim_marks(&req.content));
@@ -1245,6 +1314,7 @@ async fn handle_add_markdown(
             );
         }
     }
+    drop(lint);
 
     // Symlink-safe atomic write via the shared sandbox helper. Walks every
     // path component with `O_NOFOLLOW | O_DIRECTORY`, so a symlinked
@@ -1258,6 +1328,7 @@ async fn handle_add_markdown(
     let overwrite = force_overwrite;
     let content_is_empty = req.content.trim().is_empty();
     let content_bytes = req.content.into_bytes();
+    let write = oplog::stage("write");
     let written = tokio::task::spawn_blocking(move || {
         let result =
             atomic_write_no_follow(&write_root, &write_relative, &content_bytes, overwrite);
@@ -1283,16 +1354,10 @@ async fn handle_add_markdown(
             return resp;
         }
         Err(join_err) => {
-            // Non-retriable: a panicked blocking task means the write lane is
-            // in an unknown state, so log at error (not warn) for alerting.
-            tracing::error!(
-                target: "hallouminate::daemon",
-                error = %join_err,
-                "add_markdown write task panicked",
-            );
             return DaemonResponse::internal(format!("write task panicked: {join_err}"));
         }
     };
+    drop(write);
 
     // Empty content produces zero chunks; the indexer would just count the
     // file as `files_skipped_empty` and burn an embedder call on a no-op.
@@ -1306,6 +1371,7 @@ async fn handle_add_markdown(
     if content_is_empty {
         stats.files_skipped_empty = 1;
         if overwrite {
+            let _reindex = oplog::stage("reindex");
             let file_ref = canonicalize_or_passthrough(&dest);
             if let Some(file_ref_str) = file_ref.as_path().to_str() {
                 let store = &res.store;
@@ -1334,6 +1400,7 @@ async fn handle_add_markdown(
     let mut ancestors = AncestorIndexWrites::default();
     let mut ancestors_skipped: Vec<String> = Vec::new();
     if is_wiki_corpus(&corpus) {
+        let _ancestor_index = oplog::stage("ancestor_index");
         ancestors = timed_step(
             "ancestor_compose_write",
             write_ancestor_indexes(&root, &relative),
@@ -1351,11 +1418,13 @@ async fn handle_add_markdown(
     if page.is_some() || !ancestors.rewritten.is_empty() {
         let store = &res.store;
         let registry = state.make_registry();
+        let reindex = oplog::stage("reindex");
         let indexed = timed_step(
             "batched_reindex",
             index_files_batched(store, &registry, &corpus, page, &ancestors.rewritten),
         )
         .await;
+        drop(reindex);
         match indexed {
             Ok(batch) => {
                 stats.merge(batch.stats);
@@ -1385,6 +1454,13 @@ async fn handle_add_markdown(
     let mut ancestor_problems: Vec<String> = ancestors.failure.into_iter().collect();
     ancestor_problems.extend(ancestors_skipped);
     if !ancestor_problems.is_empty() {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            count = ancestor_problems.len(),
+            path = %escape_controls(&dest.to_string_lossy()),
+            error = %escape_controls(&ancestor_problems.join("; ")),
+            "add_markdown: ancestor index refresh failed after durable write",
+        );
         warnings.push(format!(
             "wrote {} but ancestor index refresh failed: {}; run `index` to repair",
             relative.display(),
@@ -1461,11 +1537,6 @@ async fn handle_read_markdown(
         Ok(Ok(t)) => t,
         Ok(Err(resp)) => return resp,
         Err(join_err) => {
-            tracing::error!(
-                target: "hallouminate::daemon",
-                error = %join_err,
-                "read_markdown read task panicked",
-            );
             return DaemonResponse::internal(format!("read task panicked: {join_err}"));
         }
     };
@@ -1541,11 +1612,6 @@ async fn handle_backlinks(cfg: &Config, cwd: &Path, req: BacklinksRequest) -> Da
     let (backlinks, failures) = match scanned {
         Ok(r) => r,
         Err(join_err) => {
-            tracing::error!(
-                target: "hallouminate::daemon",
-                error = %join_err,
-                "backlinks scan task panicked",
-            );
             return DaemonResponse::internal(format!("backlinks task panicked: {join_err}"));
         }
     };
@@ -1655,11 +1721,6 @@ async fn handle_delete_markdown(
             return map_delete_error(kind, source, &error_relative);
         }
         Err(join_err) => {
-            tracing::error!(
-                target: "hallouminate::daemon",
-                error = %join_err,
-                "delete_markdown unlink task panicked",
-            );
             return DaemonResponse::internal(format!("unlink task panicked: {join_err}"));
         }
     }
@@ -2349,12 +2410,10 @@ async fn write_ancestor_index(root: &Path, dir: &Path) -> Result<Option<WrittenI
     })
     .await
     .map_err(|e| {
-        tracing::error!(
-            target: "hallouminate::daemon",
-            error = %e,
-            "write_ancestor_index write task panicked",
-        );
-        format!("index write task panicked: {e}")
+        format!(
+            "index write task for {} panicked: {e}",
+            index_path.display()
+        )
     })?;
     match written {
         Ok(written) => Ok(Some(written)),
@@ -3108,10 +3167,7 @@ mod tests {
         let ground = tmp.path().join("ground");
         let state = state_with_ground(&ground, "").await;
 
-        let req = DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::Ping,
-        };
+        let req = DaemonRequest::new(cwd, DaemonRequestPayload::Ping);
         let resp = dispatch(&state, req).await;
         match resp {
             DaemonResponse::Ok { result } => {
@@ -3143,10 +3199,7 @@ mod tests {
 
         // ListCorpora is config-dependent (it runs `resolve_for_cwd`); from
         // above all repos it must list the baseline corpus, not error.
-        let req = DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::ListCorpora,
-        };
+        let req = DaemonRequest::new(cwd.clone(), DaemonRequestPayload::ListCorpora);
         let resp = dispatch(&state, req).await;
         match resp {
             DaemonResponse::Ok { result } => {
@@ -3184,10 +3237,7 @@ mod tests {
         let ground = tmp.path().join("ground");
         let state = state_with_ground(&ground, "").await;
 
-        let req = DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::ListCorpora,
-        };
+        let req = DaemonRequest::new(cwd, DaemonRequestPayload::ListCorpora);
         let resp = dispatch(&state, req).await;
         match resp {
             DaemonResponse::Err { kind, message } => {
@@ -3220,10 +3270,7 @@ mod tests {
         let state = state_with_ground(&ground, "[embeddings]\ncache_dir = \"/a\"\n").await;
 
         // ListCorpora runs `resolve_for_cwd`; Ping no longer does (Curd C).
-        let req = DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::ListCorpora,
-        };
+        let req = DaemonRequest::new(cwd, DaemonRequestPayload::ListCorpora);
         let resp = dispatch(&state, req).await;
         match resp {
             DaemonResponse::Err { kind, message } => {
@@ -3273,10 +3320,7 @@ mod tests {
             .expect("open with xdg_path");
 
         // ListCorpora runs `resolve_for_cwd`; Ping no longer does (Curd C).
-        let req = DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::ListCorpora,
-        };
+        let req = DaemonRequest::new(cwd, DaemonRequestPayload::ListCorpora);
         let resp = dispatch(&state, req).await;
         let DaemonResponse::Err { message, .. } = resp else {
             panic!("scalar conflict must error");
@@ -3455,15 +3499,15 @@ mod tests {
 
         let index_resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("test".to_string()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         assert!(
@@ -3486,15 +3530,15 @@ mod tests {
         std::fs::write(&root_b_file, "# Doc B\n\nContent B updated.\n").expect("rewrite b");
         let reindex_resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("test".to_string()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         assert!(
@@ -3532,12 +3576,12 @@ mod tests {
         std::fs::write(root_b.join("c.md"), "# Doc C\n\nUnindexed.\n").expect("write c");
         let resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::CorpusStats {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::CorpusStats {
                     corpus: Some("test".to_string()),
                 },
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { result } = resp else {
@@ -3607,15 +3651,15 @@ mod tests {
             .expect("write indexed");
         let index_resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("test".to_string()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         assert!(
@@ -3633,10 +3677,10 @@ mod tests {
 
         let resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::CorpusStats { corpus: None },
-            },
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::CorpusStats { corpus: None },
+            ),
         )
         .await;
         let DaemonResponse::Ok { result } = resp else {
@@ -3672,12 +3716,12 @@ mod tests {
 
         let resp = dispatch(
             &state,
-            DaemonRequest {
-                cwd: repo_root.to_path_buf(),
-                payload: DaemonRequestPayload::CorpusStats {
+            DaemonRequest::new(
+                repo_root.to_path_buf(),
+                DaemonRequestPayload::CorpusStats {
                     corpus: Some("repo:myrepo:wiki".to_string()),
                 },
-            },
+            ),
         )
         .await;
 
@@ -3718,15 +3762,15 @@ mod tests {
     async fn index_coverage_corpus(state: &DaemonState, cwd: &Path) {
         let resp = dispatch(
             state,
-            DaemonRequest {
-                cwd: cwd.to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some("test".to_string()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { result } = resp else {
@@ -3749,16 +3793,16 @@ mod tests {
     async fn ground_named_corpus(state: &DaemonState, cwd: &Path, corpus: &str) -> GroundResult {
         let resp = dispatch(
             state,
-            DaemonRequest {
-                cwd: cwd.to_path_buf(),
-                payload: DaemonRequestPayload::Ground(
+            DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Ground(
                     serde_json::from_value(serde_json::json!({
                         "query": "content",
                         "corpus": corpus,
                     }))
                     .expect("ground request"),
                 ),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { result } = resp else {
@@ -4557,16 +4601,16 @@ mod tests {
 
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Ground(
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Ground(
                     serde_json::from_value(serde_json::json!({
                         "query": "content",
                         "corpus": "docs",
                     }))
                     .expect("ground request"),
                 ),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = response else {
@@ -4668,10 +4712,7 @@ mod tests {
         let started = std::time::Instant::now();
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload,
-            },
+            DaemonRequest::new(tmp.path().to_path_buf(), payload),
         )
         .await;
         let DaemonResponse::Ok { .. } = response else {
@@ -4740,13 +4781,13 @@ mod tests {
 
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::ListTree(
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::ListTree(
                     serde_json::from_value(serde_json::json!({ "corpus": "test" }))
                         .expect("list_tree request"),
                 ),
-            },
+            ),
         )
         .await;
         let DaemonResponse::Ok { .. } = response else {
@@ -4832,6 +4873,113 @@ mod tests {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
+    }
+
+    #[test]
+    fn logging_ground_failure_response_keeps_private_cause_out_of_log_and_wire() {
+        use hallouminate_domain::common::HallouminateError;
+
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let stale = HallouminateError::StoreSchemaStale {
+            found: 1,
+            expected: 2,
+            ground_dir: std::path::PathBuf::from("/stale/ground"),
+        };
+        let private_cause = "rg: secret-query-text";
+        let redacted = [
+            (HallouminateError::Embed(private_cause.to_string()), "embed"),
+            (
+                HallouminateError::Config(private_cause.to_string()),
+                "config",
+            ),
+            (
+                HallouminateError::Indexer(private_cause.to_string()),
+                "indexer",
+            ),
+            (
+                HallouminateError::Search(private_cause.to_string()),
+                "search",
+            ),
+        ];
+
+        let stale_message = match ground_failure_response(&stale) {
+            DaemonResponse::Err { kind, message } => {
+                assert_eq!(kind, ErrorKind::Internal);
+                message
+            }
+            DaemonResponse::Ok { .. } => panic!("ground failure must be an error response"),
+        };
+        for (error, class) in redacted {
+            let message = match ground_failure_response(&error) {
+                DaemonResponse::Err { kind, message } => {
+                    assert_eq!(kind, ErrorKind::Internal);
+                    message
+                }
+                DaemonResponse::Ok { .. } => panic!("ground failure must be an error response"),
+            };
+            assert_eq!(message, format!("ground failed ({class} error)"));
+            assert!(!message.contains(private_cause), "{message}");
+        }
+
+        assert_eq!(
+            stale_message,
+            format!("ground failed (store schema error): {stale}")
+        );
+        let events = capture.events_for("hallouminate::daemon");
+        for event in &events {
+            for value in event.fields.values() {
+                assert!(!value.contains(private_cause), "{event:?}");
+            }
+        }
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn logging_batch_failures_name_each_failing_item_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_cold_wait(&tmp.path().join("ground"), "", 0).await;
+        let cfg = Config::default();
+        let mut items = Vec::new();
+        for path in ["first.md", "second.md"] {
+            items.push(
+                serde_json::from_value::<AddMarkdownItem>(serde_json::json!({
+                    "path": path,
+                    "content": "# Page\n",
+                }))
+                .expect("item parses"),
+            );
+        }
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+
+        let response =
+            handle_add_markdown_batch(&state, &cfg, "missing-corpus".to_string(), items).await;
+
+        let DaemonResponse::Ok { result } = response else {
+            panic!("a batch reports item failures inside an ok envelope: {response:?}");
+        };
+        assert_eq!(
+            result["results"].as_array().map(Vec::len),
+            Some(2),
+            "{result}"
+        );
+        let events = capture.events_for("hallouminate::daemon");
+        let mut logged = Vec::new();
+        for event in &events {
+            if event.fields.get("op").map(String::as_str) == Some("add_markdown_batch") {
+                logged.push((
+                    event.fields.get("item_index").cloned(),
+                    event.fields.get("item_path").cloned(),
+                ));
+            }
+        }
+        assert_eq!(
+            logged,
+            vec![
+                (Some("0".to_string()), Some("first.md".to_string())),
+                (Some("1".to_string()), Some("second.md".to_string())),
+            ],
+            "{events:?}"
+        );
     }
 
     /// WHY (AC-6): a ground call on a never-registered root registers it and
@@ -5054,15 +5202,15 @@ mod tests {
 
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: None,
                     paths_from: None,
                     strict: true,
                     background: true,
                 }),
-            },
+            ),
         )
         .await;
 
@@ -5086,16 +5234,16 @@ mod tests {
         let started = std::time::Instant::now();
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Ground(
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Ground(
                     serde_json::from_value(serde_json::json!({
                         "query": "content",
                         "corpus": "no-such-corpus",
                     }))
                     .expect("ground request"),
                 ),
-            },
+            ),
         )
         .await;
 
@@ -5121,15 +5269,15 @@ mod tests {
         let started = std::time::Instant::now();
         let response = dispatch(
             &state,
-            DaemonRequest {
-                cwd: tmp.path().to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            DaemonRequest::new(
+                tmp.path().to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: None,
                     paths_from: None,
                     strict: false,
                     background: true,
                 }),
-            },
+            ),
         )
         .await;
         assert!(
