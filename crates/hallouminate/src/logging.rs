@@ -134,6 +134,10 @@ fn install(
 ) -> anyhow::Result<LogGuard> {
     let (non_blocking, mut guard) = log_writer(dir, role, pid, config)?;
     let operations = OpLog::in_dir(dir, config);
+    let daemon_rows = match (role, config.operations) {
+        (LogRole::Daemon, true) => Some(oplog::layer(operations.clone())),
+        (LogRole::Daemon, false) | (LogRole::Serve | LogRole::Cli, true | false) => None,
+    };
 
     let filter = EnvFilter::try_from_env("HALLOUMINATE_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
@@ -146,7 +150,7 @@ fn install(
                 .with_ansi(false)
                 .with_filter(filter),
         )
-        .with(oplog::layer(operations.clone()))
+        .with(daemon_rows)
         .try_init()
         .map_err(|e| anyhow::anyhow!("install tracing subscriber: {e}"))?;
 
@@ -1599,10 +1603,25 @@ mod tests {
                 drop(guard);
                 Ok(())
             }
+            "op_row_daemon" => emit_daemon_op_row(&dir, LogRole::Daemon),
+            "op_row_serve" => emit_daemon_op_row(&dir, LogRole::Serve),
+            "op_row_cli" => emit_daemon_op_row(&dir, LogRole::Cli),
             other => anyhow::bail!("unknown child mode {other}"),
         }
     }
 
+    fn emit_daemon_op_row(dir: &Path, role: LogRole) -> anyhow::Result<()> {
+        let config = LoggingConfig {
+            operations: true,
+            ..LoggingConfig::default()
+        };
+        let guard = install(dir, role, std::process::id(), &config)?;
+        let root = oplog::root_span(&oplog::RequestId::generate(), "ping", None);
+        oplog::record_outcome(&root, oplog::Outcome::Ok);
+        drop(root);
+        drop(guard);
+        Ok(())
+    }
     fn child_command(mode: &str, dir: &Path) -> anyhow::Result<std::process::Command> {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command
@@ -2264,6 +2283,30 @@ mod tests {
             log.contains("hallouminate::panic"),
             "panic target missing:\n{log}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_daemon_role_writes_daemon_op_rows() -> anyhow::Result<()> {
+        for (mode, expected) in [("op_row_daemon", 1), ("op_row_serve", 0), ("op_row_cli", 0)] {
+            let dir = tempfile::tempdir()?;
+            let mut child = child_command(mode, dir.path())?
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            assert!(wait_child(&mut child)?.success(), "{mode} child failed");
+            let mut rows = 0;
+            for entry in std::fs::read_dir(dir.path())? {
+                let path = entry?.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with("operations-") {
+                    rows += std::fs::read_to_string(&path)?.lines().count();
+                }
+            }
+            assert_eq!(rows, expected, "{mode} wrote {rows} daemon_op rows");
+        }
         Ok(())
     }
 
