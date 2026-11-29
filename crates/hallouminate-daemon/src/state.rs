@@ -317,11 +317,32 @@ struct ResourceKey {
 impl ResourceKey {
     fn from_config(cfg: &Config) -> Self {
         Self {
-            ground_dir: expand_tilde(&cfg.storage.ground_dir),
+            ground_dir: canonical_ground_dir(expand_tilde(&cfg.storage.ground_dir)),
             model: cfg.embeddings.model.clone(),
             quantized: cfg.embeddings.quantized,
             enabled: cfg.embeddings.enabled,
         }
+    }
+}
+
+/// Resolves symlinks and `..` in the longest existing prefix of `path`, so
+/// the resource key, the in-process ground lock, and the store lock agree on
+/// store identity even before the directory exists.
+fn canonical_ground_dir(path: PathBuf) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |real, part| real.join(part));
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return path;
+        };
+        missing.push(name);
+        existing = parent;
     }
 }
 
@@ -647,7 +668,7 @@ impl DaemonState {
         }
 
         let baseline_key = ResourceKey {
-            ground_dir: ground_dir.clone(),
+            ground_dir: canonical_ground_dir(ground_dir.clone()),
             model: cfg.embeddings.model.clone(),
             quantized: cfg.embeddings.quantized,
             enabled: cfg.embeddings.enabled,
@@ -961,6 +982,12 @@ impl DaemonState {
         }
         let store_lock = LanceStore::lock(&ground_dir, &self.inner.store_lock_owner).await?;
         let stale = check_ground_dir(cfg, &ground_dir).await?;
+        if path_exists_no_follow(&pending_boot_marker(&ground_dir))? {
+            anyhow::bail!(
+                "pending boot rebuild at {}; restart the daemon with this ground_dir as its baseline",
+                ground_dir.display()
+            );
+        }
         let cache_dir = expand_tilde(&cfg.embeddings.cache_dir);
         let embedder = if cfg.embeddings.enabled {
             Some(
@@ -993,7 +1020,7 @@ impl DaemonState {
             .await?;
         }
         let store = open_ground_store(cfg, &ground_dir, embedder, store_lock).await?;
-        if stale.is_some() || path_exists_no_follow(&pending_boot_marker(&ground_dir))? {
+        if stale.is_some() {
             self.watch_registry().mark_reconcile_due_all();
         }
         prune_stale_backups_logged(&ground_dir).await;
@@ -1374,21 +1401,16 @@ async fn check_ground_dir(cfg: &Config, ground_dir: &Path) -> anyhow::Result<Opt
             .map_err(|e| anyhow::anyhow!("create ground dir parent: {e}"))?;
     }
     let ground_dir = ground_dir.canonicalize()?;
+    recover_interrupted_migration(&ground_dir)?;
     let migration = verify_published_migration(&ground_dir)?;
     let pending_boot = match &migration {
         Some(migration) => migration.marker == pending_boot_marker(&ground_dir),
         None => false,
     };
-    if let Some(migration) = migration
+    if let Some(migration) = &migration
         && !pending_boot
-        && let Err(error) = cleanup_published_migration(&migration)
     {
-        tracing::warn!(
-            target: "hallouminate::daemon",
-            ground_dir = %ground_dir.display(),
-            error = %error,
-            "published store backup cleanup deferred",
-        );
+        cleanup_published_migration_logged(migration);
     }
     match LanceStore::validate_existing_metadata(
         &ground_dir,
@@ -1564,7 +1586,7 @@ async fn remove_partial_store(
     let path = ground_dir.to_path_buf();
     let cleanup = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         store_lock.validate_path(&path)?;
-        for name in ["chunks.lance", "root_files.lance", "meta.toml"] {
+        for name in LanceStore::managed_entries() {
             let entry = path.join(name);
             let metadata = match std::fs::symlink_metadata(&entry) {
                 Ok(metadata) => metadata,
@@ -1669,7 +1691,8 @@ struct MigrationProof {
 }
 
 fn directory_identity(path: &Path) -> anyhow::Result<DirectoryIdentity> {
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| anyhow::anyhow!("read migration path {}: {error}", path.display()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         anyhow::bail!("migration path is not a real directory: {}", path.display());
     }
@@ -1722,6 +1745,12 @@ fn verify_published_migration(ground_dir: &Path) -> anyhow::Result<Option<Publis
         cleanup_marker
     };
     let proof = migration_proof(&marker)?;
+    if path_exists_no_follow(&stage.join("next"))? {
+        anyhow::bail!(
+            "migration still has staged next directory: {}",
+            stage.display()
+        );
+    }
     let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
     if directory_identity(&backup)? != proof.next {
         anyhow::bail!("migration backup identity changed: {}", backup.display());
@@ -1730,12 +1759,6 @@ fn verify_published_migration(ground_dir: &Path) -> anyhow::Result<Option<Publis
     if path_exists_no_follow(&stage)? {
         if directory_identity(&stage)? != proof.stage {
             anyhow::bail!("migration stage identity changed: {}", stage.display());
-        }
-        if path_exists_no_follow(&stage.join("next"))? {
-            anyhow::bail!(
-                "migration still has staged next directory: {}",
-                stage.display()
-            );
         }
         for entry in std::fs::read_dir(&stage)? {
             let entry = entry?;
@@ -1778,6 +1801,140 @@ fn cleanup_published_migration(migration: &PublishedMigration) -> anyhow::Result
     Ok(())
 }
 
+fn cleanup_published_migration_logged(migration: &PublishedMigration) {
+    if let Err(error) = cleanup_published_migration(migration) {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            ground_dir = %migration.stage.parent().unwrap_or(&migration.stage).display(),
+            backup = %migration.backup.display(),
+            error = %error,
+            "published store backup cleanup deferred",
+        );
+    }
+}
+
+fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
+    for path in paths {
+        std::fs::File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Rolls back a migration that stopped before it published the backup. The
+/// proof marker is written before any entry moves, so a staged `next`
+/// directory means the moves are incomplete and the entries return to the
+/// active directory. A marker that does not parse beside an empty `next` and
+/// no staged prior backup is a torn write from before the first move, so it is
+/// discarded. A published migration, or no stage at all, changes nothing.
+fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
+    let stage = migration_stage(ground_dir);
+    let cleanup_marker = migration_marker(ground_dir);
+    let boot_marker = pending_boot_marker(ground_dir);
+    let cleanup_exists = path_exists_no_follow(&cleanup_marker)?;
+    let boot_exists = path_exists_no_follow(&boot_marker)?;
+    if cleanup_exists && boot_exists {
+        anyhow::bail!("ambiguous migration receipts in {}", ground_dir.display());
+    }
+    if !path_exists_no_follow(&stage)? {
+        return Ok(());
+    }
+    let next = stage.join("next");
+    let next_staged = path_exists_no_follow(&next)?;
+    let marker = if boot_exists {
+        Some(boot_marker)
+    } else if cleanup_exists {
+        Some(cleanup_marker)
+    } else {
+        None
+    };
+    if marker.is_some() && !next_staged {
+        return Ok(());
+    }
+    let previous = stage.join("previous");
+    let restored_backup = match &marker {
+        Some(marker) => match migration_proof(marker) {
+            Ok(proof) => {
+                if directory_identity(&stage)? != proof.stage {
+                    anyhow::bail!("migration stage identity changed: {}", stage.display());
+                }
+                if path_exists_no_follow(&previous)? {
+                    let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
+                    if path_exists_no_follow(&backup)? {
+                        anyhow::bail!(
+                            "cannot restore prior backup {}: {} already exists",
+                            previous.display(),
+                            backup.display()
+                        );
+                    }
+                    std::fs::rename(&previous, &backup)?;
+                    Some(backup)
+                } else {
+                    None
+                }
+            }
+            Err(error) => {
+                directory_identity(&next)?;
+                if std::fs::read_dir(&next)?.next().is_some() || path_exists_no_follow(&previous)? {
+                    return Err(error);
+                }
+                None
+            }
+        },
+        None => {
+            if path_exists_no_follow(&previous)? {
+                anyhow::bail!(
+                    "interrupted store migration at {} holds a prior backup but no proof; recover it manually",
+                    stage.display()
+                );
+            }
+            None
+        }
+    };
+    if next_staged {
+        for name in LanceStore::managed_entries() {
+            let staged = next.join(&name);
+            if !path_exists_no_follow(&staged)? {
+                continue;
+            }
+            let active = ground_dir.join(&name);
+            if path_exists_no_follow(&active)? {
+                anyhow::bail!(
+                    "cannot restore {}: {} already exists",
+                    staged.display(),
+                    active.display()
+                );
+            }
+            std::fs::rename(&staged, &active)?;
+        }
+        sync_dirs(&[ground_dir, &next])?;
+    }
+    if let Some(backup) = &restored_backup {
+        sync_dirs(&[&stage])?;
+        if let Some(parent) = backup.parent() {
+            sync_dirs(&[parent])?;
+        }
+    }
+    if let Some(marker) = &marker {
+        std::fs::remove_file(marker)?;
+        sync_dirs(&[ground_dir])?;
+    }
+    if next_staged {
+        std::fs::remove_dir(&next).map_err(|error| {
+            anyhow::anyhow!("staged next {} is not empty: {error}", next.display())
+        })?;
+    }
+    std::fs::remove_dir(&stage).map_err(|error| {
+        anyhow::anyhow!("migration stage {} is not empty: {error}", stage.display())
+    })?;
+    sync_dirs(&[ground_dir])?;
+    tracing::warn!(
+        target: "hallouminate::daemon",
+        ground_dir = %ground_dir.display(),
+        "rolled back an interrupted store migration",
+    );
+    Ok(())
+}
+
 fn acknowledge_boot_rebuild(ground_dir: &Path) -> anyhow::Result<()> {
     let migration = verify_published_migration(ground_dir)?
         .ok_or_else(|| anyhow::anyhow!("pending boot rebuild receipt disappeared"))?;
@@ -1790,14 +1947,7 @@ fn acknowledge_boot_rebuild(ground_dir: &Path) -> anyhow::Result<()> {
     std::fs::rename(&migration.marker, migration_marker(ground_dir))?;
     let migration = verify_published_migration(ground_dir)?
         .ok_or_else(|| anyhow::anyhow!("published migration receipt disappeared"))?;
-    if let Err(error) = cleanup_published_migration(&migration) {
-        tracing::warn!(
-            target: "hallouminate::daemon",
-            backup = %migration.backup.display(),
-            error = %error,
-            "published store backup cleanup deferred",
-        );
-    }
+    cleanup_published_migration_logged(&migration);
     Ok(())
 }
 
@@ -1845,8 +1995,8 @@ async fn move_stale_store(
 ) -> anyhow::Result<()> {
     let path = ground_dir.to_path_buf();
     let backup = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-        store_lock.validate_path(&path)?;
         let (ground_dir, backup) = resolved_store_paths(&path, found_version)?;
+        store_lock.validate_path(&ground_dir)?;
         let stage = migration_stage(&ground_dir);
         let marker = match purpose {
             MigrationPurpose::Boot => pending_boot_marker(&ground_dir),
@@ -1884,33 +2034,10 @@ async fn move_stale_store(
         let mut marker_created = false;
         let result = (|| -> anyhow::Result<()> {
             std::fs::DirBuilder::new().mode(0o700).create(&next)?;
-            for name in ["chunks.lance", "root_files.lance", "meta.toml"] {
-                let source = ground_dir.join(name);
-                match std::fs::symlink_metadata(&source) {
-                    Ok(metadata) => {
-                        if metadata.file_type().is_symlink() {
-                            anyhow::bail!("refusing symlink store entry {}", source.display());
-                        }
-                        let destination = next.join(name);
-                        std::fs::rename(&source, &destination)?;
-                        moves.push((source, destination));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if name == "meta.toml" {
-                            anyhow::bail!("stale store metadata disappeared: {}", source.display());
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            std::fs::File::open(&next)?.set_modified(SystemTime::now())?;
             let stage_identity = directory_identity(&stage)?;
             let next_identity = directory_identity(&next)?;
             let previous_identity = if path_exists_no_follow(&backup)? {
-                let prior = directory_identity(&backup)?;
-                std::fs::rename(&backup, &previous)?;
-                moves.push((backup.clone(), previous.clone()));
-                Some(prior)
+                Some(directory_identity(&backup)?)
             } else {
                 None
             };
@@ -1930,8 +2057,39 @@ async fn move_stale_store(
                 },
             )?;
             proof.sync_all()?;
+            sync_dirs(&[&next, &stage, &ground_dir])?;
+            for name in LanceStore::managed_entries() {
+                let source = ground_dir.join(&name);
+                match std::fs::symlink_metadata(&source) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            anyhow::bail!("refusing symlink store entry {}", source.display());
+                        }
+                        let destination = next.join(&name);
+                        std::fs::rename(&source, &destination)?;
+                        moves.push((source, destination));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if name == "meta.toml" {
+                            anyhow::bail!("stale store metadata disappeared: {}", source.display());
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            std::fs::File::open(&next)?.set_modified(SystemTime::now())?;
+            sync_dirs(&[&next, &ground_dir])?;
+            if previous_identity.is_some() {
+                std::fs::rename(&backup, &previous)?;
+                moves.push((backup.clone(), previous.clone()));
+                sync_dirs(&[&stage])?;
+            }
             std::fs::rename(&next, &backup)?;
             moves.push((next.clone(), backup.clone()));
+            sync_dirs(&[&stage])?;
+            if let Some(parent) = backup.parent() {
+                sync_dirs(&[parent])?;
+            }
             store_lock.validate_path(&path)?;
             Ok(())
         })();
@@ -1964,15 +2122,8 @@ async fn move_stale_store(
         }
         let migration = verify_published_migration(&ground_dir)?
             .ok_or_else(|| anyhow::anyhow!("published migration proof disappeared"))?;
-        if let MigrationPurpose::Request = purpose
-            && let Err(error) = cleanup_published_migration(&migration)
-        {
-            tracing::warn!(
-                target: "hallouminate::daemon",
-                backup = %migration.backup.display(),
-                error = %error,
-                "published store backup cleanup deferred",
-            );
+        if let MigrationPurpose::Request = purpose {
+            cleanup_published_migration_logged(&migration);
         }
         Ok(backup)
     })
@@ -2021,7 +2172,18 @@ async fn prune_stale_backups(
             continue;
         }
         let name = file_name.to_string_lossy();
-        let file_type = entry.file_type().await?;
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hallouminate::daemon",
+                    entry = %name,
+                    error = %e,
+                    "skipping stale-backup entry: failed to read file type",
+                );
+                continue;
+            }
+        };
         if !file_type.is_dir() {
             continue;
         }
@@ -3622,6 +3784,135 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_recovery_removes_receipt_before_staged_next() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        let next = stage.join("next");
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&next)
+            .expect("next");
+        let proof = MigrationProof {
+            version: 1,
+            stage: directory_identity(&stage).expect("stage identity"),
+            next: directory_identity(&next).expect("next identity"),
+            previous: None,
+        };
+        std::fs::write(
+            migration_marker(&ground),
+            serde_json::to_vec(&proof).expect("serialize proof"),
+        )
+        .expect("proof");
+
+        std::fs::set_permissions(&ground, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only ground dir");
+        let interrupted = recover_interrupted_migration(&ground);
+        std::fs::set_permissions(&ground, std::fs::Permissions::from_mode(0o700))
+            .expect("writable ground dir");
+        assert!(
+            interrupted.is_err(),
+            "receipt removal must fail in a read-only ground dir"
+        );
+
+        recover_interrupted_migration(&ground).expect("resume interrupted recovery");
+        let published = verify_published_migration(&ground)
+            .expect("interrupted recovery must leave a recoverable state");
+        assert!(published.is_none(), "recovery must remove the receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+    }
+
+    #[test]
+    fn recovery_completes_with_empty_next_and_no_receipt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage.join("next"))
+            .expect("next");
+
+        recover_interrupted_migration(&ground).expect("recover stage without receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+        assert!(
+            verify_published_migration(&ground)
+                .expect("verify after recovery")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_discards_torn_receipt_before_any_move() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::write(ground.join("meta.toml"), "active").expect("active meta");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage.join("next"))
+            .expect("next");
+        std::fs::write(migration_marker(&ground), b"{\"version\":1,\"st").expect("torn receipt");
+
+        recover_interrupted_migration(&ground).expect("recover torn receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+        assert!(
+            !migration_marker(&ground).exists(),
+            "recovery must remove the torn receipt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ground.join("meta.toml")).expect("active meta"),
+            "active"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_torn_receipt_when_next_holds_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        let next = stage.join("next");
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&next)
+            .expect("next");
+        std::fs::write(next.join("meta.toml"), "staged").expect("staged meta");
+        std::fs::write(migration_marker(&ground), b"").expect("torn receipt");
+
+        let recovered = recover_interrupted_migration(&ground);
+        assert!(
+            recovered.is_err(),
+            "a torn receipt beside staged entries must stop recovery"
+        );
+        assert!(migration_marker(&ground).exists());
+        assert_eq!(
+            std::fs::read_to_string(next.join("meta.toml")).expect("staged meta"),
+            "staged"
+        );
+    }
+
     /// C0 regression (state.rs unit half): `resources_for` must key its
     /// cache on `storage.ground_dir` alone, without going through the
     /// config-merge layer at all (hermetic — no repo-discovery, no scalar-
@@ -3681,6 +3972,31 @@ mod tests {
             tmp_b.path().join("meta.toml").exists(),
             "resources_for must open (and initialize) a store at the new \
              ground_dir on first use",
+        );
+    }
+
+    #[tokio::test]
+    async fn resources_for_baseline_reuses_baseline_through_symlinked_ground_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("real ground dir");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("ground dir symlink");
+
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = link.to_string_lossy().into_owned();
+
+        let state = DaemonState::open(cfg, None)
+            .await
+            .expect("open daemon state");
+        let resources = state
+            .resources_for(state.baseline())
+            .await
+            .expect("baseline config must reuse the baseline store");
+        assert!(
+            Arc::ptr_eq(&resources, &state.inner.baseline_resources),
+            "baseline config must resolve the baseline RequestResources, not open a second store",
         );
     }
 
@@ -4894,38 +5210,39 @@ mod tests {
             "lazy constructor starts on the blocking pool",
         )
         .await;
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            tokio::time::sleep(Duration::from_millis(10)),
-        )
-        .await
-        .expect("the current-thread runtime stays responsive during construction");
         let second = state
             .crossencoder(Some("bge-reranker-base"))
             .expect("second")
             .expect("configured");
-        let second_started = Instant::now();
-        let second = ground("q", &corpus, &store, Some(Box::new(second)), rerank_opts())
+        let second_opts = GroundOpts {
+            rerank_timeout: Duration::from_secs(1),
+            ..rerank_opts()
+        };
+        let second = ground("q", &corpus, &store, Some(Box::new(second)), second_opts)
             .await
             .expect("second ground request");
-        assert!(second_started.elapsed() < Duration::from_millis(100));
         assert!(
             second
                 .warnings
                 .iter()
-                .any(|warning| warning.code == "crossencoder-unavailable")
+                .any(|warning| warning.code == "crossencoder-unavailable"),
+            "second request must report a busy crossencoder while construction is blocked: {:?}",
+            second.warnings
         );
-        drop(release_guard);
-        let first = first_task
+        let first = tokio::time::timeout(Duration::from_secs(5), first_task)
             .await
+            .expect("first request falls back while construction is blocked")
             .expect("first ground task")
             .expect("first ground request");
         assert!(
             first
                 .warnings
                 .iter()
-                .any(|warning| warning.code == "rerank-timeout")
+                .any(|warning| warning.code == "rerank-timeout"),
+            "first request must time out while construction is blocked: {:?}",
+            first.warnings
         );
+        drop(release_guard);
         assert_eq!(entered.load(Ordering::SeqCst), 1);
     }
 

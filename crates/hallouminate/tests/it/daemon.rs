@@ -1508,15 +1508,23 @@ ground_dir = "{g}"
 async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(client) = connect_at(socket).await
-            && client
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let attempt = timeout(remaining, async {
+            let client = connect_at(socket).await.ok()?;
+            let DaemonResponse::Ok { result: _ } = client
                 .call_raw(DaemonRequest {
                     cwd: cwd.to_path_buf(),
                     payload: DaemonRequestPayload::Ping,
                 })
                 .await
-                .is_ok()
-        {
+                .ok()?
+            else {
+                return None;
+            };
+            Some(client)
+        })
+        .await;
+        if let Ok(Some(client)) = attempt {
             return client;
         }
         assert!(
@@ -1693,10 +1701,13 @@ async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
 
     let client = ping_until_ready(&socket, &cwd).await;
     let stopping = client
-        .call_raw(DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw_with_timeout(
+            DaemonRequest {
+                cwd: cwd.clone(),
+                payload: DaemonRequestPayload::Shutdown,
+            },
+            Duration::from_secs(60),
+        )
         .await
         .expect("shutdown transport ok");
     match stopping {
@@ -5555,10 +5566,8 @@ async fn migration_kill_child() {
     let Ok(ground) = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_GROUND") else {
         return;
     };
-    let stop_at = match std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT")
-        .expect("kill boundary")
-        .as_str()
-    {
+    let boundary = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT").expect("kill boundary");
+    let stop_at = match boundary.as_str() {
         "publication" => "moved stale ground store aside",
         "first_corpus" => "rebuild: reindexed",
         "file_map" => "file map committed before search indexes",
@@ -5567,7 +5576,7 @@ async fn migration_kill_child() {
     let ground = PathBuf::from(ground);
     let parent = ground.parent().expect("ground parent");
     let mut cfg = interrupted_boot_config(&ground, &parent.join("first"), &parent.join("later"));
-    if stop_at == "file_map" {
+    if boundary == "file_map" {
         cfg.corpora.truncate(1);
     }
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5941,6 +5950,11 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         .expect("daemon must refuse promptly")
         .expect("daemon output");
     assert!(!output.status.success(), "daemon must refuse cwd store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to move daemon working directory or ancestor"),
+        "daemon must name the cwd refusal, got: {stderr}"
+    );
     assert_eq!(read_schema_version(&ground), stale);
     assert_eq!(
         std::fs::read_to_string(&unrelated).expect("unrelated data"),
@@ -5955,6 +5969,51 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
             .with_file_name(format!("ground.bak-v{stale}"))
             .exists()
     );
+}
+
+#[tokio::test]
+async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
+    let stage = ground.join(".migration-stage");
+    let next = stage.join("next");
+    std::fs::create_dir_all(&next).expect("staged next");
+    for name in ["chunks.lance", "meta.toml"] {
+        std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
+    }
+    let identity = |path: &std::path::Path| {
+        let metadata = std::fs::metadata(path).expect("identity");
+        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+    };
+    std::fs::write(
+        ground.join(".migration-published"),
+        format!(
+            "{{\"version\":{stale},\"stage\":{},\"next\":{},\"previous\":null}}",
+            identity(&stage),
+            identity(&next)
+        ),
+    )
+    .expect("proof");
+
+    DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
+        .await
+        .expect("an interrupted migration must roll back and reopen");
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    assert!(
+        backup.join("chunks.lance").is_dir(),
+        "restored data moves to the backup"
+    );
+    assert_eq!(read_schema_version(&backup), stale);
+    assert!(!stage.exists());
+    assert!(!ground.join(".migration-published").exists());
 }
 
 #[tokio::test]

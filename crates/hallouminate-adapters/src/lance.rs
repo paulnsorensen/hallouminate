@@ -1363,6 +1363,18 @@ impl LanceStore {
         .await
     }
 
+    /// Names of the on-disk entries that make up one store inside its ground
+    /// directory. Migration and partial-rebuild cleanup move or remove exactly
+    /// these and leave lock files in place.
+    #[must_use]
+    pub fn managed_entries() -> [String; 3] {
+        [
+            format!("{TABLE_NAME}.lance"),
+            format!("{FILES_TABLE_NAME}.lance"),
+            META_FILENAME.to_owned(),
+        ]
+    }
+
     /// Acquires the store lock before metadata validation or migration.
     ///
     /// # Errors
