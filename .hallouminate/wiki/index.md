@@ -18,12 +18,13 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [daemon-and-cli](daemon-and-cli.md) — why there's a daemon, the JSON-line socket protocol, the CLI subcommand surface.
 - [daemon-canonical-identity-001](daemon-canonical-identity-001.md) — why the default daemon socket is resolved from the OS account record instead of `XDG_RUNTIME_DIR` (#320).
 - [daemon-canonical-identity-002](daemon-canonical-identity-002.md) — the one discovery seam every client and lifecycle command shares, and the retired legacy XDG probe (#323).
-- [operation-outcome-record-001](operation-outcome-record-001.md) — why operation outcomes and stage timing go to a dedicated local log, not to OpenTelemetry or the tracing log (#454, #456; accepted, not implemented).
+- [operation-outcome-record-001](operation-outcome-record-001.md) — why operation outcomes and stage timing go to a dedicated local log, not to OpenTelemetry or the tracing log (#454, #456; implemented 2026-11-29 in #755).
 - [operation-outcome-record-002](operation-outcome-record-002.md) — why one call writes a daemon row and a client row joined by `request_id`.
 - [operation-outcome-record-003](operation-outcome-record-003.md) — why every MCP tool response carries the `request_id` and no timing block.
 - [daemon-version-skew](daemon-version-skew.md) — how `serve` compares build identities with a running daemon: restart only an older one within a channel, restart on any mismatch across nightly and release (#744).
 - [daemon-canonical-identity-003](daemon-canonical-identity-003.md) — store-lock owner diagnostics: what the `store.lock` metadata names, and why a second advisory guard proves it is current.
 - [daemon-canonical-identity-004](daemon-canonical-identity-004.md) — why the default daemon socket is one per build channel, so a dev build never adopts or restarts the installed daemon (#790).
+- [daemon-failure-logging](daemon-failure-logging.md) — the failure logging contract: one daemon event per error response, the level per error kind, control-character escaping, and the client-side failure events (#789).
 - [debt-observed-test-isolation](debt-observed-test-isolation.md) — why the process-wide `debt::OBSERVED` static makes any Hard-recording test break concurrent maintenance-defer tests.
 - [design-rationale](design-rationale.md) — what hallouminate deliberately *is* and *isn't*, and why — the "why this design not that one" page.
 - [domain-model](domain-model.md) — the `search_text`, root-aware `CorpusKey`, and schema-v4 model that shipped in #290 (issue #288's design).
@@ -40,14 +41,17 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [ground-signal-fusion-adrs](ground-signal-fusion-adrs.md) — the post-#290 ranking audit: why weighted RRF over four peer signals moved into the domain layer, why the shipped 0.5/0.5 literal weights were kept, and why the literal signals only reorder the FTS/vector pool.
 - [log](log.md) — append-only ingest log: what each wiki-ingest run wrote, merged, skipped as a near-duplicate, or flagged as conflicting, and why.
 - [lancedb-adapter-notes](lancedb-adapter-notes.md) — how `lance.rs` uses the `lancedb` crate, why 0.38 to 0.40 failed to compile with default features before the 0.41 bump merged, the exhaustive `IndexType` match, the unverified first-create crash-recovery risk (#682), and the ranked backlog of unused lancedb features (scalar indexes, scan projection, explicit distance type).
+- [macos-ci-runs-only-on-main](macos-ci-runs-only-on-main.md) — why the macOS CI leg runs only on `main` or on a PR with the `ci:macos` label, the aggregate required check, the 2026-11-26 to 2026-11-29 red streak, and the macOS portability rules.
 - [maintenance-compaction-index-deltas](maintenance-compaction-index-deltas.md) — why `maintain` merges index deltas before compaction: per-batch ANN deltas split every compaction bin, so Hard debt never drained (issue #463).
 - [mcp-surface](mcp-surface.md) — the ten MCP tools the LLM uses to author and search wikis, including `add_markdown`'s surgical edit modes and the multi-root read/write asymmetry.
 - [multi-format-ingestion](multi-format-ingestion.md) — the shipped per-format dispatch (markdown, text, RST, spreadsheet, PDF, JSON, JSONL), why the wiki corpus stays markdown-only, and what (office, code, OCR) is still deferred.
 - [not-found-suggestions](not-found-suggestions.md) — how an unknown-corpus error and a `read_markdown` path miss self-enrich with `strsim` closest-match hints so a caller recovers in zero extra round trips.
 - [office-prose-extraction](office-prose-extraction.md) — deferred/future-phase plan for .docx/.pptx/.odt prose extraction (not shipped today).
+- [operations-log-implementation](operations-log-implementation.md) — the operations log as built in #755: the daemon row queue and writer thread, synchronous client rows, flush at exit, the size cap, torn-row repair, and which calls write rows.
 - [ort-arena-retention](ort-arena-retention.md) — why session eviction never reclaimed embedder memory: upstream ONNX Runtime BFCArena retention; superseded by daemon idle-exit.
 - [ort-coreml-device-policy](ort-coreml-device-policy.md) — why every ONNX session sets `PreferCPU`: `ort` rc.15's default policy runs the embedder on CoreML on macOS (~21 GB); the placement test and the Renovate hold that guard it.
 - [pdf-ocr-ingestion](pdf-ocr-ingestion.md) — shipped text-layer PDF extraction with `page:N` breadcrumbs and its failure policy; OCR for scanned pages stays deferred.
+- [per-process-log-files](per-process-log-files.md) — one text log file per process (`daemon.log`, `serve-<pid>.log`, `cli-<pid>.log`), rotation, retention, the legacy `hallouminate.log` grace period, and the stderr fallback (#788).
 - [racy-mtime-smudge](racy-mtime-smudge.md) — why stored file mtimes are deliberately smudged by one millisecond at the write seam rather than fixing the equality gates.
 - [release-ceremony](release-ceremony.md) — release-flow gotchas the scripts don't tell you, learned cutting real releases.
 - [search-reliability-loop-001](search-reliability-loop-001.md) — ADR-001: verify authored knowledge with retrieval probes frozen *before* drafting, and give durable external research its own corpus-local source page.
@@ -55,6 +59,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [search-reliability-loop-003](search-reliability-loop-003.md) — ADR-003: rerank the indexed `search_text` while `SearchHit.text` stays the display/evidence contract.
 - [sources/](sources/index.md) — corpus-local source pages for durable external research, each with a fixed indexed identity spine (title, URL, attribution, limitations).
 - [supervisor-restart-ladder](supervisor-restart-ladder.md) — ADR for the generic ladder evaluator, the supervisor crash-loop thresholds, the separate watchdog path, and the decision not to change heartbeats on restart.
+- [tracing-callsite-interest-test-gotcha](tracing-callsite-interest-test-gotcha.md) — why a `tracing` capture test misses events under parallel `cargo test` but passes under nextest; open, fixed by PR #838.
 - [watcher-batched-reconcile-adr](watcher-batched-reconcile-adr.md) — why watcher reconciliation batches native path changes and retains registrations after stream failure.
 - [wiki-conventions](wiki-conventions.md) — how to author entries in *this* wiki without contradicting the indexer's expectations.
 - [worktree-corpus-identity](worktree-corpus-identity.md) — #215's root-scoped delete fix, the #290 root-aware identity that closed the sibling-worktree search leak, and #304's retired-root garbage collection.
