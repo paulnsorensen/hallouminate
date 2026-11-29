@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::transport::LocalStream;
 
-use super::client::connect_at;
+use super::client::{connect_at, daemon_busy};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse};
 use super::socket::daemon_socket_path;
 
@@ -235,11 +235,15 @@ fn truncate_existing(path: &Path) -> std::io::Result<()> {
 /// `"pong"` string — which has no `version` — and any transport or daemon-side
 /// error is likewise unverifiable. All of these resolve to [`SkewVerdict::Restart`]
 /// rather than erroring, so an unverifiable daemon is replaced, never adopted.
+/// A busy Windows pipe is the exception: the daemon is alive and saturated,
+/// so it is adopted.
 async fn running_daemon_verdict(socket: &Path) -> (SkewVerdict, Option<String>) {
     let client = match connect_at(socket).await {
         Ok(c) => c,
         Err(e) => {
-            // Don't swallow the probe failure silently on this non-interactive
+            if daemon_busy(&e) {
+                return (SkewVerdict::Adopt, None);
+            }
             // bootstrap path: log it so an alive-but-unprobeable daemon (which
             // we then treat as skew and restart) is diagnosable.
             tracing::debug!(
@@ -260,6 +264,9 @@ async fn running_daemon_verdict(socket: &Path) -> (SkewVerdict, Option<String>) 
             reported_identity(&resp).map(str::to_owned),
         ),
         Ok(Err(e)) => {
+            if daemon_busy(&e) {
+                return (SkewVerdict::Adopt, None);
+            }
             tracing::debug!(
                 target: "hallouminate::daemon",
                 error = %e,
@@ -404,6 +411,35 @@ mod tests {
         assert!(has_explicit_socket_override(Some(std::ffi::OsStr::new(
             "/tmp/test.sock"
         ))));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn version_probe_adopts_a_daemon_whose_pipe_is_busy() {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        std::fs::write(&socket, "cd".repeat(32)).expect("write endpoint marker");
+        let name = crate::transport::pipe_name(&socket).expect("pipe name");
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&name)
+            .expect("create single-instance pipe");
+        let held = ClientOptions::new().open(&name).expect("occupy pipe");
+        server.connect().await.expect("accept occupying client");
+
+        let (verdict, theirs) = running_daemon_verdict(&socket).await;
+
+        assert_eq!(
+            verdict,
+            SkewVerdict::Adopt,
+            "a busy daemon is alive, so it must not be restarted"
+        );
+        assert_eq!(theirs, None);
+        drop(held);
+        drop(server);
     }
 
     #[tokio::test]
