@@ -1647,6 +1647,43 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn no_follow_helpers_reject_directory_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), b"shh\n").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(root.join("escape"))
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let err = atomic_write_no_follow(&root, Path::new("escape/pwned.md"), b"x", false)
+            .expect_err("junction write must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let err = read_no_follow(&root, Path::new("escape/secret.md"))
+            .expect_err("junction read must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let err = delete_no_follow(&root, Path::new("escape/secret.md"))
+            .expect_err("junction delete must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&outside).unwrap() {
+            names.push(entry.unwrap().file_name());
+        }
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("secret.md")],
+            "no helper may punch through the junction"
+        );
+    }
+
     #[test]
     fn atomic_write_no_follow_rejects_final_component_symlink() {
         let tmp = tempfile::tempdir().unwrap();
