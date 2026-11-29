@@ -1511,13 +1511,16 @@ async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let attempt = timeout(remaining, async {
             let client = connect_at(socket).await.ok()?;
-            client
+            let DaemonResponse::Ok { result: _ } = client
                 .call_raw(DaemonRequest {
                     cwd: cwd.to_path_buf(),
                     payload: DaemonRequestPayload::Ping,
                 })
                 .await
-                .ok()?;
+                .ok()?
+            else {
+                return None;
+            };
             Some(client)
         })
         .await;
