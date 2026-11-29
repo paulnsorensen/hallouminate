@@ -1823,7 +1823,9 @@ fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
 /// Rolls back a migration that stopped before it published the backup. The
 /// proof marker is written before any entry moves, so a staged `next`
 /// directory means the moves are incomplete and the entries return to the
-/// active directory. A published migration, or no stage at all, changes nothing.
+/// active directory. A marker that does not parse beside an empty `next` and
+/// no staged prior backup is a torn write from before the first move, so it is
+/// discarded. A published migration, or no stage at all, changes nothing.
 fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
     let stage = migration_stage(ground_dir);
     let cleanup_marker = migration_marker(ground_dir);
@@ -1850,26 +1852,34 @@ fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
     }
     let previous = stage.join("previous");
     let restored_backup = match &marker {
-        Some(marker) => {
-            let proof = migration_proof(marker)?;
-            if directory_identity(&stage)? != proof.stage {
-                anyhow::bail!("migration stage identity changed: {}", stage.display());
-            }
-            if path_exists_no_follow(&previous)? {
-                let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
-                if path_exists_no_follow(&backup)? {
-                    anyhow::bail!(
-                        "cannot restore prior backup {}: {} already exists",
-                        previous.display(),
-                        backup.display()
-                    );
+        Some(marker) => match migration_proof(marker) {
+            Ok(proof) => {
+                if directory_identity(&stage)? != proof.stage {
+                    anyhow::bail!("migration stage identity changed: {}", stage.display());
                 }
-                std::fs::rename(&previous, &backup)?;
-                Some(backup)
-            } else {
+                if path_exists_no_follow(&previous)? {
+                    let (_, backup) = resolved_store_paths(ground_dir, proof.version)?;
+                    if path_exists_no_follow(&backup)? {
+                        anyhow::bail!(
+                            "cannot restore prior backup {}: {} already exists",
+                            previous.display(),
+                            backup.display()
+                        );
+                    }
+                    std::fs::rename(&previous, &backup)?;
+                    Some(backup)
+                } else {
+                    None
+                }
+            }
+            Err(error) => {
+                directory_identity(&next)?;
+                if std::fs::read_dir(&next)?.next().is_some() || path_exists_no_follow(&previous)? {
+                    return Err(error);
+                }
                 None
             }
-        }
+        },
         None => {
             if path_exists_no_follow(&previous)? {
                 anyhow::bail!(
@@ -3841,6 +3851,65 @@ mod tests {
             verify_published_migration(&ground)
                 .expect("verify after recovery")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_discards_torn_receipt_before_any_move() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::write(ground.join("meta.toml"), "active").expect("active meta");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage.join("next"))
+            .expect("next");
+        std::fs::write(migration_marker(&ground), b"{\"version\":1,\"st").expect("torn receipt");
+
+        recover_interrupted_migration(&ground).expect("recover torn receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+        assert!(
+            !migration_marker(&ground).exists(),
+            "recovery must remove the torn receipt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ground.join("meta.toml")).expect("active meta"),
+            "active"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_torn_receipt_when_next_holds_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        let next = stage.join("next");
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&next)
+            .expect("next");
+        std::fs::write(next.join("meta.toml"), "staged").expect("staged meta");
+        std::fs::write(migration_marker(&ground), b"").expect("torn receipt");
+
+        let recovered = recover_interrupted_migration(&ground);
+        assert!(
+            recovered.is_err(),
+            "a torn receipt beside staged entries must stop recovery"
+        );
+        assert!(migration_marker(&ground).exists());
+        assert_eq!(
+            std::fs::read_to_string(next.join("meta.toml")).expect("staged meta"),
+            "staged"
         );
     }
 
