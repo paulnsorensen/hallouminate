@@ -2885,6 +2885,7 @@ dependencies = [
  "lancedb",
  "openssl",
  "ort",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

@@ -1109,18 +1109,16 @@ pub struct StoreLockGuard {
 }
 
 impl StoreLockGuard {
-    /// Confirms that the active pathname still names this guard's lock inode.
+    /// Confirms that the active pathname still names this guard's lock file.
     ///
     /// # Errors
     ///
     /// Returns an error when the path is missing or ownership changed.
     pub fn validate_path(&self, ground_dir: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-
         let path = ground_dir.canonicalize()?;
-        let active = std::fs::metadata(path.join(STORE_LOCK_FILENAME))?;
-        let owned = self.locks._store_lock.metadata()?;
-        if path != self.ground_dir || active.dev() != owned.dev() || active.ino() != owned.ino() {
+        let active = same_file::Handle::from_path(path.join(STORE_LOCK_FILENAME))?;
+        let owned = same_file::Handle::from_file(self.locks._store_lock.try_clone()?)?;
+        if path != self.ground_dir || active != owned {
             return Err(HallouminateError::Config(format!(
                 "ground store lock no longer owns {}",
                 ground_dir.display()
