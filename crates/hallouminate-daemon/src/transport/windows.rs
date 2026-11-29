@@ -324,6 +324,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accept_serves_the_next_client_after_one_connects_and_closes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let endpoint = directory.path().join("daemon.sock");
+        let listener = LocalListener::bind(&endpoint).expect("bind pipe");
+        drop(
+            LocalStream::connect(&endpoint)
+                .await
+                .expect("connect before accept"),
+        );
+        // The closed client yields a dead stream or an error. Both are
+        // acceptable; the listener must stay usable.
+        drop(listener.accept().await);
+        let mut client = LocalStream::connect(&endpoint)
+            .await
+            .expect("connect the next client");
+        let (mut server, ()) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept must not hang")
+            .expect("accept the next client");
+        client.write_u8(7).await.expect("request");
+        assert_eq!(server.read_u8().await.expect("request"), 7);
+    }
+
+    #[tokio::test]
     async fn existing_endpoint_aliases_resolve_to_the_same_pipe() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let endpoint = directory.path().join("daemon.sock");
