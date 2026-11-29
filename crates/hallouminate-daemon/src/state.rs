@@ -668,7 +668,7 @@ impl DaemonState {
         }
 
         let baseline_key = ResourceKey {
-            ground_dir: ground_dir.clone(),
+            ground_dir: canonical_ground_dir(ground_dir.clone()),
             model: cfg.embeddings.model.clone(),
             quantized: cfg.embeddings.quantized,
             enabled: cfg.embeddings.enabled,
@@ -1849,7 +1849,7 @@ fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let previous = stage.join("previous");
-    match &marker {
+    let restored_backup = match &marker {
         Some(marker) => {
             let proof = migration_proof(marker)?;
             if directory_identity(&stage)? != proof.stage {
@@ -1865,6 +1865,9 @@ fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
                     );
                 }
                 std::fs::rename(&previous, &backup)?;
+                Some(backup)
+            } else {
+                None
             }
         }
         None => {
@@ -1874,8 +1877,9 @@ fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
                     stage.display()
                 );
             }
+            None
         }
-    }
+    };
     if next_staged {
         for name in LanceStore::managed_entries() {
             let staged = next.join(&name);
@@ -1892,12 +1896,22 @@ fn recover_interrupted_migration(ground_dir: &Path) -> anyhow::Result<()> {
             }
             std::fs::rename(&staged, &active)?;
         }
-        std::fs::remove_dir(&next).map_err(|error| {
-            anyhow::anyhow!("staged next {} is not empty: {error}", next.display())
-        })?;
+        sync_dirs(&[ground_dir, &next])?;
+    }
+    if let Some(backup) = &restored_backup {
+        sync_dirs(&[&stage])?;
+        if let Some(parent) = backup.parent() {
+            sync_dirs(&[parent])?;
+        }
     }
     if let Some(marker) = &marker {
         std::fs::remove_file(marker)?;
+        sync_dirs(&[ground_dir])?;
+    }
+    if next_staged {
+        std::fs::remove_dir(&next).map_err(|error| {
+            anyhow::anyhow!("staged next {} is not empty: {error}", next.display())
+        })?;
     }
     std::fs::remove_dir(&stage).map_err(|error| {
         anyhow::anyhow!("migration stage {} is not empty: {error}", stage.display())
@@ -1971,8 +1985,8 @@ async fn move_stale_store(
 ) -> anyhow::Result<()> {
     let path = ground_dir.to_path_buf();
     let backup = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-        store_lock.validate_path(&path)?;
         let (ground_dir, backup) = resolved_store_paths(&path, found_version)?;
+        store_lock.validate_path(&ground_dir)?;
         let stage = migration_stage(&ground_dir);
         let marker = match purpose {
             MigrationPurpose::Boot => pending_boot_marker(&ground_dir),
@@ -3760,6 +3774,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_recovery_removes_receipt_before_staged_next() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        let next = stage.join("next");
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&next)
+            .expect("next");
+        let proof = MigrationProof {
+            version: 1,
+            stage: directory_identity(&stage).expect("stage identity"),
+            next: directory_identity(&next).expect("next identity"),
+            previous: None,
+        };
+        std::fs::write(
+            migration_marker(&ground),
+            serde_json::to_vec(&proof).expect("serialize proof"),
+        )
+        .expect("proof");
+
+        std::fs::set_permissions(&ground, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only ground dir");
+        let interrupted = recover_interrupted_migration(&ground);
+        std::fs::set_permissions(&ground, std::fs::Permissions::from_mode(0o700))
+            .expect("writable ground dir");
+        assert!(
+            interrupted.is_err(),
+            "receipt removal must fail in a read-only ground dir"
+        );
+
+        recover_interrupted_migration(&ground).expect("resume interrupted recovery");
+        let published = verify_published_migration(&ground)
+            .expect("interrupted recovery must leave a recoverable state");
+        assert!(published.is_none(), "recovery must remove the receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+    }
+
+    #[test]
+    fn recovery_completes_with_empty_next_and_no_receipt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ground = tmp.path().join("ground");
+        let stage = migration_stage(&ground);
+        std::fs::create_dir(&ground).expect("ground");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .expect("stage");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage.join("next"))
+            .expect("next");
+
+        recover_interrupted_migration(&ground).expect("recover stage without receipt");
+        assert!(!stage.exists(), "recovery must remove the stage");
+        assert!(
+            verify_published_migration(&ground)
+                .expect("verify after recovery")
+                .is_none()
+        );
+    }
+
     /// C0 regression (state.rs unit half): `resources_for` must key its
     /// cache on `storage.ground_dir` alone, without going through the
     /// config-merge layer at all (hermetic — no repo-discovery, no scalar-
@@ -3819,6 +3903,31 @@ mod tests {
             tmp_b.path().join("meta.toml").exists(),
             "resources_for must open (and initialize) a store at the new \
              ground_dir on first use",
+        );
+    }
+
+    #[tokio::test]
+    async fn resources_for_baseline_reuses_baseline_through_symlinked_ground_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("real ground dir");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("ground dir symlink");
+
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = link.to_string_lossy().into_owned();
+
+        let state = DaemonState::open(cfg, None)
+            .await
+            .expect("open daemon state");
+        let resources = state
+            .resources_for(state.baseline())
+            .await
+            .expect("baseline config must reuse the baseline store");
+        assert!(
+            Arc::ptr_eq(&resources, &state.inner.baseline_resources),
+            "baseline config must resolve the baseline RequestResources, not open a second store",
         );
     }
 

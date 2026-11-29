@@ -1508,15 +1508,20 @@ ground_dir = "{g}"
 async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(client) = connect_at(socket).await
-            && client
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let attempt = timeout(remaining, async {
+            let client = connect_at(socket).await.ok()?;
+            client
                 .call_raw(DaemonRequest {
                     cwd: cwd.to_path_buf(),
                     payload: DaemonRequestPayload::Ping,
                 })
                 .await
-                .is_ok()
-        {
+                .ok()?;
+            Some(client)
+        })
+        .await;
+        if let Ok(Some(client)) = attempt {
             return client;
         }
         assert!(
@@ -1589,10 +1594,13 @@ async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
 
     let client = ping_until_ready(&socket, &cwd).await;
     let stopping = client
-        .call_raw(DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw_with_timeout(
+            DaemonRequest {
+                cwd: cwd.clone(),
+                payload: DaemonRequestPayload::Shutdown,
+            },
+            Duration::from_secs(60),
+        )
         .await
         .expect("shutdown transport ok");
     match stopping {
@@ -5451,10 +5459,8 @@ async fn migration_kill_child() {
     let Ok(ground) = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_GROUND") else {
         return;
     };
-    let stop_at = match std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT")
-        .expect("kill boundary")
-        .as_str()
-    {
+    let boundary = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT").expect("kill boundary");
+    let stop_at = match boundary.as_str() {
         "publication" => "moved stale ground store aside",
         "first_corpus" => "rebuild: reindexed",
         "file_map" => "file map committed before search indexes",
@@ -5463,7 +5469,7 @@ async fn migration_kill_child() {
     let ground = PathBuf::from(ground);
     let parent = ground.parent().expect("ground parent");
     let mut cfg = interrupted_boot_config(&ground, &parent.join("first"), &parent.join("later"));
-    if stop_at == "file_map" {
+    if boundary == "file_map" {
         cfg.corpora.truncate(1);
     }
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5837,6 +5843,11 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         .expect("daemon must refuse promptly")
         .expect("daemon output");
     assert!(!output.status.success(), "daemon must refuse cwd store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to move daemon working directory or ancestor"),
+        "daemon must name the cwd refusal, got: {stderr}"
+    );
     assert_eq!(read_schema_version(&ground), stale);
     assert_eq!(
         std::fs::read_to_string(&unrelated).expect("unrelated data"),

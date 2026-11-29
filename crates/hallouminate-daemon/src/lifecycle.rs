@@ -81,7 +81,7 @@ pub async fn stop() -> anyhow::Result<()> {
 pub(super) async fn stop_at(socket: &Path) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + STOP_TIMEOUT;
     let Ok(client) = connect_at(socket).await else {
-        return Ok(());
+        return wait_for_lock_release(socket, deadline).await;
     };
     let _ = client
         .call_raw_with_timeout(
@@ -108,9 +108,10 @@ pub(super) async fn stop_at(socket: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Wait until the startup lock next to `socket` is free. The old daemon
-/// drops the socket before it drops the lock, and a daemon that starts
-/// while the lock is held exits quietly.
+/// Wait until the startup lock next to `socket` is free, or until a
+/// replacement daemon serves on `socket`. The old daemon drops the socket
+/// before it drops the lock, and a daemon that starts while the lock is held
+/// exits quietly.
 async fn wait_for_lock_release(socket: &Path, deadline: std::time::Instant) -> anyhow::Result<()> {
     let lock_path = lock_path_for(socket);
     loop {
@@ -122,7 +123,11 @@ async fn wait_for_lock_release(socket: &Path, deadline: std::time::Instant) -> a
                 drop(lock);
                 return Ok(());
             }
-            InstanceLock::HeldByAnother => {}
+            InstanceLock::HeldByAnother => {
+                if UnixStream::connect(socket).await.is_ok() {
+                    return Ok(());
+                }
+            }
         }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!(
