@@ -871,11 +871,6 @@ fn ground_failure_response(
         HallouminateError::Search(_) => ("search", true),
     };
     if echoes_query {
-        tracing::error!(
-            target: "hallouminate::daemon",
-            class,
-            "ground failure cause: {}", escape_controls(&error.to_string()),
-        );
         DaemonResponse::internal(format!("ground failed ({class} error)"))
     } else {
         DaemonResponse::internal(format!("ground failed ({class} error): {error}"))
@@ -2355,7 +2350,7 @@ async fn write_ancestor_index(root: &Path, dir: &Path) -> Result<Option<WrittenI
         tracing::error!(
             target: "hallouminate::daemon",
             path = %escape_controls(&index_path.to_string_lossy()),
-            error = %e,
+            error = %escape_controls(&e.to_string()),
             "write_ancestor_index: index write task panicked",
         );
     })
@@ -4835,7 +4830,7 @@ mod tests {
     }
 
     #[test]
-    fn logging_ground_failure_response_keeps_cause_in_log_and_out_of_wire() {
+    fn logging_ground_failure_response_keeps_private_cause_out_of_log_and_wire() {
         use hallouminate_domain::common::HallouminateError;
 
         let (capture, _guard) = crate::test_support::EventCapture::install();
@@ -4868,7 +4863,6 @@ mod tests {
             }
             DaemonResponse::Ok { .. } => panic!("ground failure must be an error response"),
         };
-        let redacted_count = redacted.len();
         for (error, class) in redacted {
             let message = match ground_failure_response(&error) {
                 DaemonResponse::Err { kind, message } => {
@@ -4886,13 +4880,12 @@ mod tests {
             format!("ground failed (store schema error): {stale}")
         );
         let events = capture.events_for("hallouminate::daemon");
-        assert_eq!(events.len(), redacted_count, "{events:?}");
         for event in &events {
-            assert_eq!(event.level, tracing::Level::ERROR, "{event:?}");
-            assert_eq!(event.fields.get("query"), None, "{event:?}");
-            let logged = event.fields.get("message").expect("message field");
-            assert!(logged.contains(private_cause), "{logged}");
+            for value in event.fields.values() {
+                assert!(!value.contains(private_cause), "{event:?}");
+            }
         }
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[tokio::test]

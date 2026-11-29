@@ -8,7 +8,8 @@ use super::ipc::{DaemonResponse, ErrorKind};
 /// client. `op` is the request's operation name when the request parsed.
 ///
 /// Only Internal responses include the escaped response message. INFO and
-/// DEBUG events omit it because it can contain request values.
+/// DEBUG events omit it because it can contain request values. A batch item
+/// event names the escaped item path at every level.
 pub(crate) fn log_error_response(op: Option<&'static str>, response: &DaemonResponse) {
     log_item_error_response(op, None, response);
 }
