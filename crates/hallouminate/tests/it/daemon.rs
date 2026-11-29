@@ -1536,41 +1536,145 @@ async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     }
 }
 
+fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.expect("log dir entry").path();
+        if path.is_dir() {
+            collect_daemon_logs(&path, logs);
+            continue;
+        }
+        let is_log = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("hallouminate.log"));
+        if is_log {
+            logs.push(path);
+        }
+    }
+}
+
+type RaceDaemons = tokio::task::JoinSet<std::io::Result<std::process::Output>>;
+
+/// Spawns `count` daemons that race for one socket and single-instance lock.
+fn spawn_race_daemons(
+    tmp: &Path,
+    cwd: &Path,
+    socket: &Path,
+    count: usize,
+    log_filter: Option<&str>,
+) -> RaceDaemons {
+    let config = tmp.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[embeddings]\nenabled = false\ncache_dir = {cache:?}\n\n[storage]\nground_dir = {ground:?}\n",
+            cache = tmp.join("cache").display().to_string(),
+            ground = tmp.join("ground").display().to_string(),
+        ),
+    )
+    .expect("write config");
+
+    let mut daemons = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"));
+        command
+            .arg("daemon")
+            .arg("--config")
+            .arg(&config)
+            .current_dir(cwd)
+            .env("HALLOUMINATE_SOCKET", socket)
+            .env("XDG_STATE_HOME", tmp.join("state"))
+            .env("XDG_CONFIG_HOME", tmp.join("xdg-config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(filter) = log_filter {
+            command.env("HALLOUMINATE_LOG", filter);
+        }
+        let child = command.spawn().expect("spawn daemon");
+        daemons.spawn(child.wait_with_output());
+    }
+    daemons
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_lock_race_emits_no_daemon_warning_or_error() {
+    const DAEMONS: usize = 4;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = seed_cwd(tmp.path());
+    let socket = tmp.path().join("daemon.sock");
+    let state_home = tmp.path().join("state");
+    let mut daemons = spawn_race_daemons(
+        tmp.path(),
+        &cwd,
+        &socket,
+        DAEMONS,
+        Some("hallouminate=info"),
+    );
+
+    for _ in 1..DAEMONS {
+        let output = timeout(Duration::from_secs(60), daemons.join_next())
+            .await
+            .expect("every losing daemon must exit promptly")
+            .expect("a daemon task remains")
+            .expect("join daemon task")
+            .expect("wait for daemon");
+        assert!(
+            output.status.success(),
+            "a losing daemon must exit 0, got {:?}",
+            output.status
+        );
+    }
+
+    let client = ping_until_ready(&socket, &cwd).await;
+    client
+        .call_raw(DaemonRequest {
+            cwd: cwd.clone(),
+            payload: DaemonRequestPayload::Shutdown,
+        })
+        .await
+        .expect("shutdown transport ok");
+    let winner = timeout(Duration::from_secs(60), daemons.join_next())
+        .await
+        .expect("the winning daemon must exit after shutdown")
+        .expect("the winning daemon task remains")
+        .expect("join daemon task")
+        .expect("wait for daemon");
+    assert!(winner.status.success(), "winner status {:?}", winner.status);
+
+    let mut logs = Vec::new();
+    collect_daemon_logs(&state_home, &mut logs);
+    assert!(
+        !logs.is_empty(),
+        "daemons must write a log under {state_home:?}"
+    );
+    let mut contents = String::new();
+    for log in &logs {
+        contents.push_str(&std::fs::read_to_string(log).expect("read daemon log"));
+    }
+    assert!(
+        contents.contains("holds the single-instance lock"),
+        "a losing daemon must log the lost race at info level, got: {contents}"
+    );
+    for line in contents.lines() {
+        assert!(
+            !line.contains("WARN") && !line.contains("ERROR"),
+            "a lost lock race must emit no failure event, got: {line}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
     const DAEMONS: usize = 4;
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = seed_cwd(tmp.path());
     let socket = tmp.path().join("daemon.sock");
-    let config = tmp.path().join("config.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "[embeddings]\nenabled = false\ncache_dir = {cache:?}\n\n[storage]\nground_dir = {ground:?}\n",
-            cache = tmp.path().join("cache").display().to_string(),
-            ground = tmp.path().join("ground").display().to_string(),
-        ),
-    )
-    .expect("write config");
-
-    let mut daemons = tokio::task::JoinSet::new();
-    for _ in 0..DAEMONS {
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
-            .arg("daemon")
-            .arg("--config")
-            .arg(&config)
-            .current_dir(&cwd)
-            .env("HALLOUMINATE_SOCKET", &socket)
-            .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn daemon");
-        daemons.spawn(child.wait_with_output());
-    }
+    let mut daemons = spawn_race_daemons(tmp.path(), &cwd, &socket, DAEMONS, None);
 
     let mut losers = Vec::new();
     for _ in 1..DAEMONS {
