@@ -28,7 +28,8 @@
 //! hook so stderr output stays.
 //!
 //! The returned [`LogGuard`] must be held while logging is active. Dropping it
-//! attempts a bounded flush, then closes the file and releases its lock.
+//! waits a bounded time for queued operation rows, attempts a bounded flush,
+//! then closes the file and releases its lock.
 //!
 //! Filter precedence: `HALLOUMINATE_LOG` env var → `RUST_LOG` → default
 //! `hallouminate=info`. Use the same syntax as `RUST_LOG`
@@ -79,15 +80,20 @@ pub enum LogRole {
 
 /// Keeps the background log writer alive.
 ///
-/// Dropping the guard attempts a bounded flush of queued records, then closes
-/// the log file and releases its owner lock.
+/// Dropping the guard first waits, for a bounded time, until the operations
+/// log writes its queued rows. It then attempts a bounded flush of queued log
+/// records, closes the log file, and releases its owner lock.
 pub struct LogGuard {
+    oplog: Option<OpLog>,
     worker: Option<WorkerGuard>,
     slot: Arc<Mutex<Slot>>,
 }
 
 impl Drop for LogGuard {
     fn drop(&mut self) {
+        if let Some(oplog) = self.oplog.take() {
+            oplog.flush();
+        }
         drop(self.worker.take());
         match self.slot.try_lock() {
             Ok(mut slot) => *slot = Slot::Closed,
@@ -124,7 +130,8 @@ fn install(
     pid: u32,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<LogGuard> {
-    let (non_blocking, guard) = log_writer(dir, role, pid, config)?;
+    let (non_blocking, mut guard) = log_writer(dir, role, pid, config)?;
+    let operations = OpLog::in_dir(dir, config);
 
     let filter = EnvFilter::try_from_env("HALLOUMINATE_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
@@ -137,10 +144,11 @@ fn install(
                 .with_ansi(false)
                 .with_filter(filter),
         )
-        .with(oplog::layer(OpLog::in_dir(dir, config)))
+        .with(oplog::layer(operations.clone()))
         .try_init()
         .map_err(|e| anyhow::anyhow!("install tracing subscriber: {e}"))?;
 
+    guard.oplog = Some(operations);
     install_panic_hook();
     Ok(guard)
 }
@@ -198,6 +206,7 @@ fn log_writer(
     // WorkerGuard attempts a bounded flush when LogGuard drops.
     let (writer, worker) = NonBlockingBuilder::default().finish(sink);
     let guard = LogGuard {
+        oplog: None,
         worker: Some(worker),
         slot,
     };

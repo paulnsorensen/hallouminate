@@ -122,10 +122,14 @@ impl RowQueue {
     fn spawn(log: OpLog) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<OperationRecord>(QUEUE_CAPACITY);
         let writer_log = log.clone();
+        #[cfg(feature = "test-hooks")]
+        let delay = write_delay_for_tests();
         let spawned = std::thread::Builder::new()
             .name("oplog-writer".to_owned())
             .spawn(move || {
                 for record in receiver {
+                    #[cfg(feature = "test-hooks")]
+                    std::thread::sleep(delay);
                     writer_log.append_and_enforce_cap(&record);
                     writer_log.row_settled();
                 }
@@ -164,6 +168,22 @@ impl RowQueue {
             Err(TrySendError::Disconnected(_row)) => self.log.row_settled(),
         }
     }
+}
+
+/// Env var that delays each row write by its value in milliseconds.
+/// Integration tests use it to keep rows in the queue.
+#[cfg(feature = "test-hooks")]
+const WRITE_DELAY_ENV: &str = "HALLOUMINATE_TEST_OPLOG_WRITE_DELAY_MS";
+
+#[cfg(feature = "test-hooks")]
+fn write_delay_for_tests() -> std::time::Duration {
+    let Ok(millis) = std::env::var(WRITE_DELAY_ENV) else {
+        return std::time::Duration::ZERO;
+    };
+    let Ok(millis) = millis.parse::<u64>() else {
+        return std::time::Duration::ZERO;
+    };
+    std::time::Duration::from_millis(millis)
 }
 
 impl Drop for RowQueue {

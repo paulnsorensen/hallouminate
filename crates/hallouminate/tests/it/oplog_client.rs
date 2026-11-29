@@ -35,6 +35,7 @@ const TIMING_KEYS: [&str; 5] = ["timing", "timings", "stages", "duration", "elap
 const DAEMON_START_BUDGET: Duration = Duration::from_secs(60);
 const DAEMON_STOP_BUDGET: Duration = Duration::from_secs(30);
 const ROW_WAIT: Duration = Duration::from_secs(5);
+const WRITE_DELAY_ENV: &str = "HALLOUMINATE_TEST_OPLOG_WRITE_DELAY_MS";
 
 struct McpFixture {
     tmp: tempfile::TempDir,
@@ -890,6 +891,17 @@ impl DaemonProcess {
     /// Starts the daemon with its config, state, data, and cache dirs
     /// under `root` and `xdg`, and waits until its socket accepts.
     async fn start(root: &Path, xdg: &Path, state_home: &Path) -> Self {
+        Self::start_with_env(root, xdg, state_home, &[]).await
+    }
+
+    /// Starts the daemon like [`Self::start`], with the extra environment
+    /// variables `env`.
+    async fn start_with_env(
+        root: &Path,
+        xdg: &Path,
+        state_home: &Path,
+        env: &[(&str, &str)],
+    ) -> Self {
         let socket = root.join("daemon.sock");
         let log = root.join("daemon.log");
         let stdout = std::fs::File::create(&log).expect("create daemon log");
@@ -902,6 +914,7 @@ impl DaemonProcess {
             .env("XDG_STATE_HOME", state_home)
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CACHE_HOME", root.join("cache"))
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -1077,4 +1090,64 @@ async fn disabled_log_daemon_process_writes_no_row() {
         segments.is_empty(),
         "operations = false wrote segments: {segments:?}"
     );
+}
+
+/// A clean stop writes every queued `daemon_op` row before the daemon
+/// process exits, the row of the `Shutdown` request included. The slow
+/// writer keeps both rows in the queue when the daemon work ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_stop_writes_queued_daemon_rows_before_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".hallouminate")).expect("mkdir repo layer");
+    std::fs::write(repo.join(".hallouminate/config.toml"), "").expect("write repo layer");
+    let xdg = tmp.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("hallouminate")).expect("mkdir config dir");
+    std::fs::write(
+        xdg.join("hallouminate/config.toml"),
+        format!(
+            "[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\n",
+            tmp.path().join("ground").display()
+        ),
+    )
+    .expect("write baseline config");
+    let state_home = tmp.path().join("state-home");
+    let daemon =
+        DaemonProcess::start_with_env(tmp.path(), &xdg, &state_home, &[(WRITE_DELAY_ENV, "1000")])
+            .await;
+
+    run_cli(
+        &["daemon", "status"],
+        &daemon.socket,
+        &repo,
+        &xdg,
+        &state_home,
+    )
+    .await;
+    daemon.stop(&repo, &xdg, &state_home).await;
+
+    let rows =
+        read_segment_rows(&state_home.join(hallouminate_config::channel::BUILD_CHANNEL.app_dir()));
+    for (tool_name, op) in [("status", "status"), ("stop", "shutdown")] {
+        let Some(client) = rows.iter().find(|row| match &row.kind {
+            RecordKind::ClientCall(fields) => fields.tool == tool_name,
+            RecordKind::DaemonOp(_) => false,
+        }) else {
+            panic!("no client row for {tool_name}: {rows:?}");
+        };
+        let mut daemon_rows = Vec::new();
+        for row in &rows {
+            match &row.kind {
+                RecordKind::DaemonOp(_) if row.request_id == client.request_id => {
+                    daemon_rows.push(row);
+                }
+                RecordKind::DaemonOp(_) | RecordKind::ClientCall(_) => {}
+            }
+        }
+        let [daemon_row] = daemon_rows.as_slice() else {
+            panic!("no daemon_op row for {op} after a clean stop: {rows:?}");
+        };
+        assert_eq!(daemon_row.op, op, "{daemon_row:?}");
+        assert_eq!(daemon_row.outcome, Outcome::Ok, "{daemon_row:?}");
+    }
 }
