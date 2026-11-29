@@ -135,7 +135,10 @@ impl Default for EmbeddingsConfig {
 /// Process-wide file logging limits loaded from the XDG baseline config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Maximum bytes in any one log file, active or archived (default 10 MiB).
+    /// Write and rotation limit for one log file (default 10 MiB). The writer
+    /// rotates before an append would pass it. Pruning removes oversized
+    /// archives of families it can claim; it does not remove a file at an
+    /// active path only because of its size.
     #[serde(default = "default_max_log_file_bytes")]
     pub max_file_bytes: u64,
     /// Target for the bytes retained across all hallouminate log files in the
