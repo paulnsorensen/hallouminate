@@ -4018,6 +4018,8 @@ mod tests {
             !Arc::ptr_eq(&res_a1, &res_b),
             "a different ground_dir must key a distinct RequestResources entry",
         );
+        // The baseline store keeps the configured path. A store that
+        // `resources_for` opens keeps the canonical path of its resource key.
         assert_eq!(
             res_a1.ground_dir,
             tmp_a.path(),
@@ -4025,7 +4027,7 @@ mod tests {
         );
         assert_eq!(
             res_b.ground_dir,
-            tmp_b.path(),
+            tmp_b.path().canonicalize().expect("canonicalize tempdir b"),
             "cfg_b's resources must be rooted at tmp_b's ground_dir, not cfg_a's",
         );
         assert!(

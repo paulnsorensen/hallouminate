@@ -4080,9 +4080,10 @@ mod tests {
         let registry = WatchRegistry::new();
         let cfg = Arc::new(Config::default());
         let temp = tempfile::tempdir().expect("tempdir");
-        let a = temp.path().join("a");
-        let b = temp.path().join("b");
-        let c = temp.path().join("c");
+        let root = temp.path().canonicalize().expect("canonicalize tempdir");
+        let a = root.join("a");
+        let b = root.join("b");
+        let c = root.join("c");
         for path in [&a, &b, &c] {
             std::fs::create_dir(path).expect("create root");
         }
@@ -4131,14 +4132,15 @@ mod tests {
         let registry = WatchRegistry::new();
         let cfg = Arc::new(Config::default());
         let temp = tempfile::tempdir().expect("tempdir");
-        let first = temp.path().join("first");
-        let second = temp.path().join("second");
-        let b = temp.path().join("b");
-        let c = temp.path().join("c");
+        let root = temp.path().canonicalize().expect("canonicalize tempdir");
+        let first = root.join("first");
+        let second = root.join("second");
+        let b = root.join("b");
+        let c = root.join("c");
         for path in [&first, &second, &b, &c] {
             std::fs::create_dir(path).expect("create root");
         }
-        let alias = temp.path().join("a");
+        let alias = root.join("a");
         symlink(&first, &alias).expect("first alias");
         let old = corpus_at(
             "wiki",
