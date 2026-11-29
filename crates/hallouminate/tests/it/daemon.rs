@@ -136,10 +136,10 @@ ground_dir = {g}
     // Daemon is already dead — call_raw fails at the socket connect before
     // ever reaching dispatch, so cwd does not need to be a valid path here.
     let err = client
-        .call_raw(DaemonRequest {
-            cwd: PathBuf::new(),
-            payload: DaemonRequestPayload::Ping,
-        })
+        .call_raw(DaemonRequest::new(
+            PathBuf::new(),
+            DaemonRequestPayload::Ping,
+        ))
         .await
         .expect_err("reconnect must fail after daemon shutdown");
     let msg = format!("{err:#}");
@@ -195,15 +195,17 @@ ground_dir = {}
     // path avoids the embedding model entirely, keeping this test
     // hermetic.
     let cwd = harness.cwd().to_path_buf();
-    let make_req = || DaemonRequest {
-        cwd: cwd.clone(),
-        payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
-            corpus: "docs".into(),
-            path: "race.md".into(),
-            content: "".into(),
-            overwrite: false,
-            ..Default::default()
-        }),
+    let make_req = || {
+        DaemonRequest::new(
+            cwd.clone(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+                corpus: "docs".into(),
+                path: "race.md".into(),
+                content: "".into(),
+                overwrite: false,
+                ..Default::default()
+            }),
+        )
     };
 
     let client_a = connect_at(harness.socket()).await.expect("client a");
@@ -290,26 +292,26 @@ ground_dir = {g}
     let client_a = connect_at(harness.socket()).await.expect("client a");
     let client_b = connect_at(harness.socket()).await.expect("client b");
 
-    let req_a = DaemonRequest {
-        cwd: harness.cwd().to_path_buf(),
-        payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+    let req_a = DaemonRequest::new(
+        harness.cwd().to_path_buf(),
+        DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
             corpus: "a".into(),
             path: "alpha.md".into(),
             content: "".into(),
             overwrite: false,
             ..Default::default()
         }),
-    };
-    let req_b = DaemonRequest {
-        cwd: harness.cwd().to_path_buf(),
-        payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+    );
+    let req_b = DaemonRequest::new(
+        harness.cwd().to_path_buf(),
+        DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
             corpus: "b".into(),
             path: "beta.md".into(),
             content: "".into(),
             overwrite: false,
             ..Default::default()
         }),
-    };
+    );
 
     let (res_a, res_b) = tokio::join!(client_a.call_raw(req_a), client_b.call_raw(req_b));
     let res_a = res_a.expect("a transport ok");
@@ -339,10 +341,10 @@ async fn daemon_resolves_repository_derived_corpora_in_list_corpora() {
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::ListCorpora,
-        })
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::ListCorpora,
+        ))
         .await
         .expect("list_corpora ok");
     let names: Vec<String> = value
@@ -380,16 +382,16 @@ async fn daemon_add_markdown_to_repository_wiki_writes_under_dot_hallouminate_wi
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let body = "# Cheese\n\nHalloumi grills better than most.\n";
-    let req = DaemonRequest {
-        cwd: harness.cwd().to_path_buf(),
-        payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+    let req = DaemonRequest::new(
+        harness.cwd().to_path_buf(),
+        DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
             corpus: repo_corpus_name("myrepo", RepoCorpusKind::Wiki).unwrap(),
             path: "cheese.md".into(),
             content: body.into(),
             overwrite: false,
             ..Default::default()
         }),
-    };
+    );
     let value: serde_json::Value = timeout(Duration::from_secs(60), client.call(req))
         .await
         .expect("timeout")
@@ -427,13 +429,13 @@ async fn daemon_add_markdown_to_repository_wiki_writes_under_dot_hallouminate_wi
     // Reading back through the daemon returns the verbatim bytes (the
     // wiki tree is the source of truth).
     let read_value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                 corpus: Some(repo_corpus_name("myrepo", RepoCorpusKind::Wiki).unwrap()),
                 path: "cheese.md".into(),
             }),
-        })
+        ))
         .await
         .expect("read_markdown ok");
     assert_eq!(read_value["content"].as_str(), Some(body));
@@ -473,16 +475,16 @@ enabled = false
     // Two flaggable issues: an empty-destination link and an empty mermaid block.
     let body = "# Notes\n\nSee [the spec]() for details.\n\n```mermaid\n```\n";
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "notes.md".into(),
                 content: body.into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok");
 
@@ -507,16 +509,16 @@ enabled = false
 
     // A clean write omits the warnings field entirely (skip_serializing_if).
     let clean: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "clean.md".into(),
                 content: "# Clean\n\nNothing to flag here.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown clean ok");
     assert!(
@@ -559,16 +561,16 @@ enabled = false
 
     // Dangling wikilink: no `missing-page.md` exists in the corpus.
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "notes.md".into(),
                 content: "# Notes\n\nSee [[missing-page]] for details.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok");
     let warnings = value["warnings"]
@@ -586,29 +588,29 @@ enabled = false
 
     // real-page.md already exists, so a wikilink to it is not flagged.
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "real-page.md".into(),
                 content: "# Real page\n\nNothing to see here.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown real-page ok");
     let clean: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "links-to-real.md".into(),
                 content: "# Links to real\n\nSee [[real-page]] for details.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown links-to-real ok");
     assert!(
@@ -649,53 +651,53 @@ enabled = false
     let client = connect_at(harness.socket()).await.expect("connect");
 
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "other-page.md".into(),
                 content: "# Other page\n\nNothing links here.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown other-page ok");
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "linker.md".into(),
                 content: "# Linker\n\nSee [[other-page]] for details.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown linker ok");
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "unrelated.md".into(),
                 content: "# Unrelated\n\nNo links at all.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown unrelated ok");
 
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Backlinks(BacklinksRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Backlinks(BacklinksRequest {
                 corpus: Some("docs".into()),
                 path: "other-page.md".into(),
             }),
-        })
+        ))
         .await
         .expect("backlinks ok");
     let backlinks = value["backlinks"]
@@ -742,13 +744,13 @@ enabled = false
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Backlinks(BacklinksRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Backlinks(BacklinksRequest {
                 corpus: Some("repo:repo1:wiki".into()),
                 path: "missing-page.md".into(),
             }),
-        })
+        ))
         .await
         .expect("backlinks on a fresh wiki must succeed, not error");
     let backlinks = value["backlinks"]
@@ -806,28 +808,28 @@ enabled = false
         ),
     ] {
         client
-            .call::<serde_json::Value>(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+            .call::<serde_json::Value>(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                     corpus: "docs".into(),
                     path: path.into(),
                     content: content.into(),
                     overwrite: false,
                     ..Default::default()
                 }),
-            })
+            ))
             .await
             .unwrap_or_else(|e| panic!("add_markdown {path} ok: {e}"));
     }
 
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Backlinks(BacklinksRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Backlinks(BacklinksRequest {
                 corpus: Some("docs".into()),
                 path: "a/index.md".into(),
             }),
-        })
+        ))
         .await
         .expect("backlinks ok");
     let backlinks = value["backlinks"]
@@ -879,29 +881,29 @@ enabled = false
     let client = connect_at(harness.socket()).await.expect("connect");
 
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "locked.md".into(),
                 content: "# Locked\n\nSee [[other-page]] for details.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown locked ok");
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "other-page.md".into(),
                 content: "# Other page\n\nNothing links here.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown other-page ok");
 
@@ -911,13 +913,13 @@ enabled = false
         .expect("chmod locked.md");
 
     let result: Result<serde_json::Value, _> = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Backlinks(BacklinksRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Backlinks(BacklinksRequest {
                 corpus: Some("docs".into()),
                 path: "other-page.md".into(),
             }),
-        })
+        ))
         .await;
     // Restore perms before any potential assertion failure unwinds, so the
     // tempdir can be cleaned up.
@@ -989,16 +991,16 @@ async fn daemon_add_markdown_reports_ancestor_index_refresh_failure_as_warning()
 
     let is_root = nix_getuid_is_zero();
     let result: Result<serde_json::Value, _> = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: repo_corpus_name("myrepo", RepoCorpusKind::Wiki).unwrap(),
                 path: "a/b/page.md".into(),
                 content: "# Page\n\nBody text.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await;
     // Restore perms before any potential assertion failure unwinds, so the
     // tempdir can be cleaned up.
@@ -1066,16 +1068,16 @@ enabled = false
     // A closed `---…---` block whose body is not a YAML mapping → malformed.
     let malformed = "---\n: : : not valid : :\n---\n# Notes\n\nplain body text\n";
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "bad-fm.md".into(),
                 content: malformed.into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok despite malformed frontmatter");
 
@@ -1101,16 +1103,16 @@ enabled = false
 
     // A well-formed frontmatter page produces no frontmatter advisory.
     let clean: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "good-fm.md".into(),
                 content: "---\nstatus: reviewed\nowner: cheese-lord\n---\n# Notes\n\nbody\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok for well-formed frontmatter");
     let clean_fm_advisories = clean["warnings"]
@@ -1165,16 +1167,16 @@ enabled = false
     // status. The ordinary HTML comment must not warn.
     let body = "# Notes\n\nA contradicted claim.<!--claim:contradicted-->\n\nBogus.<!--claim:bananas-->\n\nFine.<!--claim:confirmed-->\n\nPlain <!-- ordinary note -->\n";
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "claims.md".into(),
                 content: body.into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok despite claim advisories");
 
@@ -1211,16 +1213,16 @@ enabled = false
     // A page whose marks are all well-formed (and confirmed/qualified need no
     // ref) produces no claim advisory.
     let clean: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "clean-claims.md".into(),
                 content: "# Notes\n\nGood.<!--claim:superseded ref=old.md-->\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("add_markdown ok for well-formed claim marks");
     let clean_claim_advisories = clean["warnings"]
@@ -1269,10 +1271,10 @@ ground_dir = {g}
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
     let value: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Ping,
-        })
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ping,
+        ))
         .await
         .expect("ping ok");
     assert_eq!(
@@ -1309,15 +1311,15 @@ ground_dir = {g}
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
     let response = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
                 corpus: None,
                 paths_from: Some(PathBuf::from("/tmp/list.txt")),
                 strict: false,
                 background: false,
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match response {
@@ -1493,15 +1495,261 @@ ground_dir = {g}
         .await
         .expect("first daemon alive");
     let pong: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Ping,
-        })
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ping,
+        ))
         .await
         .expect("ping");
     assert_eq!(
         pong["version"].as_str(),
         Some(hallouminate_daemon::BUILD_IDENTITY)
+    );
+}
+
+async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let attempt = timeout(remaining, async {
+            let client = connect_at(socket).await.ok()?;
+            let DaemonResponse::Ok { result: _ } = client
+                .call_raw(DaemonRequest::new(
+                    cwd.to_path_buf(),
+                    DaemonRequestPayload::Ping,
+                ))
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            Some(client)
+        })
+        .await;
+        if let Ok(Some(client)) = attempt {
+            return client;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "winning daemon never served {}",
+            socket.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Matches the daemon log family: `daemon.log[.N]` and `daemon-<pid>.log[.N]`.
+/// Excludes `daemon-bootstrap.log` and lock files.
+fn is_daemon_log_name(name: &str) -> bool {
+    let Some((stem, rest)) = name.split_once(".log") else {
+        return false;
+    };
+    let is_digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let stem_matches = match stem.strip_prefix("daemon-") {
+        Some(pid) => is_digits(pid),
+        None => stem == "daemon",
+    };
+    let rest_matches = match rest.strip_prefix('.') {
+        Some(index) => is_digits(index),
+        None => rest.is_empty(),
+    };
+    stem_matches && rest_matches
+}
+
+fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.expect("log dir entry").path();
+        if path.is_dir() {
+            collect_daemon_logs(&path, logs);
+            continue;
+        }
+        let is_log = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_daemon_log_name);
+        if is_log {
+            logs.push(path);
+        }
+    }
+}
+
+type RaceDaemons = tokio::task::JoinSet<std::io::Result<std::process::Output>>;
+
+/// Spawns `count` daemons that race for one socket and single-instance lock.
+fn spawn_race_daemons(
+    tmp: &Path,
+    cwd: &Path,
+    socket: &Path,
+    count: usize,
+    log_filter: Option<&str>,
+) -> RaceDaemons {
+    let config = tmp.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[embeddings]\nenabled = false\ncache_dir = {cache:?}\n\n[storage]\nground_dir = {ground:?}\n",
+            cache = tmp.join("cache").display().to_string(),
+            ground = tmp.join("ground").display().to_string(),
+        ),
+    )
+    .expect("write config");
+
+    let mut daemons = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"));
+        command
+            .arg("daemon")
+            .arg("--config")
+            .arg(&config)
+            .current_dir(cwd)
+            .env("HALLOUMINATE_SOCKET", socket)
+            .env("XDG_STATE_HOME", tmp.join("state"))
+            .env("XDG_CONFIG_HOME", tmp.join("xdg-config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(filter) = log_filter {
+            command.env("HALLOUMINATE_LOG", filter);
+        }
+        let child = command.spawn().expect("spawn daemon");
+        daemons.spawn(child.wait_with_output());
+    }
+    daemons
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_lock_race_emits_no_daemon_warning_or_error() {
+    const DAEMONS: usize = 4;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = seed_cwd(tmp.path());
+    let socket = tmp.path().join("daemon.sock");
+    let state_home = tmp.path().join("state");
+    let mut daemons = spawn_race_daemons(
+        tmp.path(),
+        &cwd,
+        &socket,
+        DAEMONS,
+        Some("hallouminate=info"),
+    );
+
+    for _ in 1..DAEMONS {
+        let output = timeout(Duration::from_secs(60), daemons.join_next())
+            .await
+            .expect("every losing daemon must exit promptly")
+            .expect("a daemon task remains")
+            .expect("join daemon task")
+            .expect("wait for daemon");
+        assert!(
+            output.status.success(),
+            "a losing daemon must exit 0, got {:?}",
+            output.status
+        );
+    }
+
+    let client = ping_until_ready(&socket, &cwd).await;
+    client
+        .call_raw(DaemonRequest::new(
+            cwd.clone(),
+            DaemonRequestPayload::Shutdown,
+        ))
+        .await
+        .expect("shutdown transport ok");
+    let winner = timeout(Duration::from_secs(60), daemons.join_next())
+        .await
+        .expect("the winning daemon must exit after shutdown")
+        .expect("the winning daemon task remains")
+        .expect("join daemon task")
+        .expect("wait for daemon");
+    assert!(winner.status.success(), "winner status {:?}", winner.status);
+
+    let mut logs = Vec::new();
+    collect_daemon_logs(&state_home, &mut logs);
+    assert!(
+        !logs.is_empty(),
+        "daemons must write a log under {state_home:?}"
+    );
+    let mut contents = String::new();
+    for log in &logs {
+        contents.push_str(&std::fs::read_to_string(log).expect("read daemon log"));
+    }
+    let lost_race = contents
+        .lines()
+        .find(|line| line.contains("holds the single-instance lock"));
+    let Some(lost_race) = lost_race else {
+        panic!("a losing daemon must log the lost race, got: {contents}");
+    };
+    assert!(
+        lost_race.contains(" INFO "),
+        "a losing daemon must log the lost race at info level, got: {lost_race}"
+    );
+    for line in contents.lines() {
+        assert!(
+            !line.contains("WARN") && !line.contains("ERROR"),
+            "a lost lock race must emit no failure event, got: {line}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_daemon_starts_leave_one_owner_and_losers_exit_cleanly() {
+    const DAEMONS: usize = 4;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = seed_cwd(tmp.path());
+    let socket = tmp.path().join("daemon.sock");
+    let mut daemons = spawn_race_daemons(tmp.path(), &cwd, &socket, DAEMONS, None);
+
+    let mut losers = Vec::new();
+    for _ in 1..DAEMONS {
+        let output = timeout(Duration::from_secs(60), daemons.join_next())
+            .await
+            .expect("every losing daemon must exit promptly")
+            .expect("a daemon task remains")
+            .expect("join daemon task")
+            .expect("wait for daemon");
+        losers.push(output);
+    }
+    for output in &losers {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "a losing daemon must exit 0, got {:?}; stderr: {stderr}",
+            output.status
+        );
+        assert!(
+            !stderr.to_lowercase().contains("error"),
+            "a losing daemon must print no error text, got: {stderr}"
+        );
+    }
+
+    let client = ping_until_ready(&socket, &cwd).await;
+    let stopping = client
+        .call_raw_with_timeout(
+            DaemonRequest::new(cwd.clone(), DaemonRequestPayload::Shutdown),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("shutdown transport ok");
+    match stopping {
+        DaemonResponse::Ok { result } => {
+            assert_eq!(result, serde_json::Value::String("stopping".to_string()));
+        }
+        other => panic!("shutdown must ack `stopping`, got {other:?}"),
+    }
+    let winner = timeout(Duration::from_secs(60), daemons.join_next())
+        .await
+        .expect("the winning daemon must exit after shutdown")
+        .expect("the winning daemon task remains")
+        .expect("join daemon task")
+        .expect("wait for daemon");
+    assert!(
+        winner.status.success(),
+        "the winning daemon must exit 0 after shutdown, got {:?}; stderr: {}",
+        winner.status,
+        String::from_utf8_lossy(&winner.stderr)
     );
 }
 
@@ -1606,10 +1854,10 @@ async fn ipc_shutdown_removes_socket_and_lockfile_and_refuses_new_connections() 
 
     let client = connect_at(&socket).await.expect("connect");
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: cwd.clone(),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            cwd.clone(),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await
         .expect("shutdown transport ok");
     match resp {
@@ -1678,10 +1926,10 @@ async fn sigterm_removes_socket_and_refuses_new_connections() {
     // Sanity: the daemon is reachable before the signal.
     let client = connect_at(&socket).await.expect("connect before SIGTERM");
     let pong: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: seed_cwd(tmp.path()),
-            payload: DaemonRequestPayload::Ping,
-        })
+        .call(DaemonRequest::new(
+            seed_cwd(tmp.path()),
+            DaemonRequestPayload::Ping,
+        ))
         .await
         .expect("ping before SIGTERM");
     assert_eq!(
@@ -2207,10 +2455,10 @@ async fn status_reports_running_then_not_running_across_shutdown() {
     // Drive a graceful shutdown via the IPC path, then assert NotRunning.
     let client = connect_at(&socket).await.expect("connect");
     let _ = client
-        .call_raw(DaemonRequest {
-            cwd: seed_cwd(tmp.path()),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            seed_cwd(tmp.path()),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await;
     let served = timeout(Duration::from_secs(5), handle)
         .await
@@ -2400,10 +2648,10 @@ async fn restart_stops_the_old_daemon_then_brings_up_a_reachable_one() {
         .expect("respawn must have stored the second serve handle");
     let client = connect_at(&socket).await.expect("connect to second daemon");
     let _ = client
-        .call_raw(DaemonRequest {
-            cwd: seed_cwd(tmp.path()),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            seed_cwd(tmp.path()),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await;
     let second_result = timeout(Duration::from_secs(5), second)
         .await
@@ -2455,10 +2703,10 @@ async fn restart_via_lifecycle_leaves_a_daemon_reporting_the_current_version() {
         .await
         .expect("connect to restarted daemon");
     let pong: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: seed_cwd(tmp.path()),
-            payload: DaemonRequestPayload::Ping,
-        })
+        .call(DaemonRequest::new(
+            seed_cwd(tmp.path()),
+            DaemonRequestPayload::Ping,
+        ))
         .await
         .expect("ping restarted daemon");
     assert_eq!(
@@ -2474,10 +2722,10 @@ async fn restart_via_lifecycle_leaves_a_daemon_reporting_the_current_version() {
         .take()
         .expect("respawn must have stored the second serve handle");
     let _ = client
-        .call_raw(DaemonRequest {
-            cwd: seed_cwd(tmp.path()),
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(
+            seed_cwd(tmp.path()),
+            DaemonRequestPayload::Shutdown,
+        ))
         .await;
     let second_result = timeout(Duration::from_secs(5), second)
         .await
@@ -2550,10 +2798,10 @@ async fn await_watcher_reindex(
         let value: serde_json::Value = connect_at(socket)
             .await
             .expect("connect")
-            .call(DaemonRequest {
-                cwd: cwd.to_path_buf(),
-                payload: DaemonRequestPayload::Status,
-            })
+            .call(DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Status,
+            ))
             .await
             .expect("status ok");
         let report: StatusReport = serde_json::from_value(value).expect("status payload");
@@ -2627,9 +2875,9 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
 
     let ground_hits = |client: hallouminate_daemon::DaemonClient, cwd: PathBuf| async move {
         let res: hallouminate_daemon::GroundResult = client
-            .call(DaemonRequest {
+            .call(DaemonRequest::new(
                 cwd,
-                payload: DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
+                DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
                     query: "rarespiceword".into(),
                     corpus: Some("docs".into()),
                     top_files: None,
@@ -2641,7 +2889,7 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
                     group_by: Default::default(),
                     output: Default::default(),
                 }),
-            })
+            ))
             .await
             .expect("ground ok");
         res.response.docs.len()
@@ -2649,9 +2897,9 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
 
     let recovery_ready = |client: hallouminate_daemon::DaemonClient, cwd: PathBuf| async move {
         let res: hallouminate_daemon::GroundResult = client
-            .call(DaemonRequest {
+            .call(DaemonRequest::new(
                 cwd,
-                payload: DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
+                DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
                     query: "rarespiceword".into(),
                     corpus: Some("docs".into()),
                     top_files: None,
@@ -2663,7 +2911,7 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
                     group_by: Default::default(),
                     output: Default::default(),
                 }),
-            })
+            ))
             .await
             .expect("ground ok");
         !res.response
@@ -2673,10 +2921,7 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
     };
     let watcher_reindexes = |client: hallouminate_daemon::DaemonClient, cwd: PathBuf| async move {
         let value: serde_json::Value = client
-            .call(DaemonRequest {
-                cwd,
-                payload: DaemonRequestPayload::Status,
-            })
+            .call(DaemonRequest::new(cwd, DaemonRequestPayload::Status))
             .await
             .expect("status ok");
         let report: StatusReport = serde_json::from_value(value).expect("status payload");
@@ -2686,9 +2931,9 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
     let ground_matches =
         |query: &'static str, client: hallouminate_daemon::DaemonClient, cwd: PathBuf| async move {
             let res: hallouminate_daemon::GroundResult = client
-                .call(DaemonRequest {
+                .call(DaemonRequest::new(
                     cwd,
-                    payload: DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
+                    DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
                         query: query.into(),
                         corpus: Some("docs".into()),
                         top_files: None,
@@ -2700,7 +2945,7 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
                         group_by: Default::default(),
                         output: Default::default(),
                     }),
-                })
+                ))
                 .await
                 .expect("ground ok");
             res.response
@@ -2971,9 +3216,9 @@ async fn reconcile_tick_repairs_dropped_remove_event() {
 
     let ground_hits = |client: hallouminate_daemon::DaemonClient, cwd: PathBuf| async move {
         let res: hallouminate_daemon::GroundResult = client
-            .call(DaemonRequest {
+            .call(DaemonRequest::new(
                 cwd,
-                payload: DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
+                DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
                     query: "rarespiceword".into(),
                     corpus: Some("docs".into()),
                     top_files: None,
@@ -2985,7 +3230,7 @@ async fn reconcile_tick_repairs_dropped_remove_event() {
                     group_by: Default::default(),
                     output: Default::default(),
                 }),
-            })
+            ))
             .await
             .expect("ground ok");
         res.response.docs.len()
@@ -3077,15 +3322,15 @@ async fn index_corpus_through_ipc(
 ) -> (hallouminate_daemon::IndexReport, serde_json::Value) {
     let wire = daemon_ok_payload(
         client
-            .call_raw(DaemonRequest {
-                cwd: cwd.to_path_buf(),
-                payload: DaemonRequestPayload::Index(IndexRequest {
+            .call_raw(DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
                     corpus: Some(corpus.into()),
                     paths_from: None,
                     strict: false,
                     background: false,
                 }),
-            })
+            ))
             .await
             .expect("index through daemon IPC"),
         "index",
@@ -3102,9 +3347,9 @@ async fn ground_through_ipc(
 ) -> (GroundResult, serde_json::Value) {
     let wire = daemon_ok_payload(
         client
-            .call_raw(DaemonRequest {
-                cwd: cwd.to_path_buf(),
-                payload: DaemonRequestPayload::Ground(GroundRequest {
+            .call_raw(DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Ground(GroundRequest {
                     query: query.into(),
                     corpus: Some(corpus.into()),
                     top_files: Some(10),
@@ -3116,7 +3361,7 @@ async fn ground_through_ipc(
                     group_by: Default::default(),
                     output: Default::default(),
                 }),
-            })
+            ))
             .await
             .expect("ground through daemon IPC"),
         "ground",
@@ -3411,9 +3656,9 @@ async fn daemon_ground_skips_repo_layer_corpus_outside_repo_root_with_warning() 
     let client = connect_at(harness.socket()).await.expect("connect");
     let wire = daemon_ok_payload(
         client
-            .call_raw(DaemonRequest {
-                cwd: cwd.clone(),
-                payload: DaemonRequestPayload::Ground(GroundRequest {
+            .call_raw(DaemonRequest::new(
+                cwd.clone(),
+                DaemonRequestPayload::Ground(GroundRequest {
                     query: "repoconfinementquery".into(),
                     corpus: None,
                     top_files: Some(10),
@@ -3425,7 +3670,7 @@ async fn daemon_ground_skips_repo_layer_corpus_outside_repo_root_with_warning() 
                     group_by: Default::default(),
                     output: Default::default(),
                 }),
-            })
+            ))
             .await
             .expect("ground through daemon IPC"),
         "ground",
@@ -3540,12 +3785,12 @@ async fn daemon_multi_root_ground_unions_roots_and_retains_internal_provenance()
 
     let stats_wire = daemon_ok_payload(
         client
-            .call_raw(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: DaemonRequestPayload::CorpusStats {
+            .call_raw(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                DaemonRequestPayload::CorpusStats {
                     corpus: Some("multi".into()),
                 },
-            })
+            ))
             .await
             .expect("multi-root stats through daemon IPC"),
         "corpus stats",
@@ -3612,25 +3857,25 @@ async fn daemon_read_markdown_resolves_file_under_a_non_first_root() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let read_b: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                 corpus: Some("multi".into()),
                 path: "only-b.md".into(),
             }),
-        })
+        ))
         .await
         .expect("read of paths[1] file must succeed");
     assert_eq!(read_b["content"].as_str(), Some(body));
 
     let read_a: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                 corpus: Some("multi".into()),
                 path: "only-a.md".into(),
             }),
-        })
+        ))
         .await
         .expect("read of paths[0] file must succeed");
     assert_eq!(read_a["content"].as_str(), Some(body_a));
@@ -3650,13 +3895,13 @@ async fn daemon_read_markdown_missing_in_all_roots_reports_does_not_exist() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                 corpus: Some("multi".into()),
                 path: "nowhere.md".into(),
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -3694,13 +3939,13 @@ enabled = false
 /// `wiki` corpus and return the InvalidParams error message.
 async fn read_miss_message(client: &DaemonClient, cwd: &Path, path: &str) -> String {
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: cwd.to_path_buf(),
-            payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            cwd.to_path_buf(),
+            DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                 corpus: Some("wiki".into()),
                 path: path.into(),
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -3830,13 +4075,13 @@ async fn daemon_read_markdown_citation_exact_colon_filename_wins() {
         ("notes.md:12-30", "exact colon content"),
     ] {
         let result: serde_json::Value = client
-            .call(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
+            .call(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                DaemonRequestPayload::ReadMarkdown(ReadMarkdownRequest {
                     corpus: Some("wiki".into()),
                     path: path.into(),
                 }),
-            })
+            ))
             .await
             .expect("exact read");
         assert_eq!(result["path"], path);
@@ -4062,16 +4307,16 @@ async fn daemon_add_markdown_to_multi_root_corpus_is_rejected() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "multi".into(),
                 path: "new.md".into(),
                 content: "# nope\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -4112,13 +4357,13 @@ async fn daemon_delete_markdown_from_multi_root_corpus_is_rejected() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::DeleteMarkdown(DeleteMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::DeleteMarkdown(DeleteMarkdownRequest {
                 corpus: "multi".into(),
                 path: "doomed.md".into(),
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -4194,15 +4439,15 @@ async fn index_skips_missing_corpus_root_and_indexes_the_rest() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
                 corpus: None,
                 paths_from: None,
                 strict: false,
                 background: false,
             }),
-        })
+        ))
         .await
         .expect("index transport ok");
 
@@ -4257,15 +4502,15 @@ async fn index_strict_aborts_on_missing_corpus_root() {
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(hallouminate_daemon::IndexRequest {
                 corpus: None,
                 paths_from: None,
                 strict: true,
                 background: false,
             }),
-        })
+        ))
         .await
         .expect("index transport ok");
 
@@ -4324,15 +4569,15 @@ async fn ground_marks_stale_true_when_file_modified_after_index() {
     // Index both files through the daemon.
     let client = connect_at(harness.socket()).await.expect("connect");
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(IndexRequest {
                 corpus: Some("docs".into()),
                 paths_from: None,
                 strict: false,
                 background: false,
             }),
-        })
+        ))
         .await
         .expect("index transport ok");
     match resp {
@@ -4352,9 +4597,9 @@ async fn ground_marks_stale_true_when_file_modified_after_index() {
     // Issue a ground query for the stale file through the real daemon.
     let client = connect_at(harness.socket()).await.expect("reconnect");
     let result: GroundResult = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Ground(GroundRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ground(GroundRequest {
                 query: "staletoken9182".into(),
                 corpus: Some("docs".into()),
                 top_files: None,
@@ -4366,7 +4611,7 @@ async fn ground_marks_stale_true_when_file_modified_after_index() {
                 group_by: Default::default(),
                 output: Default::default(),
             }),
-        })
+        ))
         .await
         .expect("ground ok");
 
@@ -4386,9 +4631,9 @@ async fn ground_marks_stale_true_when_file_modified_after_index() {
     // Query for the unchanged file and verify it is NOT stale.
     let client = connect_at(harness.socket()).await.expect("reconnect2");
     let result2: GroundResult = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Ground(GroundRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ground(GroundRequest {
                 query: "freshtoken7364".into(),
                 corpus: Some("docs".into()),
                 top_files: None,
@@ -4400,7 +4645,7 @@ async fn ground_marks_stale_true_when_file_modified_after_index() {
                 group_by: Default::default(),
                 output: Default::default(),
             }),
-        })
+        ))
         .await
         .expect("ground ok 2");
 
@@ -4450,15 +4695,15 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
     let harness = DaemonHarness::spawn(cfg_stale_corpus(&ground, &corpus_root)).await;
     let client = connect_at(harness.socket()).await.expect("connect");
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::Index(IndexRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(IndexRequest {
                 corpus: Some("docs".into()),
                 paths_from: None,
                 strict: false,
                 background: false,
             }),
-        })
+        ))
         .await
         .expect("index transport ok");
     match resp {
@@ -4468,10 +4713,10 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
 
     let client = connect_at(harness.socket()).await.expect("reconnect");
     let result: GroundResult = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: phrase_ground_request("the art of x".into()),
-        })
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            phrase_ground_request("the art of x".into()),
+        ))
         .await
         .expect("phrase ground ok");
     let abs_full = std::fs::canonicalize(&full).expect("canonical full");
@@ -4492,10 +4737,10 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
     for query in ["  \t ".to_string(), "x".repeat(513)] {
         let client = connect_at(harness.socket()).await.expect("reconnect");
         let resp = client
-            .call_raw(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: phrase_ground_request(query),
-            })
+            .call_raw(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                phrase_ground_request(query),
+            ))
             .await
             .expect("transport ok");
         match resp {
@@ -4515,10 +4760,10 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
         request.output = hallouminate_domain::ground::GroundOutput::Counts;
     }
     let counted: GroundResult = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: counts_request,
-        })
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            counts_request,
+        ))
         .await
         .expect("phrase counts ok");
     let Some(doc) = counted
@@ -4544,10 +4789,10 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
         request.output = hallouminate_domain::ground::GroundOutput::Counts;
     }
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: ranked_counts,
-        })
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            ranked_counts,
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -4583,25 +4828,25 @@ g = toml::Value::String(ground.display().to_string()),
 
     // Write a file first so it exists.
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "## Section\n\nBody.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("initial write");
 
     let original = std::fs::read_to_string(corpus_root.join("page.md")).unwrap();
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "x".into(),
@@ -4610,7 +4855,7 @@ g = toml::Value::String(ground.display().to_string()),
                 replace_lines: Some(LineRange { start: 1, end: 1 }),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -4651,23 +4896,23 @@ g = toml::Value::String(ground.display().to_string()),
     let client = connect_at(harness.socket()).await.expect("connect");
 
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "Line one.\nLine two.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("initial write");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "new".into(),
@@ -4676,7 +4921,7 @@ g = toml::Value::String(ground.display().to_string()),
                 replace_match: Some("Line one".into()),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     match resp {
@@ -4718,9 +4963,9 @@ g = toml::Value::String(ground.display().to_string()),
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "nonexistent.md".into(),
                 content: "stuff".into(),
@@ -4728,7 +4973,7 @@ g = toml::Value::String(ground.display().to_string()),
                 under_heading: Some("Section".into()),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     assert!(
@@ -4766,9 +5011,9 @@ g = toml::Value::String(ground.display().to_string()),
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "nonexistent.md".into(),
                 content: "replacement".into(),
@@ -4776,7 +5021,7 @@ g = toml::Value::String(ground.display().to_string()),
                 replace_lines: Some(LineRange { start: 1, end: 1 }),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     assert!(
@@ -4814,9 +5059,9 @@ g = toml::Value::String(ground.display().to_string()),
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "nonexistent.md".into(),
                 content: "replacement".into(),
@@ -4824,7 +5069,7 @@ g = toml::Value::String(ground.display().to_string()),
                 replace_match: Some("needle".into()),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("transport ok");
     assert!(
@@ -4864,24 +5109,24 @@ g = toml::Value::String(ground.display().to_string()),
 
     // Write initial file.
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "wiki.md".into(),
                 content: "## Notes\n\nOriginal content.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("initial write");
 
     // Section splice.
     let resp: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "wiki.md".into(),
                 content: "Added bullet.".into(),
@@ -4890,7 +5135,7 @@ g = toml::Value::String(ground.display().to_string()),
                 position: Position::Append,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("section write ok");
 
@@ -4934,24 +5179,24 @@ g = toml::Value::String(ground.display().to_string()),
 
     // Write a 3-line file.
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "alpha\nbeta\ngamma\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("initial write");
 
     // Replace line 2.
     let resp: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "REPLACED".into(),
@@ -4959,7 +5204,7 @@ g = toml::Value::String(ground.display().to_string()),
                 replace_lines: Some(LineRange { start: 2, end: 2 }),
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("replace_lines ok");
 
@@ -4999,16 +5244,16 @@ g = toml::Value::String(ground.display().to_string()),
 
     let body = "# Whole File\n\nContent unchanged.\n";
     let resp: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "whole.md".into(),
                 content: body.into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("whole-file write ok");
 
@@ -5050,24 +5295,24 @@ g = toml::Value::String(ground.display().to_string()),
 
     // Write a clean initial page.
     client
-        .call::<serde_json::Value>(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call::<serde_json::Value>(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "## Section\n\nClean content.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("initial write");
 
     // Splice a fragment with an empty-destination link (triggers lint).
     let resp: serde_json::Value = client
-        .call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: "docs".into(),
                 path: "page.md".into(),
                 content: "See [broken link]() for details.".into(),
@@ -5076,7 +5321,7 @@ g = toml::Value::String(ground.display().to_string()),
                 position: Position::Append,
                 ..Default::default()
             }),
-        })
+        ))
         .await
         .expect("edit-mode write ok despite lint");
 
@@ -5145,9 +5390,97 @@ fn read_schema_version(ground_dir: &Path) -> u32 {
     m.schema_version
 }
 
+#[tokio::test]
+async fn stale_store_refuses_legacy_lock_before_moving_data() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus_root = tmp.path().join("corpus");
+    std::fs::create_dir_all(&corpus_root).expect("mkdir corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    let marker = ground.join("owned-data");
+    std::fs::write(&marker, "live owner data").expect("seed owned data");
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    std::fs::create_dir_all(&backup).expect("mkdir prior backup");
+    std::fs::write(backup.join("sentinel"), "prior backup").expect("seed backup");
+    let lock_path = ground.join("store.lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open legacy lock");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("hold legacy lock");
+    let inode = std::fs::metadata(&lock_path).expect("lock metadata").ino();
+
+    let first_socket = tmp.path().join("old-daemon.sock");
+    let second_socket = tmp.path().join("new-daemon.sock");
+    let _first_listener =
+        std::os::unix::net::UnixListener::bind(&first_socket).expect("old daemon socket");
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            corpus_root.display(), ground.display()
+        ),
+    )
+    .expect("daemon config");
+    let cwd = seed_cwd(tmp.path());
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+        .arg("daemon")
+        .arg("--config")
+        .arg(&config)
+        .current_dir(&cwd)
+        .env("HALLOUMINATE_SOCKET", &second_socket)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn second daemon");
+    let output = timeout(Duration::from_secs(10), child.wait_with_output()).await;
+    assert_eq!(
+        std::fs::metadata(&lock_path).expect("active lock").ino(),
+        inode
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("active data"),
+        "live owner data"
+    );
+    assert_eq!(read_schema_version(&ground), stale);
+    assert_eq!(
+        std::fs::read_to_string(backup.join("sentinel")).expect("prior backup"),
+        "prior backup"
+    );
+    assert!(!ground.join("store.lock.diagnostics").exists());
+    let output = output
+        .expect("second daemon must refuse promptly")
+        .expect("wait for second daemon");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "second daemon must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("locked by another hallouminate process"),
+        "lock refusal must identify the owner: {stderr}"
+    );
+    assert!(first_socket.exists());
+    assert!(!second_socket.exists());
+}
+
 // T1: stale store auto-rebuilds
 #[tokio::test]
 async fn stale_store_auto_rebuilds_on_daemon_open() {
+    use std::os::unix::fs::MetadataExt;
+
     // Setup: ground dir with a stale meta.toml (expected - 1) + a seeded wiki
     // file. DaemonState::open must return Ok, moving the stale store aside and
     // reindexing from source.
@@ -5163,6 +5496,12 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
     let stale = current - 1;
     write_stale_meta(&ground, stale);
 
+    let lock_path = ground.join("store.lock");
+    std::fs::write(&lock_path, "").expect("legacy lock inode");
+    let lock_inode = std::fs::metadata(&lock_path)
+        .expect("legacy lock metadata")
+        .ino();
+
     let cfg = cfg_with_corpus(&ground, &corpus_root);
     // DaemonState::open must succeed (no crash).
     let state = DaemonState::open(cfg, None)
@@ -5174,6 +5513,28 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
     assert!(
         bak.exists(),
         "backup ground.bak-v{stale} must exist after rebuild"
+    );
+    assert_eq!(
+        std::fs::metadata(&lock_path)
+            .expect("active lock metadata")
+            .ino(),
+        lock_inode,
+        "the active store must retain the legacy lock inode"
+    );
+    assert!(!bak.join("store.lock").exists());
+    assert!(!bak.join("store.lock.diagnostics").exists());
+    let contender = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("active lock path");
+    assert_eq!(
+        rustix::fs::flock(
+            &contender,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive
+        ),
+        Err(rustix::io::Errno::WOULDBLOCK),
+        "a legacy daemon must still see the active store as locked"
     );
     // The backup must contain the original stale meta.toml so the store is
     // recoverable (spec criterion 4: stale store is recoverable at .bak-v{N}).
@@ -5205,6 +5566,206 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
         std::fs::read_to_string(corpus_root.join("hello.md")).expect("read source"),
         source
     );
+}
+
+struct MigrationKillWriter {
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stop_at: &'static str,
+}
+
+impl std::io::Write for MigrationKillWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut output = self.output.lock().expect("migration log lock");
+        output.extend_from_slice(bytes);
+        if String::from_utf8_lossy(&output).contains(self.stop_at) {
+            std::process::exit(73);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn interrupted_boot_config(ground: &Path, first: &Path, later: &Path) -> Config {
+    let mut cfg = cfg_with_corpus(ground, first);
+    cfg.corpora[0].name = "first".into();
+    let mut second = cfg.corpora[0].clone();
+    second.name = "later".into();
+    second.paths = vec![later.to_string_lossy().into_owned()];
+    cfg.corpora.push(second);
+    cfg
+}
+
+#[tokio::test]
+async fn migration_kill_child() {
+    let Ok(ground) = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_GROUND") else {
+        return;
+    };
+    let boundary = std::env::var("HALLOUMINATE_TEST_KILL_MIGRATION_AT").expect("kill boundary");
+    let stop_at = match boundary.as_str() {
+        "publication" => "moved stale ground store aside",
+        "first_corpus" => "rebuild: reindexed",
+        "file_map" => "file map committed before search indexes",
+        other => panic!("unknown kill boundary: {other}"),
+    };
+    let ground = PathBuf::from(ground);
+    let parent = ground.parent().expect("ground parent");
+    let mut cfg = interrupted_boot_config(&ground, &parent.join("first"), &parent.join("later"));
+    if boundary == "file_map" {
+        cfg.corpora.truncate(1);
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer_output = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || MigrationKillWriter {
+            output: std::sync::Arc::clone(&writer_output),
+            stop_at,
+        })
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    DaemonState::open(cfg, None)
+        .await
+        .expect("interrupted boot must reach the selected boundary");
+    panic!("boot returned before kill boundary: {stop_at}");
+}
+
+async fn kill_migration_boot(ground: &Path, stop_at: &str) {
+    let binary = std::env::current_exe().expect("integration test binary");
+    let child = tokio::process::Command::new(binary)
+        .arg("--exact")
+        .arg("daemon::migration_kill_child")
+        .arg("--nocapture")
+        .current_dir(ground.parent().expect("fixture parent"))
+        .kill_on_drop(true)
+        .env("HALLOUMINATE_TEST_KILL_MIGRATION_GROUND", ground)
+        .env("HALLOUMINATE_TEST_KILL_MIGRATION_AT", stop_at)
+        .output();
+    let output = timeout(Duration::from_secs(30), child)
+        .await
+        .expect("migration child timeout")
+        .expect("migration child output");
+    assert_eq!(
+        output.status.code(),
+        Some(73),
+        "child did not stop at {stop_at}: status={:?}; stdout={}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("private migration fixture");
+    let ground = tmp.path().join("ground");
+    let first = tmp.path().join("first");
+    let later = tmp.path().join("later");
+    std::fs::create_dir(&first).expect("first corpus");
+    std::fs::create_dir(&later).expect("later corpus");
+    std::fs::write(first.join("first.md"), "# First\n\nfirst-unique-needle\n")
+        .expect("first source");
+    std::fs::write(
+        later.join("later.md"),
+        "# Later\n\nobscure-arcology-token\n",
+    )
+    .expect("later source");
+    let current = hallouminate_adapters::default_schema_version_pub();
+    let stale = current - 1;
+    write_stale_meta(&ground, stale);
+    kill_migration_boot(&ground, stop_at).await;
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    assert_eq!(read_schema_version(&backup), stale);
+    match stop_at {
+        "publication" => assert!(
+            !ground.join("meta.toml").exists(),
+            "publication must precede active metadata"
+        ),
+        "first_corpus" => assert_eq!(
+            read_schema_version(&ground),
+            current,
+            "first corpus must follow active metadata"
+        ),
+        other => panic!("unknown kill boundary: {other}"),
+    }
+
+    if interrupt_twice {
+        let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
+        std::fs::File::open(&backup)
+            .expect("backup for age test")
+            .set_modified(aged)
+            .expect("age backup before interrupted restart");
+        kill_migration_boot(&ground, "first_corpus").await;
+        assert_eq!(
+            std::fs::metadata(&backup)
+                .expect("backup after second kill")
+                .ino(),
+            inode,
+            "interrupted recovery must not move the backup again"
+        );
+        assert_eq!(read_schema_version(&backup), stale);
+        std::fs::File::open(&backup)
+            .expect("backup for completed recovery")
+            .set_modified(std::time::SystemTime::now())
+            .expect("renew backup age after incomplete restart");
+    }
+
+    let cfg = interrupted_boot_config(&ground, &first, &later);
+    let state = DaemonState::open(cfg, None)
+        .await
+        .expect("resume boot before serving");
+    let key = CorpusKey::from_configured_root("later", later.to_str().expect("later path"));
+    let signals = state
+        .store()
+        .retrieve_signals(&key, "obscure-arcology-token", 10)
+        .await
+        .expect("query rebuilt Lance store");
+    let chunk_id = signals.fts.first().unwrap_or_else(|| {
+        panic!(
+            "later document must be searchable when DaemonState::open returns; stop_at={stop_at}"
+        )
+    });
+    let hit = signals.hits.get(chunk_id).expect("later Markdown hit");
+    assert!(
+        hit.file_ref.ends_with("/later.md"),
+        "wrong result: {}",
+        hit.file_ref
+    );
+    assert_eq!(
+        hit.structure
+            .as_ref()
+            .and_then(|structure| structure.title.as_deref()),
+        Some("Later")
+    );
+    assert_eq!(
+        std::fs::metadata(&backup)
+            .expect("backup after recovery")
+            .ino(),
+        inode,
+        "successful recovery must not publish the backup twice"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_boot_before_metadata_recovers_search() {
+    interrupted_boot_recovers("publication", false).await;
+}
+
+#[tokio::test]
+async fn interrupted_boot_after_metadata_recovers_search() {
+    interrupted_boot_recovers("first_corpus", false).await;
+}
+
+#[tokio::test]
+async fn interrupted_boot_twice_retains_backup_and_recovers_search() {
+    interrupted_boot_recovers("first_corpus", true).await;
 }
 
 // T2: downgrade stays fatal + original store untouched
@@ -5294,12 +5855,12 @@ async fn stale_v3_daemon_startup_rebuilds_without_touching_markdown_and_logs_pro
         let harness = DaemonHarness::spawn(cfg).await;
         let client = connect_at(harness.socket()).await.expect("connect");
         let result: ListFilesResult = client
-            .call(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: DaemonRequestPayload::ListFiles(ListFilesRequest {
+            .call(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                DaemonRequestPayload::ListFiles(ListFilesRequest {
                     corpus: Some("docs".into()),
                 }),
-            })
+            ))
             .await
             .expect("list_files after daemon startup rebuild");
         assert_eq!(result.len(), 1, "{result:#?}");
@@ -5387,6 +5948,159 @@ async fn stale_rebuild_overwrites_prior_backup() {
     );
 }
 
+#[tokio::test]
+async fn stale_rebuild_refuses_working_directory_without_moving_data() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    let unrelated = ground.join("unrelated.txt");
+    std::fs::write(&unrelated, "keep").expect("unrelated data");
+    let lock = ground.join("store.lock");
+    std::fs::write(&lock, "").expect("legacy lock");
+    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\n\n[storage]\nground_dir = \".\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            corpus.display()
+        ),
+    )
+    .expect("config");
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+        .arg("daemon")
+        .arg("--config")
+        .arg(&config)
+        .current_dir(&ground)
+        .env("HALLOUMINATE_SOCKET", tmp.path().join("daemon.sock"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(Duration::from_secs(10), child)
+        .await
+        .expect("daemon must refuse promptly")
+        .expect("daemon output");
+    assert!(!output.status.success(), "daemon must refuse cwd store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to move daemon working directory or ancestor"),
+        "daemon must name the cwd refusal, got: {stderr}"
+    );
+    assert_eq!(read_schema_version(&ground), stale);
+    assert_eq!(
+        std::fs::read_to_string(&unrelated).expect("unrelated data"),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::metadata(&lock).expect("lock metadata").ino(),
+        inode
+    );
+    assert!(
+        !ground
+            .with_file_name(format!("ground.bak-v{stale}"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
+    let stage = ground.join(".migration-stage");
+    let next = stage.join("next");
+    std::fs::create_dir_all(&next).expect("staged next");
+    for name in ["chunks.lance", "meta.toml"] {
+        std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
+    }
+    let identity = |path: &std::path::Path| {
+        let metadata = std::fs::metadata(path).expect("identity");
+        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+    };
+    std::fs::write(
+        ground.join(".migration-published"),
+        format!(
+            "{{\"version\":{stale},\"stage\":{},\"next\":{},\"previous\":null}}",
+            identity(&stage),
+            identity(&next)
+        ),
+    )
+    .expect("proof");
+
+    DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
+        .await
+        .expect("an interrupted migration must roll back and reopen");
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    assert!(
+        backup.join("chunks.lance").is_dir(),
+        "restored data moves to the backup"
+    );
+    assert_eq!(read_schema_version(&backup), stale);
+    assert!(!stage.exists());
+    assert!(!ground.join(".migration-published").exists());
+}
+
+#[tokio::test]
+async fn failed_store_move_preserves_prior_backup_and_active_data() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus = tmp.path().join("corpus");
+    std::fs::create_dir(&corpus).expect("corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
+    let target = tmp.path().join("target");
+    std::fs::write(&target, "do not follow").expect("target");
+    std::os::unix::fs::symlink(&target, ground.join("root_files.lance"))
+        .expect("blocking managed symlink");
+    let unrelated = ground.join("unrelated.txt");
+    std::fs::write(&unrelated, "keep").expect("unrelated data");
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    std::fs::create_dir(&backup).expect("prior backup");
+    std::fs::write(backup.join("sentinel"), "prior").expect("sentinel");
+    let lock = ground.join("store.lock");
+    std::fs::write(&lock, "").expect("legacy lock");
+    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let error = DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
+        .await
+        .expect_err("unsafe managed entry must stop migration");
+    assert!(error.to_string().contains("symlink"), "{error:#}");
+    assert_eq!(read_schema_version(&ground), stale);
+    assert!(ground.join("chunks.lance").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(&unrelated).expect("unrelated data"),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup.join("sentinel")).expect("prior"),
+        "prior"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("target"),
+        "do not follow"
+    );
+    assert_eq!(
+        std::fs::metadata(&lock).expect("lock metadata").ino(),
+        inode
+    );
+    assert!(!ground.join(".migration-stage").exists());
+}
+
 // T6: rebuild failure — Err returned, backup preserved
 #[tokio::test]
 async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
@@ -5430,7 +6144,7 @@ async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
         logs.contains_event(
             tracing::Level::WARN,
             &[
-                "rebuild failed; removed partial ground dir",
+                "rebuild failed; removed partial ground data",
                 "Backup preserved",
             ]
         ),
@@ -5447,9 +6161,16 @@ async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
         "stale store backup must be preserved after failed rebuild"
     );
     assert_eq!(read_schema_version(&backup), 3);
-    assert!(
-        !ground.exists(),
-        "partial fresh ground dir must be removed on rebuild failure"
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&ground).expect("active guard directory") {
+        let entry = entry.expect("guard entry");
+        names.push(entry.file_name().to_str().expect("guard name").to_owned());
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        ["store.lock", "store.lock.diagnostics"],
+        "failed rebuild must leave only the shared lock guards"
     );
 }
 
@@ -5584,10 +6305,7 @@ async fn ipc_shutdown_waits_for_in_flight_handler_before_releasing_socket() {
     // Trigger shutdown from a second, independent connection.
     let client = connect_at(&socket).await.expect("connect for shutdown");
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd,
-            payload: DaemonRequestPayload::Shutdown,
-        })
+        .call_raw(DaemonRequest::new(cwd, DaemonRequestPayload::Shutdown))
         .await
         .expect("shutdown transport ok");
     match resp {
@@ -5658,12 +6376,12 @@ async fn resources_for_observes_repo_layer_embeddings_enabled_override_without_r
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let baseline_resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::CorpusStats {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::CorpusStats {
                 corpus: Some("docs".into()),
             },
-        })
+        ))
         .await
         .expect("baseline request transport ok");
     match baseline_resp {
@@ -5682,12 +6400,12 @@ async fn resources_for_observes_repo_layer_embeddings_enabled_override_without_r
         "[embeddings]\nenabled = false\n",
     );
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: override_cwd,
-            payload: DaemonRequestPayload::CorpusStats {
+        .call_raw(DaemonRequest::new(
+            override_cwd,
+            DaemonRequestPayload::CorpusStats {
                 corpus: Some("docs".into()),
             },
-        })
+        ))
         .await
         .expect("override request transport ok");
     match resp {
@@ -5739,12 +6457,12 @@ async fn resources_for_observes_repo_layer_embeddings_model_override_without_res
     let client = connect_at(harness.socket()).await.expect("connect");
 
     let baseline_resp = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::CorpusStats {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::CorpusStats {
                 corpus: Some("docs".into()),
             },
-        })
+        ))
         .await
         .expect("baseline request transport ok");
     match baseline_resp {
@@ -5763,12 +6481,12 @@ async fn resources_for_observes_repo_layer_embeddings_model_override_without_res
         "[embeddings]\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
     );
     let resp = client
-        .call_raw(DaemonRequest {
-            cwd: override_cwd,
-            payload: DaemonRequestPayload::CorpusStats {
+        .call_raw(DaemonRequest::new(
+            override_cwd,
+            DaemonRequestPayload::CorpusStats {
                 corpus: Some("docs".into()),
             },
-        })
+        ))
         .await
         .expect("override request transport ok");
     match resp {
@@ -5834,16 +6552,16 @@ async fn rebuild_wiki_indexes_uses_per_request_embedder_not_baseline() {
     let body = "# Cheese\n\nHalloumi grills better than most.\n";
     let _: serde_json::Value = timeout(
         Duration::from_secs(120),
-        client.call(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        client.call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: repo_corpus_name("myrepo", RepoCorpusKind::Wiki).unwrap(),
                 path: "cheese.md".into(),
                 content: body.into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        }),
+        )),
     )
     .await
     .expect("timeout")
@@ -5862,16 +6580,16 @@ async fn rebuild_wiki_indexes_uses_per_request_embedder_not_baseline() {
 
     let value: serde_json::Value = timeout(
         Duration::from_secs(120),
-        client.call(DaemonRequest {
-            cwd: override_cwd,
-            payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+        client.call(DaemonRequest::new(
+            override_cwd,
+            DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                 corpus: repo_corpus_name("myrepo", RepoCorpusKind::Wiki).unwrap(),
                 path: "brie.md".into(),
                 content: "# Brie\n\nSofter, but still cheese.\n".into(),
                 overwrite: false,
                 ..Default::default()
             }),
-        }),
+        )),
     )
     .await
     .expect("timeout")
@@ -6094,16 +6812,16 @@ model = "BAAI/bge-small-en-v1.5"
 
     let add = async |path: &str| -> serde_json::Value {
         client
-            .call::<serde_json::Value>(DaemonRequest {
-                cwd: harness.cwd().to_path_buf(),
-                payload: DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
+            .call::<serde_json::Value>(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                DaemonRequestPayload::AddMarkdown(AddMarkdownRequest {
                     corpus: corpus.clone(),
                     path: path.into(),
                     content: format!("# Page\n\nBody of {path}.\n"),
                     overwrite: false,
                     ..Default::default()
                 }),
-            })
+            ))
             .await
             .unwrap_or_else(|e| panic!("add_markdown {path} ok: {e}"))
     };
@@ -6143,12 +6861,12 @@ model = "BAAI/bge-small-en-v1.5"
     );
 
     let stats_wire = client
-        .call_raw(DaemonRequest {
-            cwd: harness.cwd().to_path_buf(),
-            payload: DaemonRequestPayload::CorpusStats {
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::CorpusStats {
                 corpus: Some(corpus.clone()),
             },
-        })
+        ))
         .await
         .expect("corpus stats");
     let stats: CorpusStatsResult = serde_json::from_value(daemon_ok_payload(stats_wire, "stats"))
@@ -6156,4 +6874,190 @@ model = "BAAI/bge-small-en-v1.5"
     // warm, shallow, deep, and the four index.md files (root, a, a/b, a/b/c).
     assert_eq!(stats.indexed_files, 7);
     assert_eq!(stats.unindexed_files, 0);
+}
+
+#[tokio::test]
+async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_content() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("private migration fixture");
+    let ground = tmp.path().join("ground");
+    let first = tmp.path().join("first");
+    std::fs::create_dir(&first).expect("first corpus");
+    std::fs::write(first.join("first.md"), "# First\n\nfirst-unique-needle\n")
+        .expect("first source");
+    let current = hallouminate_adapters::default_schema_version_pub();
+    let stale = current - 1;
+    write_stale_meta(&ground, stale);
+    kill_migration_boot(&ground, "file_map").await;
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let mut cfg = interrupted_boot_config(&ground, &first, &tmp.path().join("later"));
+    cfg.corpora.truncate(1);
+    cfg.daemon.maintenance_interval_secs = 0;
+    let key = CorpusKey::from_configured_root("first", first.to_str().expect("first path"));
+    let interrupted = LanceStore::open_or_create(
+        &ground,
+        &cfg.embeddings.model,
+        cfg.embeddings.quantized,
+        cfg.embeddings.enabled,
+        None,
+    )
+    .await
+    .expect("inspect interrupted store");
+    assert_eq!(interrupted.count_rows().await.expect("content rows"), 1);
+    let mapped = interrupted.list_files(&key).await.expect("file mapping");
+    assert_eq!(mapped.len(), 1);
+    assert!(mapped[0].file_ref.ends_with("/first.md"));
+    assert!(
+        interrupted
+            .retrieve_signals(&key, "first-unique-needle", 10)
+            .await
+            .expect("ranked retrieval before recovery")
+            .fts
+            .is_empty(),
+        "interrupted store must not have an FTS index"
+    );
+    drop(interrupted);
+
+    let state = DaemonState::open(cfg, None)
+        .await
+        .expect("resume boot before serving");
+    assert_eq!(state.store().count_rows().await.expect("recovered rows"), 1);
+    assert_eq!(
+        state
+            .store()
+            .list_files(&key)
+            .await
+            .expect("recovered mapping"),
+        mapped,
+        "unchanged recovery must retain the original file map"
+    );
+    let signals = state
+        .store()
+        .retrieve_signals(&key, "first-unique-needle", 10)
+        .await
+        .expect("ranked retrieval after recovery");
+    let chunk_id = signals
+        .fts
+        .first()
+        .expect("FTS hit after unchanged recovery");
+    let hit = signals.hits.get(chunk_id).expect("mapped Markdown hit");
+    assert!(hit.file_ref.ends_with("/first.md"));
+    assert_eq!(
+        hit.structure
+            .as_ref()
+            .and_then(|structure| structure.title.as_deref()),
+        Some("First")
+    );
+    assert_eq!(
+        std::fs::metadata(&backup)
+            .expect("backup after recovery")
+            .ino(),
+        inode
+    );
+}
+
+#[tokio::test]
+async fn interrupted_empty_boot_recovers_without_search_indexes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("private migration fixture");
+    let ground = tmp.path().join("ground");
+    let first = tmp.path().join("first");
+    std::fs::create_dir(&first).expect("empty corpus");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    kill_migration_boot(&ground, "publication").await;
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+
+    let mut cfg = cfg_with_corpus(&ground, &first);
+    cfg.daemon.maintenance_interval_secs = 0;
+    let state = DaemonState::open(cfg, None)
+        .await
+        .expect("empty pending rebuild must complete");
+    assert_eq!(state.store().count_rows().await.expect("empty rows"), 0);
+    let key = CorpusKey::from_configured_root("docs", first.to_str().expect("first path"));
+    assert!(
+        state
+            .store()
+            .retrieve_signals(&key, "absent", 10)
+            .await
+            .expect("empty ranked retrieval")
+            .fts
+            .is_empty()
+    );
+    assert!(!ground.join(".migration-rebuild").exists());
+    assert_eq!(std::fs::metadata(&backup).expect("backup").ino(), inode);
+}
+
+#[tokio::test]
+async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().expect("private migration fixture");
+    let ground = tmp.path().join("ground");
+    let first = tmp.path().join("first");
+    std::fs::create_dir(&first).expect("first corpus");
+    std::fs::write(first.join("first.md"), "# First\n\nfirst-unique-needle\n")
+        .expect("first source");
+    let stale = hallouminate_adapters::default_schema_version_pub() - 1;
+    write_stale_meta(&ground, stale);
+    kill_migration_boot(&ground, "file_map").await;
+
+    let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
+    let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
+    std::fs::File::open(&backup)
+        .expect("backup for age test")
+        .set_modified(aged)
+        .expect("age backup before failed recovery");
+    let backup_metadata = std::fs::metadata(&backup).expect("published backup");
+    let pending = ground.join(".migration-rebuild");
+    let receipt = std::fs::read(&pending).expect("pending receipt");
+    let collision = ground.join("chunks.lance/_indices");
+    assert!(!collision.exists(), "interrupted store must lack indexes");
+    std::fs::write(&collision, "block required index creation")
+        .expect("create real index path collision");
+
+    let mut cfg = interrupted_boot_config(&ground, &first, &tmp.path().join("later"));
+    cfg.corpora.truncate(1);
+    cfg.daemon.maintenance_interval_secs = 0;
+    let error = DaemonState::open(cfg.clone(), None)
+        .await
+        .expect_err("required index failure must reject boot");
+    assert!(
+        format!("{error:#}").contains("rebuild: finalize search indexes"),
+        "wrong recovery failure: {error:#}"
+    );
+    assert_eq!(std::fs::read(&pending).expect("pending receipt"), receipt);
+    let retained = std::fs::metadata(&backup).expect("retained backup");
+    assert_eq!(retained.ino(), backup_metadata.ino());
+    assert_eq!(
+        retained.modified().expect("retained age"),
+        backup_metadata.modified().expect("initial age")
+    );
+    assert_eq!(read_schema_version(&backup), stale);
+    std::fs::File::open(&backup)
+        .expect("backup for completed recovery")
+        .set_modified(std::time::SystemTime::now())
+        .expect("renew backup age before retry");
+
+    let state = DaemonState::open(cfg, None)
+        .await
+        .expect("retry rebuild after partial reset");
+    let key = CorpusKey::from_configured_root("first", first.to_str().expect("first path"));
+    let signals = state
+        .store()
+        .retrieve_signals(&key, "first-unique-needle", 10)
+        .await
+        .expect("ranked retrieval after retry");
+    assert!(!signals.fts.is_empty(), "retry must restore FTS");
+    assert_eq!(
+        std::fs::metadata(&backup)
+            .expect("backup after retry")
+            .ino(),
+        backup_metadata.ino()
+    );
 }

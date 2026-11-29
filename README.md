@@ -275,13 +275,33 @@ thin clients that use a Unix domain socket or a Windows named pipe.
 - **Diagnostics** — anything the auto-spawned daemon emits before its logger
   is up (panics, early config errors) lands in
   `~/.local/state/hallouminate/daemon-bootstrap.log` (`$XDG_STATE_HOME`).
-- **Process logs** — `$XDG_STATE_HOME/hallouminate/hallouminate.log`
-  (default `~/.local/state/hallouminate/hallouminate.log`) rotates exactly at
-  10 MiB into numbered archives and retains at most 100 MiB. Configure
+- **Process logs** — each process writes its own file in
+  `$XDG_STATE_HOME/hallouminate/` (default `~/.local/state/hallouminate/`).
+  Development builds use `hallouminate-dev` instead. The daemon writes
+  `daemon.log`, or `daemon-<pid>.log` when another process holds the
+  `daemon.log` lock. MCP servers write `serve-<pid>.log`, and CLI commands that
+  log write `cli-<pid>.log`. New process logs and bootstrap captures are
+  owner-only on Unix. They can contain sensitive diagnostics, including panic
+  payloads. Each file rotates at 10 MiB into numbered archives. Pruning targets
+  100 MiB across all files and skips files held by other writers. Lowering the
+  file limit removes oversized removable archives; another live writer's files
+  stay. Oversized records are dropped without copying their payload to stderr.
+  Panics are logged as `hallouminate::panic` events when the log filter admits
+  that target. The event has a stack backtrace only when `RUST_BACKTRACE=1` or
+  `RUST_LIB_BACKTRACE=1` is set. Configure
   `[logging].max_file_bytes` / `max_total_bytes`, or override them with
   `HALLOUMINATE_LOG_MAX_FILE_BYTES` / `HALLOUMINATE_LOG_MAX_TOTAL_BYTES`.
   `[watch].failure_reminder_secs` defaults to 60 seconds; override it with
   `HALLOUMINATE_WATCH_FAILURE_REMINDER_SECS` or set `0` to disable suppression.
+- **Operations log** — each operation appends JSON rows to
+  `operations-YYYY-MM-DD.jsonl` in the same state directory (read with the glob
+  `operations-*.jsonl`). Disable it with `[logging].operations = false`.
+  `[logging].operations_max_total_bytes` is a retention target for all
+  segments (default 50 MiB). The daemon deletes the oldest segments toward
+  it, but it keeps the segment for the current UTC date, and clients do not
+  delete segments.
+  Schema and examples:
+  [Operations log](https://paulnsorensen.github.io/hallouminate/operations-log/).
 - **Windows** — the daemon uses a local named pipe restricted to the current
   account. `daemon stop`, `daemon restart`, and MCP use the same protocol as
   Linux and macOS. Windows ARM64 release artifacts are not provided.

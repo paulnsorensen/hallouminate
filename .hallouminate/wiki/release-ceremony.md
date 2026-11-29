@@ -23,7 +23,7 @@ A `permissions:` block on a job that `uses:` a reusable workflow REPLACES the wo
 
 ## Nightly smoke test matches the binary's version line
 
-`hallouminate --version` prints `hallouminate X.Y.Z` (clap's `name version` shape), and the wrapper package version (`0.0.0-experimental.N.M`) never appears in binary output. The smoke assertion greps for `^hallouminate <semver>` — the first cut anchored on bare `^<semver>` and failed all 10 attempts despite exit 0 (fixed 2026-07-12).
+`hallouminate --version` prints `hallouminate X.Y.Z (<build label>)` since PR #790, for example `hallouminate 0.12.2 (stable)`. The wrapper package version (`0.0.0-experimental.N.M`) never appears in binary output. The smoke assertion greps for `^hallouminate <semver>` — the first cut anchored on bare `^<semver>` and failed all 10 attempts despite exit 0 (fixed 2026-07-12).
 
 ## macOS CI flake on the idle-exit daemon test (fixed)
 
@@ -40,9 +40,13 @@ Choose the recovery from the cause:
 
 This happened twice on 2026-11-21. v0.12.0 and v0.12.1 exist on crates.io and as skills releases, with no GitHub Release or npm package. v0.12.2 is the first complete 0.12 release.
 
-Prove a release.yml change on a PR before you tag. release.yml runs on `pull_request`, but dist builds only `plan` there. On a throwaway branch, set `pr-run-mode = "upload"` in `[dist]`, and limit `targets` if you need to. A PR run has `publishing: false`, so it builds the artifacts for the configured `targets` and publishes nothing. Revert the harness before merge. PR #780 used this method (run 44938778934).
+Prove a release.yml change on a PR before you tag. release.yml runs on `pull_request`, but dist builds only `plan` there. On a throwaway branch, set `pr-run-mode = "upload"` in `[dist]`, and limit `targets` if you need to. A PR run has `publishing: false`, so it builds the artifacts for the configured `targets` and publishes nothing. Revert the harness before merge. PR #780 used this method (run 44938778934). PR #834 also used it to rehearse the release-channel guard: Release run 46179242641, with `pr-run-mode = "upload"`, passed all three dist targets, and the built binary reported `hallouminate 0.12.2 (stable)`.
 
 A PR run does not test the publish path. The `host`, `custom-publish-npm`, and `announce` jobs skip, and the plan step runs `dist plan`, not the tag path `dist host --steps=create --tag=<tag>`. A green PR run therefore proves the builds, not the GitHub Release, the npm publish, or the announcement.
+
+## Release channel guard
+
+release.yml must set `HALLOUMINATE_RELEASE_CHANNEL=stable`, and nightly.yml must set `nightly`. A binary built without the marker is a dev build. It uses the `hallouminate-dev` directories and socket, so installed users move to an empty store. The "Guard release channel" step in release.yml unpacks each dist archive, runs `--version`, and fails unless the line ends with ` (stable)` (`.github/workflows/release.yml:188-229`). nightly.yml has the same guard for ` (nightly)` (`.github/workflows/nightly.yml:151-165`). If you change how release.yml sets its environment, rehearse the guard on a PR with `pr-run-mode = "upload"`. See [[build-channel-paths]].
 
 ## macOS dist build needs two pins
 

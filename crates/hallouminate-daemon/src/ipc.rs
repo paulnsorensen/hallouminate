@@ -24,6 +24,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::oplog::RequestId;
 use crate::report::IndexReport;
 use hallouminate_domain::corpus::{FileEntry, TreeNode};
 use hallouminate_domain::ground::{GroundGroupBy, GroundMatch, GroundOutput, GroundResponse};
@@ -37,10 +38,74 @@ pub use hallouminate_domain::corpus::{LineRange, Position};
 /// walks it on every request to discover the active repo-layer config
 /// (`.hallouminate/config.toml`) and merge it with the boot baseline. See
 /// `.cheese/specs/repo-config-discovery.md`.
+///
+/// `request_id` correlates the client's operation record with the daemon's.
+/// The daemon generates one when the client sends none.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonRequest {
     pub cwd: PathBuf,
     pub payload: DaemonRequestPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<RequestId>,
+}
+
+impl DaemonRequest {
+    /// Builds a request with no [`RequestId`].
+    pub fn new(cwd: impl Into<PathBuf>, payload: DaemonRequestPayload) -> Self {
+        Self {
+            cwd: cwd.into(),
+            payload,
+            request_id: None,
+        }
+    }
+
+    /// Returns the request with `request_id` set to `id`.
+    #[must_use]
+    pub fn with_request_id(self, id: RequestId) -> Self {
+        Self {
+            request_id: Some(id),
+            ..self
+        }
+    }
+}
+
+impl DaemonRequestPayload {
+    /// Returns the snake_case operation name, equal to the wire `op` tag.
+    pub fn op_name(&self) -> &'static str {
+        match self {
+            Self::Ping => "ping",
+            Self::Ground(_) => "ground",
+            Self::Index(_) => "index",
+            Self::ListCorpora => "list_corpora",
+            Self::ListFiles(_) => "list_files",
+            Self::ListTree(_) => "list_tree",
+            Self::AddMarkdown(_) => "add_markdown",
+            Self::AddMarkdownBatch { .. } => "add_markdown_batch",
+            Self::ReadMarkdown(_) => "read_markdown",
+            Self::DeleteMarkdown(_) => "delete_markdown",
+            Self::Backlinks(_) => "backlinks",
+            Self::CorpusStats { .. } => "corpus_stats",
+            Self::Status => "status",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Returns the corpus the request names, or `None` when it names none.
+    pub fn corpus(&self) -> Option<&str> {
+        match self {
+            Self::Ping | Self::ListCorpora | Self::Status | Self::Shutdown => None,
+            Self::Ground(GroundRequest { corpus, .. })
+            | Self::Index(IndexRequest { corpus, .. })
+            | Self::ListFiles(ListFilesRequest { corpus, .. })
+            | Self::ListTree(ListTreeRequest { corpus, .. })
+            | Self::ReadMarkdown(ReadMarkdownRequest { corpus, .. })
+            | Self::Backlinks(BacklinksRequest { corpus, .. })
+            | Self::CorpusStats { corpus } => corpus.as_deref(),
+            Self::AddMarkdown(AddMarkdownRequest { corpus, .. })
+            | Self::AddMarkdownBatch { corpus, .. }
+            | Self::DeleteMarkdown(DeleteMarkdownRequest { corpus, .. }) => Some(corpus.as_str()),
+        }
+    }
 }
 
 /// The discriminated request body. One variant per CLI/MCP operation the
@@ -505,6 +570,34 @@ pub enum TripState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn op_name_matches_the_wire_tag_for_every_variant() {
+        let payloads = [
+            serde_json::json!({"op": "ping"}),
+            serde_json::json!({"op": "ground", "query": "q"}),
+            serde_json::json!({"op": "index"}),
+            serde_json::json!({"op": "list_corpora"}),
+            serde_json::json!({"op": "list_files"}),
+            serde_json::json!({"op": "list_tree"}),
+            serde_json::json!({"op": "add_markdown", "corpus": "c", "path": "p.md", "content": "x"}),
+            serde_json::json!({"op": "add_markdown_batch", "corpus": "c", "items": []}),
+            serde_json::json!({"op": "read_markdown", "path": "p.md"}),
+            serde_json::json!({"op": "delete_markdown", "corpus": "c", "path": "p.md"}),
+            serde_json::json!({"op": "backlinks", "path": "p.md"}),
+            serde_json::json!({"op": "corpus_stats"}),
+            serde_json::json!({"op": "status"}),
+            serde_json::json!({"op": "shutdown"}),
+        ];
+        for value in payloads {
+            let tag = value["op"].as_str().expect("op tag").to_owned();
+            let payload: DaemonRequestPayload =
+                serde_json::from_value(value).expect("payload parses");
+            assert_eq!(payload.op_name(), tag);
+            let round_trip = serde_json::to_value(&payload).expect("payload serializes");
+            assert_eq!(round_trip["op"], tag.as_str());
+        }
+    }
 
     /// A payload whose `Serialize` impl always fails, standing in for any
     /// domain type that errors mid-serialization (e.g. a map with non-string

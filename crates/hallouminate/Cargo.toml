@@ -23,11 +23,10 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 anyhow.workspace = true
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
-file-rotate = "0.8"
 directories = "6"
-url = "2"
 chrono.workspace = true
 schemars.workspace = true
 rmcp = { version = "3.0", features = ["server", "macros", "transport-io", "schemars"] }
@@ -36,7 +35,6 @@ rmcp = { version = "3.0", features = ["server", "macros", "transport-io", "schem
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 rustix.workspace = true
-tracing.workspace = true
 # Spreadsheet ingestion tests generate fixtures in-process (no committed binaries):
 # rust_xlsxwriter writes a real .xlsx calamine can read; .ods is a hand-built ZIP
 # (mimetype + content.xml + META-INF/manifest.xml — calamine requires the manifest)
@@ -44,10 +42,11 @@ tracing.workspace = true
 # rust_xlsxwriter require, so the tree holds one zip copy. The 9.0.5 floor
 # excludes the GHSA-m665-v7pm-7grj range. No pure-Rust .xls writer exists, so the
 # .xls path is covered by a detection/routing unit test, not a generated fixture.
-rust_xlsxwriter = "0.102"
+rust_xlsxwriter = "0.103"
 zip = "9.0.5"
 hallouminate-domain.workspace = true
 hallouminate-adapters.workspace = true
+hallouminate-daemon = { workspace = true, features = ["test-hooks"] }
 blake3.workspace = true
 serde_yaml_ng.workspace = true
 text-splitter = { version = "0.33", features = ["markdown", "tokenizers"] }
