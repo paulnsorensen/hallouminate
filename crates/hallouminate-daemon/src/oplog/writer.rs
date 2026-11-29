@@ -449,7 +449,7 @@ fn recover_unterminated_row(file: &mut File) -> io::Result<()> {
 
     file.seek(SeekFrom::Start(start))?;
     let tail = BufReader::new((&mut *file).take(end - start));
-    let row = serde_json::from_reader::<_, serde_json::Value>(tail);
+    let row = serde_json::from_reader::<_, OperationRecord>(tail);
     if file.seek(SeekFrom::End(0))? != end {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -457,7 +457,7 @@ fn recover_unterminated_row(file: &mut File) -> io::Result<()> {
         ));
     }
     match row {
-        Ok(_value) => file.write_all(b"\n"),
+        Ok(_row) => file.write_all(b"\n"),
         Err(error) if error.is_io() => Err(error.into()),
         Err(_torn_or_corrupt_tail) => file.set_len(start),
     }
@@ -863,6 +863,22 @@ mod tests {
         std::fs::write(&path, &before).expect("write first row without newline");
         let row = record();
         writer.write_line(date(16), &row).expect("write second row");
+        let after = serde_json::to_string(&row).expect("serialize second row");
+        let contents = std::fs::read_to_string(&path).expect("read recovered segment");
+        assert_eq!(contents, format!("{before}\n{after}\n"));
+    }
+
+    #[test]
+    fn append_discards_an_unterminated_tail_that_is_not_a_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = capped_log(dir.path(), u64::MAX);
+        let path = writer.segment_path(date(16));
+        let before = serde_json::to_string(&record()).expect("serialize first row");
+        std::fs::write(&path, format!("{before}\n{{}}")).expect("write row and bare object");
+        let row = record();
+        writer
+            .write_line(date(16), &row)
+            .expect("write after a foreign tail");
         let after = serde_json::to_string(&row).expect("serialize second row");
         let contents = std::fs::read_to_string(&path).expect("read recovered segment");
         assert_eq!(contents, format!("{before}\n{after}\n"));
