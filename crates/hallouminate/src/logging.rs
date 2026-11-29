@@ -13,7 +13,7 @@
 //! `hallouminate=info`. Use the same syntax as `RUST_LOG`
 //! (`hallouminate=debug,lance=warn`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::NaiveDate;
 use file_rotate::compression::Compression;
@@ -32,7 +32,7 @@ const LEGACY_LOG_SUFFIX: &str = ".log";
 /// while logging is active. Dropping the guard drains and flushes queued records
 /// before joining the background writer.
 pub fn init(config: &hallouminate_config::LoggingConfig) -> anyhow::Result<WorkerGuard> {
-    let (non_blocking, guard) = log_writer(&state_dir(), config)?;
+    let (non_blocking, guard) = log_writer(&hallouminate_config::xdg::state_dir(), config)?;
 
     let filter = EnvFilter::try_from_env("HALLOUMINATE_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
@@ -114,10 +114,6 @@ fn reap_legacy_dated_log(entry: std::fs::DirEntry) -> std::io::Result<()> {
     }
 }
 
-fn state_dir() -> PathBuf {
-    hallouminate_config::xdg::xdg_path("XDG_STATE_HOME", "~/.local/state", &["hallouminate"])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,16 +121,6 @@ mod tests {
     use std::io::Write;
 
     use tracing_subscriber::fmt::MakeWriter;
-    #[test]
-    fn state_dir_ends_under_hallouminate_subdir() {
-        let dir = state_dir();
-        assert!(
-            dir.ends_with("hallouminate"),
-            "state dir must terminate in the app subdir: {dir:?}"
-        );
-        assert!(dir.is_absolute(), "state dir must be absolute: {dir:?}");
-    }
-
     #[test]
     fn log_writer_removes_only_legacy_dated_logs() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
