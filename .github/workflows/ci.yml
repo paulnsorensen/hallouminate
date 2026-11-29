@@ -17,6 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -36,7 +37,26 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Warm tokenizer cache
+        # Fetch the tokenizer once, serially, with backoff. The test step then
+        # runs offline, so its parallel test threads make no huggingface.co
+        # calls (the HTTP 429 failure that reddened the ubuntu leg).
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if just verify cargo run --locked -p hallouminate --quiet -- config download --config tests/bdd/tokenizer.toml; then
+              exit 0
+            fi
+            echo "tokenizer warm attempt ${attempt} failed; retrying after backoff"
+            sleep $(( attempt * 20 ))
+          done
+          echo "::error::could not warm the tokenizer cache after 5 attempts"
+          exit 1
       - name: Verify native Windows build and tests
+        # Offline is safe: every model-downloading test is #[ignore]-gated.
+        env:
+          HF_HUB_OFFLINE: "1"
         run: just verify
 
   verification-lease:
@@ -46,6 +66,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
