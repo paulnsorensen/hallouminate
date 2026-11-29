@@ -1929,10 +1929,24 @@ mod tests {
     }
 
     /// Records every `hallouminate::search` event with its level and fields.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct SearchTraceCapture(std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
 
     impl SearchTraceCapture {
+        /// Creates an empty capture and keeps an idle dispatcher registered for the process.
+        ///
+        /// With one live dispatcher, `tracing` caches the interest of a new callsite from the
+        /// default dispatcher of the thread that registers it. A concurrent test thread without
+        /// a subscriber then caches `Interest::never`, and the capture misses the event. The
+        /// idle dispatcher keeps two dispatchers live, so `tracing` asks every live dispatcher.
+        fn new() -> Self {
+            static IDLE_DISPATCH: std::sync::OnceLock<tracing::Dispatch> =
+                std::sync::OnceLock::new();
+            IDLE_DISPATCH
+                .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+            Self(std::sync::Arc::default())
+        }
+
         fn events_at(
             &self,
             level: tracing::Level,
@@ -2004,7 +2018,7 @@ mod tests {
             corpus_key,
             store,
         } = unresolved_rg_fixture(2, 0);
-        let capture = SearchTraceCapture::default();
+        let capture = SearchTraceCapture::new();
         let result = search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
             .with_subscriber(capture.clone())
             .await
@@ -2056,7 +2070,7 @@ mod tests {
             corpus_key,
             store: _store,
         } = unresolved_rg_fixture(0, 0);
-        let capture = SearchTraceCapture::default();
+        let capture = SearchTraceCapture::new();
         let mut warnings = Vec::new();
         let failure = Err(crate::common::HallouminateError::Config(
             "rg exploded".to_string(),
@@ -2077,7 +2091,7 @@ mod tests {
             corpus_key,
             store: _store,
         } = unresolved_rg_fixture(0, 0);
-        let capture = SearchTraceCapture::default();
+        let capture = SearchTraceCapture::new();
         let mut warnings = Vec::new();
         let elapsed = tokio::time::timeout(
             std::time::Duration::ZERO,
@@ -2104,7 +2118,7 @@ mod tests {
                 corpus_key,
                 store,
             } = unresolved_rg_fixture(file_drops, line_drops);
-            let capture = SearchTraceCapture::default();
+            let capture = SearchTraceCapture::new();
             search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
                 .with_subscriber(capture.clone())
                 .await
