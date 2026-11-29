@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use hallouminate_daemon::oplog::{Client, ClientCall, OpLog, Outcome};
+
+use crate::input_error::InputError;
 
 mod config;
 mod ground;
@@ -67,10 +70,21 @@ pub enum OutputArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(version, about, long_about = None)]
+#[command(version = version_with_channel(), about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+}
+
+fn version_with_channel() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        format!(
+            "{} ({})",
+            env!("CARGO_PKG_VERSION"),
+            hallouminate_config::channel::build_label()
+        )
+    })
 }
 
 impl Cli {
@@ -380,9 +394,10 @@ pub enum ConfigAction {
 }
 
 pub async fn dispatch(cli: Cli, startup: hallouminate_config::Config) -> anyhow::Result<()> {
+    let oplog = OpLog::from_config(&startup.logging);
     match cli.command {
-        Command::Index(args) => cmd_index(args.into()).await,
-        Command::Ground(args) => cmd_ground(args.into()).await,
+        Command::Index(args) => cmd_index(args.into(), &oplog).await,
+        Command::Ground(args) => cmd_ground(args.into(), &oplog).await,
         Command::Hook { action } => match action {
             HookAction::Install { repo } => cmd_hook_install(HookArgs { repo }),
             HookAction::Uninstall { repo } => cmd_hook_uninstall(HookArgs { repo }),
@@ -403,33 +418,60 @@ pub async fn dispatch(cli: Cli, startup: hallouminate_config::Config) -> anyhow:
         },
         Command::Serve => {
             hallouminate_daemon::ensure_daemon_running().await?;
-            crate::mcp::serve_stdio().await
+            crate::mcp::serve_stdio(oplog).await
         }
         Command::Daemon(args) => {
             let action = args.action.clone().unwrap_or(DaemonAction::Run);
             match action {
                 DaemonAction::Run => hallouminate_daemon::run_daemon(startup, args.into()).await,
                 DaemonAction::Stop => {
-                    hallouminate_daemon::stop().await?;
-                    println!("daemon stopped");
-                    Ok(())
+                    let mut call = ClientCall::start(&oplog, Client::Cli, "stop", "shutdown", None);
+                    let result = hallouminate_daemon::stop_logged(&mut call).await;
+                    if let Ok(()) = result {
+                        println!("daemon stopped");
+                    }
+                    call.finish(fallback_outcome(&result));
+                    result
                 }
                 DaemonAction::Restart => {
-                    hallouminate_daemon::restart().await?;
-                    println!("daemon restarted");
-                    Ok(())
+                    let mut call =
+                        ClientCall::start(&oplog, Client::Cli, "restart", "shutdown", None);
+                    let result = hallouminate_daemon::restart_logged(&mut call).await;
+                    if let Ok(()) = result {
+                        println!("daemon restarted");
+                    }
+                    call.finish(fallback_outcome(&result));
+                    result
                 }
                 DaemonAction::Status => {
-                    match hallouminate_daemon::status().await? {
-                        hallouminate_daemon::DaemonStatus::Running(report) => {
-                            print!("{}", render_status_report(&report));
+                    let mut call = ClientCall::start(&oplog, Client::Cli, "status", "status", None);
+                    let result = hallouminate_daemon::status_logged(&mut call).await;
+                    match &result {
+                        Ok(hallouminate_daemon::DaemonStatus::Running(report)) => {
+                            print!("{}", render_status_report(report));
                         }
-                        hallouminate_daemon::DaemonStatus::NotRunning => println!("not running"),
+                        Ok(hallouminate_daemon::DaemonStatus::NotRunning) => {
+                            println!("not running")
+                        }
+                        Err(_) => {}
                     }
-                    Ok(())
+                    call.finish(fallback_outcome(&result));
+                    result.map(|_| ())
                 }
             }
         }
+    }
+}
+
+/// The `client_call` outcome of a CLI command for a caller result that is not
+/// `ok`: `invalid_params` for a caller error, `internal` for any other failure.
+fn fallback_outcome<T>(result: &anyhow::Result<T>) -> Outcome {
+    let Err(error) = result else {
+        return Outcome::Ok;
+    };
+    match error.downcast_ref::<InputError>() {
+        Some(_) => Outcome::InvalidParams,
+        None => Outcome::Internal,
     }
 }
 
@@ -506,6 +548,18 @@ fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_output_names_the_build_channel() {
+        let error = Cli::try_parse_from(["hallouminate", "--version"])
+            .expect_err("--version exits through clap");
+        let expected = format!(
+            "hallouminate {} ({})\n",
+            env!("CARGO_PKG_VERSION"),
+            hallouminate_config::channel::build_label()
+        );
+        assert_eq!(error.to_string(), expected);
+    }
 
     #[test]
     fn parses_index_subcommand() {
