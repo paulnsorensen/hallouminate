@@ -18,6 +18,12 @@ const child = spawn(bin, process.argv.slice(2), { stdio: "inherit", windowsHide:
 // Registering a listener overrides Node's default (which would kill the
 // wrapper and orphan the child); forward to the child and let its exit drive
 // ours. SIGKILL/SIGSTOP can't be trapped, so they're intentionally absent.
+//
+// Windows does not forward. A console event (Ctrl-C, Ctrl-Break, console
+// close) already reaches the child, and `child.kill` there is an immediate
+// TerminateProcess that would cut off the daemon's own shutdown. The listener
+// only keeps this wrapper alive until the child exits.
+const FORWARD_SIGNALS = process.platform !== "win32";
 const SIGNALS = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : [
   "SIGINT",
   "SIGTERM",
@@ -28,7 +34,7 @@ const SIGNALS = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGHUP", "
 ];
 for (const sig of SIGNALS) {
   process.on(sig, () => {
-    if (child.exitCode === null && child.signalCode === null) {
+    if (FORWARD_SIGNALS && child.exitCode === null && child.signalCode === null) {
       try {
         child.kill(sig);
       } catch {
