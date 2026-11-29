@@ -2885,7 +2885,7 @@ dependencies = [
  "lancedb",
  "openssl",
  "ort",
- "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -2970,6 +2970,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
