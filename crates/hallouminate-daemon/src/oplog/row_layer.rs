@@ -374,7 +374,7 @@ where
     S: Subscriber + for<'l> LookupSpan<'l>,
 {
     let OpenStage { name, start } = stage;
-    let elapsed = Millis::from_duration(start.elapsed());
+    let now = Instant::now();
     let Some(root) = root_of(span) else {
         return;
     };
@@ -382,7 +382,14 @@ where
     let Some(pending) = extensions.get_mut::<Pending>() else {
         return;
     };
-    pending.stages.add(&name, elapsed);
+    let end = match pending.end {
+        Some((outcome_at, _)) => now.min(outcome_at),
+        None => now,
+    };
+    pending.stages.add(
+        &name,
+        Millis::from_duration(end.saturating_duration_since(start)),
+    );
     pending.stage_slot = StageSlot::Free;
 }
 
@@ -568,6 +575,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stage_open_past_the_outcome_ends_at_the_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let after_outcome = Duration::from_millis(300);
+        tracing::subscriber::with_default(production_subscriber(dir.path()), || {
+            let root = root_span(&RequestId::generate(), "ground", None);
+            let entered = root.enter();
+            let fuse = stage("fuse");
+            record_outcome(&root, Outcome::Ok);
+            std::thread::sleep(after_outcome);
+            drop(fuse);
+            drop(entered);
+        });
+        let row = single_row(dir.path());
+        let RecordKind::DaemonOp(DaemonOpFields {
+            stages,
+            warning_count: _,
+            warning_codes: _,
+        }) = &row.kind
+        else {
+            panic!("not a daemon_op row: {row:?}");
+        };
+        let Some(fuse) = stages.as_map().get("fuse") else {
+            panic!("fuse stage missing: {row:?}");
+        };
+        assert!(
+            *fuse <= row.duration_ms,
+            "stage outlasts the operation: {row:?}"
+        );
+    }
     #[test]
     fn timestamp_is_taken_when_the_outcome_is_recorded() {
         let dir = tempfile::tempdir().expect("tempdir");
