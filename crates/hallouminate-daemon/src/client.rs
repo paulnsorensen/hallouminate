@@ -64,12 +64,7 @@ where
             checked_socket_path(path.to_path_buf(), SocketSource::ExplicitFlag)?;
             let connected = connect_at(path).await;
             if let Err(error) = &connected {
-                tracing::warn!(
-                    target: "hallouminate::client",
-                    socket = %escape_controls(&path.to_string_lossy()),
-                    error = %escape_controls(&format!("{error:#}")),
-                    "daemon unreachable",
-                );
+                warn_socket_failure(None, path, error, "daemon unreachable");
             }
             connected
         }
@@ -98,22 +93,12 @@ where
         "daemon unreachable; spawning one",
     );
     if let Err(error) = respawn().await {
-        tracing::warn!(
-            target: "hallouminate::client",
-            socket = %escape_controls(&socket.to_string_lossy()),
-            error = %escape_controls(&format!("{error:#}")),
-            "daemon spawn failed",
-        );
+        warn_socket_failure(None, socket, &error, "daemon spawn failed");
         return Err(error);
     }
     let connected = connect_at(socket).await;
     if let Err(error) = &connected {
-        tracing::warn!(
-            target: "hallouminate::client",
-            socket = %escape_controls(&socket.to_string_lossy()),
-            error = %escape_controls(&format!("{error:#}")),
-            "daemon unreachable after spawn",
-        );
+        warn_socket_failure(None, socket, error, "daemon unreachable after spawn");
     }
     connected
 }
@@ -156,7 +141,7 @@ impl DaemonClient {
     /// absent daemon use [`Self::call_raw_quiet`] instead.
     pub async fn call_raw(&self, req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        self.call_raw_inner(req, Some(op)).await
+        self.call_raw_inner(req, FailureLog::Warn(op)).await
     }
 
     /// [`Self::call_raw`] without the failure log, for probes whose callers
@@ -165,23 +150,21 @@ impl DaemonClient {
         &self,
         req: DaemonRequest,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_inner(req, None).await
+        let op = req.payload.op_name();
+        self.call_raw_inner(req, FailureLog::Quiet(op)).await
     }
 
     async fn call_raw_inner(
         &self,
         req: DaemonRequest,
-        log_op: Option<&'static str>,
+        failure_log: FailureLog,
     ) -> anyhow::Result<DaemonResponse> {
-        let line = self.read_reply(req).await.inspect_err(|error| {
-            if let Some(op) = log_op {
-                self.log_call_failure(op, error);
-            }
-        })?;
+        let line = self
+            .read_reply(req)
+            .await
+            .inspect_err(|error| self.log_call_failure(failure_log, error))?;
         serde_json::from_str(&line).map_err(|error| {
-            if let Some(op) = log_op {
-                log_decode_failure(op, &error, "invalid daemon response");
-            }
+            log_decode_failure(failure_log, &error, "invalid daemon response");
             daemon_client_unavailable("invalid daemon response")
         })
     }
@@ -227,19 +210,16 @@ impl DaemonClient {
 
     /// Logs one WARN event for a failed call. A local `InvalidParams`
     /// rejection is the caller's mistake, not a daemon failure.
-    fn log_call_failure(&self, op: &'static str, error: &anyhow::Error) {
+    fn log_call_failure(&self, failure_log: FailureLog, error: &anyhow::Error) {
+        let FailureLog::Warn(op) = failure_log else {
+            return;
+        };
         if let Some(rpc) = error.downcast_ref::<DaemonRpcError>()
             && rpc.kind == ErrorKind::InvalidParams
         {
             return;
         }
-        tracing::warn!(
-            target: "hallouminate::client",
-            op,
-            socket = %escape_controls(&self.socket.to_string_lossy()),
-            error = %escape_controls(&format!("{error:#}")),
-            "daemon call failed",
-        );
+        warn_socket_failure(Some(op), &self.socket, error, "daemon call failed");
     }
 
     /// [`call_raw`] with a bounded round-trip deadline. `call_raw` itself
@@ -262,7 +242,7 @@ impl DaemonClient {
         timeout: Duration,
     ) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        self.call_raw_with_timeout_inner(req, timeout, Some(op))
+        self.call_raw_with_timeout_inner(req, timeout, FailureLog::Warn(op))
             .await
     }
 
@@ -273,20 +253,22 @@ impl DaemonClient {
         req: DaemonRequest,
         timeout: Duration,
     ) -> anyhow::Result<DaemonResponse> {
-        self.call_raw_with_timeout_inner(req, timeout, None).await
+        let op = req.payload.op_name();
+        self.call_raw_with_timeout_inner(req, timeout, FailureLog::Quiet(op))
+            .await
     }
 
     async fn call_raw_with_timeout_inner(
         &self,
         req: DaemonRequest,
         timeout: Duration,
-        log_op: Option<&'static str>,
+        failure_log: FailureLog,
     ) -> anyhow::Result<DaemonResponse> {
         let mut timeout_hint = "the daemon may be busy — retry";
         if let DaemonRequestPayload::AddMarkdownBatch { .. } = &req.payload {
             timeout_hint = "batch completion is uncertain; inspect files before retrying. No automatic retry or rollback occurred";
         }
-        match tokio::time::timeout(timeout, self.call_raw_inner(req, log_op)).await {
+        match tokio::time::timeout(timeout, self.call_raw_inner(req, failure_log)).await {
             Ok(result) => result,
             Err(_elapsed) => {
                 let error = DaemonRpcError::retryable(format!(
@@ -295,9 +277,7 @@ impl DaemonClient {
                     timeout.as_secs(),
                 ))
                 .into();
-                if let Some(op) = log_op {
-                    self.log_call_failure(op, &error);
-                }
+                self.log_call_failure(failure_log, &error);
                 Err(error)
             }
         }
@@ -313,7 +293,11 @@ impl DaemonClient {
         let timeout = timeout_for(&req.payload);
         match self.call_raw_with_timeout(req, timeout).await? {
             DaemonResponse::Ok { result } => serde_json::from_value(result).map_err(|error| {
-                log_decode_failure(op, &error, "daemon returned an unexpected payload");
+                log_decode_failure(
+                    FailureLog::Warn(op),
+                    &error,
+                    "daemon returned an unexpected payload",
+                );
                 anyhow::anyhow!("daemon returned unexpected payload")
             }),
             DaemonResponse::Err { kind, message } => {
@@ -333,15 +317,47 @@ impl DaemonClient {
     }
 }
 
-fn log_decode_failure(op: &'static str, error: &serde_json::Error, message: &'static str) {
+/// Whether a failed client call logs at WARN or stays quiet for the caller.
+#[derive(Clone, Copy)]
+enum FailureLog {
+    Warn(&'static str),
+    Quiet(&'static str),
+}
+
+fn warn_socket_failure(
+    op: Option<&'static str>,
+    socket: &Path,
+    error: &anyhow::Error,
+    message: &'static str,
+) {
     tracing::warn!(
         target: "hallouminate::client",
         op,
-        category = ?error.classify(),
-        line = error.line(),
-        column = error.column(),
+        socket = %escape_controls(&socket.to_string_lossy()),
+        error = %escape_controls(&format!("{error:#}")),
         "{message}",
     );
+}
+
+fn log_decode_failure(failure_log: FailureLog, error: &serde_json::Error, message: &'static str) {
+    match failure_log {
+        FailureLog::Warn(op) => tracing::warn!(
+            target: "hallouminate::client",
+            op,
+            category = ?error.classify(),
+            line = error.line(),
+            column = error.column(),
+            "{message}",
+        ),
+        FailureLog::Quiet(op) => tracing::debug!(
+            target: "hallouminate::client",
+            op,
+            category = ?error.classify(),
+            line = error.line(),
+            column = error.column(),
+            "{message}",
+        ),
+    }
 }
 
 /// Per-request-class RPC deadline for [`DaemonClient::call`]. Reads
@@ -718,6 +734,43 @@ mod tests {
         assert!(logs.contains(r#"op="read_markdown""#), "{logs}");
         assert!(logs.contains("kind=Internal"), "{logs}");
         assert!(!logs.contains(message), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn logging_quiet_malformed_reply_names_op_at_debug_without_reply_text() {
+        let marker = "private-quiet-reply-7a41";
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("quiet.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let server = tokio::spawn(async move {
+            let (stream, _addr) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(read_half)
+                .read_line(&mut request)
+                .await
+                .expect("read request");
+            write_half
+                .write_all(format!("{{\"status\":{marker}}}\n").as_bytes())
+                .await
+                .expect("write response");
+        });
+        let (capture, _guard) = crate::test_support::RenderedLogs::install("hallouminate=debug");
+        let client = DaemonClient { socket };
+        client
+            .call_raw_quiet(DaemonRequest {
+                cwd: tmp.path().to_path_buf(),
+                payload: DaemonRequestPayload::Ping,
+            })
+            .await
+            .expect_err("a malformed reply must fail");
+        server.await.expect("reply server");
+        let logs = capture.rendered();
+        assert!(!logs.contains(marker), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains(" DEBUG "), "{logs}");
+        assert!(logs.contains(r#"op="ping""#), "{logs}");
+        assert!(logs.contains("category=Syntax"), "{logs}");
     }
 
     #[tokio::test]

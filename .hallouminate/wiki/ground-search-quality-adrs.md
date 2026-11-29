@@ -63,6 +63,36 @@ Why the request path does not reindex: a multi-minute rebuild inside a request s
 
 Supporting rules: a per-ground-dir lock (`ground_dir_locks`) serializes check, move, and open, because two `ResourceKey`s with different embedding settings can name one dir. Boot and each per-request store open prune `<ground>.bak-v<N>` backups older than `STALE_BACKUP_MAX_AGE` (about 30 days).
 
+### Migration receipt and recovery
+
+The stale-store move is crash-safe. A receipt is written before any entry moves, so the next start can always roll back or confirm the move.[^migration]
+
+Paths: the stage is `<ground>/.migration-stage` with `next` and `previous` inside it. The receipt is `.migration-published` for a request move and `.migration-rebuild` for a boot move. The backup is `<ground>.bak-v<N>`.
+
+`move_stale_store` runs in this order:
+
+1. Bail if the stage or either receipt already exists.
+2. Create the stage and `next` with mode 0700.
+3. Write the receipt with `create_new` and mode 0600. It holds the version and the stage, `next`, and prior-backup identities. Sync it.
+4. Move each managed store entry into `next`.
+5. Move an old backup to `previous`.
+6. Rename `next` to the backup path, and sync.
+
+On error, the function rolls back the moves and removes the receipt and the stage. On success, it logs "moved stale ground store aside; recoverable until pruned".
+
+At open, `check_ground_dir` calls `recover_interrupted_migration`, then `verify_published_migration`. Recovery decides in this order:
+
+- Both receipts present: fail as ambiguous.
+- No stage: nothing to do.
+- A receipt but no `next`: the move is published. Keep it.
+- A valid receipt: check the stage identity, and restore `previous` to the backup path. Fail if that backup path already exists.
+- A receipt that does not parse: a torn receipt beside an empty `next` and no `previous` is from before the first move, so recovery discards it. Otherwise recovery fails and keeps the data.
+- No receipt but a `previous`: fail with "recover it manually".
+
+Then recovery moves each `next` entry back to the active dir. It fails if the active entry exists. It removes the receipt before `next` and the stage, and logs warn "rolled back an interrupted store migration".
+
+[^migration]: `crates/hallouminate-daemon/src/state.rs:1990-2137` (`move_stale_store`); `state.rs:1823-1936` (`recover_interrupted_migration`); `state.rs:1404-1405` (`check_ground_dir`); tests `recovery_discards_torn_receipt_before_any_move` and `recovery_keeps_torn_receipt_when_next_holds_entries` (`state.rs:3858-3914`), as of `c5f8e94`.
+
 ## ADR-004 — Let evaluation choose the reranker default
 
 Status: eval gate shipped in #290; default remains opt-in — the first complete run selected `none-qualified`. Thresholds are agent-introduced. **The selection thresholds below are superseded** by [search-reliability-loop-002](search-reliability-loop-002.md), which split the two concerns: `just eval` enforces the committed production fusion baseline with no crossencoder, and `just eval-measure` reports a quality delta against the documented opt-in candidate but *never selects or enables* one. Nothing in the tree auto-flips the default any more, so read the thresholds below as the rationale for gating rather than as live mechanism.
