@@ -2856,6 +2856,7 @@ dependencies = [
  "rmcp",
  "rust_xlsxwriter",
  "rustix",
+ "same-file",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -2867,6 +2868,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "winapi-util",
  "zip",
 ]
 

@@ -30,6 +30,7 @@ use hallouminate_domain::search::ChunkRetrieval;
 use tokio::time::timeout;
 
 use crate::common::daemon::DaemonHarness;
+use crate::common::oplog_support::toml_path;
 
 fn cfg_with_repository(ground_dir: &Path, repo_name: &str, repo_path: &Path) -> Config {
     let toml = format!(
@@ -5396,10 +5397,51 @@ fn read_schema_version(ground_dir: &Path) -> u32 {
     m.schema_version
 }
 
+#[cfg(unix)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).expect("file metadata");
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    let file = std::fs::File::open(path).expect("open file");
+    let information = winapi_util::file::information(&file).expect("file information");
+    (information.volume_serial_number(), information.file_index())
+}
+
+#[cfg(unix)]
+fn hold_legacy_lock(file: &std::fs::File) {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("hold legacy lock");
+}
+
+#[cfg(windows)]
+fn hold_legacy_lock(file: &std::fs::File) {
+    file.try_lock().expect("hold legacy lock");
+}
+
+#[cfg(unix)]
+fn legacy_lock_is_held(file: &std::fs::File) -> bool {
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => false,
+        Err(error) if error == rustix::io::Errno::WOULDBLOCK => true,
+        Err(error) => panic!("probe legacy lock: {error}"),
+    }
+}
+
+#[cfg(windows)]
+fn legacy_lock_is_held(file: &std::fs::File) -> bool {
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(error)) => panic!("probe legacy lock: {error}"),
+    }
+}
+
 #[tokio::test]
 async fn stale_store_refuses_legacy_lock_before_moving_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus_root = tmp.path().join("corpus");
@@ -5419,20 +5461,20 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
         .truncate(false)
         .open(&lock_path)
         .expect("open legacy lock");
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .expect("hold legacy lock");
-    let inode = std::fs::metadata(&lock_path).expect("lock metadata").ino();
+    hold_legacy_lock(&lock);
+    let identity = file_identity(&lock_path);
 
     let first_socket = tmp.path().join("old-daemon.sock");
     let second_socket = tmp.path().join("new-daemon.sock");
-    let _first_listener =
-        std::os::unix::net::UnixListener::bind(&first_socket).expect("old daemon socket");
+    let _first_listener = hallouminate_daemon::transport::LocalListener::bind(&first_socket)
+        .expect("old daemon socket");
     let config = tmp.path().join("config.toml");
     std::fs::write(
         &config,
         format!(
-            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-            corpus_root.display(), ground.display()
+            "[[corpus]]\nname = \"docs\"\npaths = [{}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            toml_path(&corpus_root),
+            toml_path(&ground)
         ),
     )
     .expect("daemon config");
@@ -5452,10 +5494,7 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
         .spawn()
         .expect("spawn second daemon");
     let output = timeout(Duration::from_secs(10), child.wait_with_output()).await;
-    assert_eq!(
-        std::fs::metadata(&lock_path).expect("active lock").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock_path), identity);
     assert_eq!(
         std::fs::read_to_string(&marker).expect("active data"),
         "live owner data"
@@ -5485,8 +5524,6 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
 // T1: stale store auto-rebuilds
 #[tokio::test]
 async fn stale_store_auto_rebuilds_on_daemon_open() {
-    use std::os::unix::fs::MetadataExt;
-
     // Setup: ground dir with a stale meta.toml (expected - 1) + a seeded wiki
     // file. DaemonState::open must return Ok, moving the stale store aside and
     // reindexing from source.
@@ -5504,9 +5541,7 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
 
     let lock_path = ground.join("store.lock");
     std::fs::write(&lock_path, "").expect("legacy lock inode");
-    let lock_inode = std::fs::metadata(&lock_path)
-        .expect("legacy lock metadata")
-        .ino();
+    let lock_identity = file_identity(&lock_path);
 
     let cfg = cfg_with_corpus(&ground, &corpus_root);
     // DaemonState::open must succeed (no crash).
@@ -5521,10 +5556,8 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
         "backup ground.bak-v{stale} must exist after rebuild"
     );
     assert_eq!(
-        std::fs::metadata(&lock_path)
-            .expect("active lock metadata")
-            .ino(),
-        lock_inode,
+        file_identity(&lock_path),
+        lock_identity,
         "the active store must retain the legacy lock inode"
     );
     assert!(!bak.join("store.lock").exists());
@@ -5534,12 +5567,8 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
         .write(true)
         .open(&lock_path)
         .expect("active lock path");
-    assert_eq!(
-        rustix::fs::flock(
-            &contender,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive
-        ),
-        Err(rustix::io::Errno::WOULDBLOCK),
+    assert!(
+        legacy_lock_is_held(&contender),
         "a legacy daemon must still see the active store as locked"
     );
     // The backup must contain the original stale meta.toml so the store is
@@ -6061,8 +6090,6 @@ async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
 
 #[tokio::test]
 async fn failed_store_move_preserves_prior_backup_and_active_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -6072,7 +6099,11 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
     std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
     let target = tmp.path().join("target");
     std::fs::write(&target, "do not follow").expect("target");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, ground.join("root_files.lance"))
+        .expect("blocking managed symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, ground.join("root_files.lance"))
         .expect("blocking managed symlink");
     let unrelated = ground.join("unrelated.txt");
     std::fs::write(&unrelated, "keep").expect("unrelated data");
@@ -6081,7 +6112,7 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
     std::fs::write(backup.join("sentinel"), "prior").expect("sentinel");
     let lock = ground.join("store.lock");
     std::fs::write(&lock, "").expect("legacy lock");
-    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let identity = file_identity(&lock);
     let error = DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
         .await
         .expect_err("unsafe managed entry must stop migration");
@@ -6100,10 +6131,7 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
         std::fs::read_to_string(&target).expect("target"),
         "do not follow"
     );
-    assert_eq!(
-        std::fs::metadata(&lock).expect("lock metadata").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock), identity);
     assert!(!ground.join(".migration-stage").exists());
 }
 
