@@ -1292,6 +1292,14 @@ mod tests {
                 .await
                 .expect("connect request");
             let _ = stream.write_all(&bytes).await;
+            // A named pipe has no half-close, so `shutdown` sends no
+            // end-of-file. A request must end with a line feed there.
+            #[cfg(windows)]
+            {
+                if bytes.last() != Some(&b'\n') {
+                    let _ = stream.write_all(b"\n").await;
+                }
+            }
             let _ = stream.shutdown().await;
             let mut lines = ipc_lines(stream);
             let line = lines.next().await.transpose().expect("read response")?;
