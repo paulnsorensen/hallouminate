@@ -17,6 +17,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::codec::LinesCodecError;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 
 use hallouminate_config::{self, Config};
 
@@ -24,8 +27,9 @@ use super::dispatch::dispatch;
 use super::failure_log::log_error_response;
 use super::framing::{MAX_IPC_LINE_BYTES, ipc_lines};
 use super::heartbeat::TaskName;
-use super::ipc::{DaemonRequest, DaemonResponse};
+use super::ipc::{DaemonRequest, DaemonResponse, ErrorKind};
 use super::ladder::LadderAction;
+use super::oplog::{self, Outcome, Reason, RequestId};
 use super::socket::daemon_socket_path;
 use super::state::{DaemonState, IdleClock, WorkClass};
 use super::watchdog;
@@ -612,19 +616,22 @@ async fn serve_on_listener(
         };
         let state = state.clone();
         let conn = state.enter_connection(WorkClass::External);
-        handlers.spawn(async move {
-            // Held for the handler's lifetime; decrements the active-connection
-            // count on drop so idle-exit never fires mid-request (ADR-003).
-            let _conn = conn;
-            let _permit = permit;
-            if let Err(e) = handle_connection(state, stream, idle_timeout).await {
-                tracing::warn!(
-                    target: "hallouminate::daemon",
-                    error = %e,
-                    "connection handler errored"
-                );
+        handlers.spawn(
+            async move {
+                // Held for the handler's lifetime; decrements the active-connection
+                // count on drop so idle-exit never fires mid-request (ADR-003).
+                let _conn = conn;
+                let _permit = permit;
+                if let Err(e) = handle_connection(state, stream, idle_timeout).await {
+                    tracing::warn!(
+                        target: "hallouminate::daemon",
+                        error = %e,
+                        "connection handler errored"
+                    );
+                }
             }
-        });
+            .with_current_subscriber(),
+        );
     }
     let shutdown_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     drain_handlers(&mut handlers, shutdown_deadline).await;
@@ -671,7 +678,7 @@ async fn handle_connection(
     // allowlist (B6 defense-in-depth). Captured before `into_split` since the
     // whole `UnixStream` (not either half) implements `AsRawFd`.
     let peer_uid = peer_credential_uid(&stream);
-    let effective_uid = rustix::process::geteuid().as_raw();
+    let effective_uid = state.authorized_uid();
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = ipc_lines(read_half);
     let frame = match tokio::time::timeout(idle_timeout, lines.next()).await {
@@ -688,32 +695,12 @@ async fn handle_connection(
     let Some(frame) = frame else {
         return Ok(());
     };
-    let mut idle_clock = IdleClock::Keep;
-    let mut op = None;
-    let response = match frame {
+    let request = match frame {
         Ok(line) => match serde_json::from_str::<DaemonRequest>(&line) {
-            Ok(req) => {
-                op = Some(req.payload.op_name());
-                match authorize_peer(peer_uid, effective_uid, &req.payload) {
-                    Some(denied) => {
-                        tracing::warn!(
-                            target: "hallouminate::daemon",
-                            op,
-                            peer_uid = ?peer_uid,
-                            effective_uid,
-                            "mutating request denied by peer authorization",
-                        );
-                        denied
-                    }
-                    None => {
-                        let candidate_idle_clock = idle_clock_for(&req.payload);
-                        let response = dispatch(&state, req).await;
-                        idle_clock = idle_clock_for_response(candidate_idle_clock, &response);
-                        response
-                    }
-                }
-            }
-            Err(e) => DaemonResponse::invalid_params(format!("invalid request: {e}")),
+            Ok(req) => Ok(req),
+            Err(e) => Err(DaemonResponse::invalid_params(format!(
+                "invalid request: {e}"
+            ))),
         },
         Err(LinesCodecError::MaxLineLengthExceeded) => {
             tracing::warn!(
@@ -721,20 +708,73 @@ async fn handle_connection(
                 cap_bytes = MAX_IPC_LINE_BYTES,
                 "request line exceeded the size cap; returning structured error",
             );
-            DaemonResponse::invalid_params(format!(
+            Err(DaemonResponse::invalid_params(format!(
                 "request line exceeds {MAX_IPC_LINE_BYTES}-byte cap"
-            ))
+            )))
         }
-        Err(LinesCodecError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
-            DaemonResponse::invalid_params(format!("invalid request: {error}"))
-        }
+        Err(LinesCodecError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => Err(
+            DaemonResponse::invalid_params(format!("invalid request: {error}")),
+        ),
         Err(LinesCodecError::Io(error)) => return Err(error.into()),
+    };
+    let (span, op) = match &request {
+        Ok(req) => {
+            let request_id = match &req.request_id {
+                Some(request_id) => request_id.clone(),
+                None => RequestId::generate(),
+            };
+            let op = req.payload.op_name();
+            (
+                oplog::root_span(&request_id, op, req.payload.corpus()),
+                Some(op),
+            )
+        }
+        Err(_rejected) => (
+            oplog::root_span(&RequestId::generate(), oplog::UNKNOWN_OP, None),
+            None,
+        ),
+    };
+    let mut outcome = OutcomeGuard::new(span.clone(), state.shutdown_token().clone());
+    state.note_dispatch();
+    let mut idle_clock = IdleClock::Keep;
+    let response = match request {
+        Ok(req) => match authorize_peer(peer_uid, effective_uid, &req.payload) {
+            Some(denied) => {
+                tracing::warn!(
+                    target: "hallouminate::daemon",
+                    op,
+                    peer_uid = ?peer_uid,
+                    effective_uid,
+                    "mutating request denied by peer authorization",
+                );
+                denied
+            }
+            None => {
+                let candidate_idle_clock = idle_clock_for(&req.payload);
+                let response = dispatch(&state, req).instrument(span).await;
+                idle_clock = idle_clock_for_response(candidate_idle_clock, &response);
+                response
+            }
+        },
+        Err(rejected) => rejected,
     };
     // Request completed. Every request stamps the External clock; only
     // inference-bearing requests restart the idle-exit window (ADR-004).
     state.touch_activity(WorkClass::External, idle_clock);
-    let (response, text) = response_frame(response)?;
+    let Frame {
+        response,
+        text,
+        fit,
+    } = response_frame(response)?;
     log_error_response(op, &response);
+    match fit {
+        FrameFit::Fits => {
+            let WarningSummary { count, codes } = warning_summary(&response);
+            oplog::record_warnings(outcome.span(), count, &codes);
+            outcome.record(response_outcome(&response));
+        }
+        FrameFit::Oversize => outcome.record(Outcome::InvalidParams),
+    }
     let write_result = tokio::time::timeout(idle_timeout, async {
         write_half.write_all(text.as_bytes()).await?;
         write_half.flush().await
@@ -753,15 +793,132 @@ async fn handle_connection(
     Ok(())
 }
 
+/// Records the outcome of one operation on its root span. An operation that
+/// ends without a recorded outcome is `cancelled`/`shutdown` when the daemon
+/// is shutting down, and `internal` otherwise.
+struct OutcomeGuard {
+    span: tracing::Span,
+    shutdown: CancellationToken,
+    state: OutcomeState,
+}
+
+enum OutcomeState {
+    Open,
+    Recorded,
+}
+
+impl OutcomeGuard {
+    fn new(span: tracing::Span, shutdown: CancellationToken) -> Self {
+        Self {
+            span,
+            shutdown,
+            state: OutcomeState::Open,
+        }
+    }
+
+    fn span(&self) -> &tracing::Span {
+        &self.span
+    }
+
+    fn record(&mut self, outcome: Outcome) {
+        oplog::record_outcome(&self.span, outcome);
+        self.state = OutcomeState::Recorded;
+    }
+}
+
+impl Drop for OutcomeGuard {
+    fn drop(&mut self) {
+        match self.state {
+            OutcomeState::Recorded => {}
+            OutcomeState::Open => {
+                let outcome = match self.shutdown.is_cancelled() {
+                    true => Outcome::Cancelled(Reason::Shutdown),
+                    false => Outcome::Internal,
+                };
+                oplog::record_outcome(&self.span, outcome);
+            }
+        }
+    }
+}
+
+fn response_outcome(response: &DaemonResponse) -> Outcome {
+    match response {
+        DaemonResponse::Ok { .. } => Outcome::Ok,
+        DaemonResponse::Err { kind, .. } => match kind {
+            ErrorKind::InvalidParams => Outcome::InvalidParams,
+            ErrorKind::Internal => Outcome::Internal,
+            ErrorKind::Retryable => Outcome::Retryable,
+        },
+    }
+}
+
+struct WarningSummary {
+    count: u64,
+    codes: Vec<String>,
+}
+
+/// Counts the warnings of a success response. `ground` nests its coded
+/// warnings under `response`; other operations return free-text warnings at
+/// the top level, which have no code. Free text never leaves this function.
+fn warning_summary(response: &DaemonResponse) -> WarningSummary {
+    let mut summary = WarningSummary {
+        count: 0,
+        codes: Vec::new(),
+    };
+    let DaemonResponse::Ok { result } = response else {
+        return summary;
+    };
+    if let Some(serde_json::Value::Array(items)) = result.get("results") {
+        for item in items {
+            let Some(serde_json::Value::Array(warnings)) = item.pointer("/result/warnings") else {
+                continue;
+            };
+            summary.count = summary
+                .count
+                .saturating_add(u64::try_from(warnings.len()).unwrap_or(u64::MAX));
+        }
+        return summary;
+    }
+    let warnings = match result.pointer("/response/warnings") {
+        Some(warnings) => Some(warnings),
+        None => result.get("warnings"),
+    };
+    let Some(serde_json::Value::Array(warnings)) = warnings else {
+        return summary;
+    };
+    summary.count = u64::try_from(warnings.len()).unwrap_or(u64::MAX);
+    for warning in warnings {
+        if let Some(code) = warning.get("code").and_then(serde_json::Value::as_str) {
+            summary.codes.push(code.to_owned());
+        }
+    }
+    summary
+}
+
+struct Frame {
+    response: DaemonResponse,
+    text: String,
+    fit: FrameFit,
+}
+
+enum FrameFit {
+    Fits,
+    Oversize,
+}
+
 /// Serializes one response line and returns it with the response it encodes.
 /// A response that cannot fit one IPC frame becomes an `invalid_params` error
 /// that names the byte counts, because the client would otherwise fail on the
 /// frame limit without a reason.
-fn response_frame(response: DaemonResponse) -> serde_json::Result<(DaemonResponse, String)> {
+fn response_frame(response: DaemonResponse) -> serde_json::Result<Frame> {
     let mut text = serde_json::to_string(&response)?;
     text.push('\n');
     if text.len() <= MAX_IPC_LINE_BYTES {
-        return Ok((response, text));
+        return Ok(Frame {
+            response,
+            text,
+            fit: FrameFit::Fits,
+        });
     }
     let oversize = text.len();
     let response = DaemonResponse::invalid_params(format!(
@@ -769,7 +926,11 @@ fn response_frame(response: DaemonResponse) -> serde_json::Result<(DaemonRespons
     ));
     let mut text = serde_json::to_string(&response)?;
     text.push('\n');
-    Ok((response, text))
+    Ok(Frame {
+        response,
+        text,
+        fit: FrameFit::Oversize,
+    })
 }
 
 /// Classify a request for the idle-exit window (ADR daemon-idle-exit-004).
@@ -971,11 +1132,28 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn batch_warning_summary_counts_the_warnings_of_each_ok_item() {
+        let response = DaemonResponse::Ok {
+            result: serde_json::json!({
+                "results": [
+                    {"status": "ok", "result": {"warnings": ["a", "b"]}},
+                    {"status": "err", "kind": "invalid_params", "message": "bad"},
+                    {"status": "ok", "result": {}},
+                    {"status": "ok", "result": {"warnings": ["c"]}},
+                ]
+            }),
+        };
+        let WarningSummary { count, codes } = warning_summary(&response);
+        assert_eq!(count, 3);
+        assert!(codes.is_empty());
+    }
+
     fn ping_request_bytes() -> Vec<u8> {
-        serde_json::to_vec(&DaemonRequest {
-            cwd: PathBuf::from("."),
-            payload: super::super::ipc::DaemonRequestPayload::Ping,
-        })
+        serde_json::to_vec(&DaemonRequest::new(
+            PathBuf::from("."),
+            super::super::ipc::DaemonRequestPayload::Ping,
+        ))
         .expect("serialize request")
     }
 
@@ -1048,9 +1226,16 @@ mod tests {
     #[test]
     fn oversize_response_becomes_an_invalid_params_error_naming_byte_counts() {
         let oversize = DaemonResponse::ok(&"x".repeat(MAX_IPC_LINE_BYTES));
-        let (sent, frame) = response_frame(oversize).expect("frame");
+        let Frame {
+            response: sent,
+            text: frame,
+            fit,
+        } = response_frame(oversize).expect("frame");
         let DaemonResponse::Err { .. } = sent else {
             panic!("the returned response must be the error that was framed");
+        };
+        let FrameFit::Oversize = fit else {
+            panic!("an oversize response must report the oversize fit");
         };
         assert!(frame.len() <= MAX_IPC_LINE_BYTES, "{}", frame.len());
         let DaemonResponse::Err { kind, message } =
@@ -1069,7 +1254,14 @@ mod tests {
     #[test]
     fn response_at_the_frame_cap_passes_through() {
         let text = "x".repeat(MAX_IPC_LINE_BYTES - 64);
-        let (_, frame) = response_frame(DaemonResponse::ok(&text)).expect("frame");
+        let Frame {
+            response: _,
+            text: frame,
+            fit,
+        } = response_frame(DaemonResponse::ok(&text)).expect("frame");
+        let FrameFit::Fits = fit else {
+            panic!("a response inside the limit must report the fits fit");
+        };
         assert!(frame.len() <= MAX_IPC_LINE_BYTES);
         let DaemonResponse::Ok { .. } = serde_json::from_str(frame.trim_end()).expect("parse")
         else {
@@ -1139,14 +1331,14 @@ mod tests {
                 });
             },
             |cwd| {
-                serde_json::to_vec(&DaemonRequest {
-                    cwd: cwd.to_path_buf(),
-                    payload: super::super::ipc::DaemonRequestPayload::ListFiles(
+                serde_json::to_vec(&DaemonRequest::new(
+                    cwd.to_path_buf(),
+                    super::super::ipc::DaemonRequestPayload::ListFiles(
                         super::super::ipc::ListFilesRequest {
                             corpus: Some("broken".to_string()),
                         },
                     ),
-                })
+                ))
                 .expect("serialize request")
             },
         )
@@ -1179,6 +1371,10 @@ mod tests {
         assert!(logged.contains(&message), "{logged} lacks {message}");
     }
 
+    // The search path raises an indexer error only for a non-UTF-8 canonical
+    // root or a corrupt store. APFS rejects non-UTF-8 file names, so macOS
+    // cannot create this fixture.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn logging_ground_search_failure_has_one_error_and_keeps_wire_message() {
         use hallouminate_domain::common::CorpusConfig;
@@ -1238,9 +1434,7 @@ mod tests {
         let logs = capture.rendered();
         let mut failures = Vec::new();
         for line in logs.lines() {
-            if line.contains(" ERROR ")
-                || line.contains("ground failed")
-                || line.contains(r#"op="ground""#)
+            if line.contains(" ERROR ") || line.contains("ground failed") || line.contains(" kind=")
             {
                 failures.push(line);
             }
@@ -1323,7 +1517,11 @@ mod tests {
     fn internal_failure_diagnostics_escape_controls_without_changing_wire_text() {
         let (capture, _guard) = crate::test_support::EventCapture::install();
         let response = DaemonResponse::internal("first\r\nsecond\tline");
-        let (sent, frame) = response_frame(response).expect("frame error response");
+        let Frame {
+            response: sent,
+            text: frame,
+            fit: _,
+        } = response_frame(response).expect("frame error response");
         log_error_response(Some("list_files"), &sent);
         let events = daemon_events(&capture);
         assert_eq!(events.len(), 1, "{events:?}");

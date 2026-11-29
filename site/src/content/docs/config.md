@@ -117,6 +117,31 @@ Enable both before you reproduce a failure.
 stop startup and name the offending variable. Log filtering remains
 `HALLOUMINATE_LOG`, then `RUST_LOG`, then `hallouminate=info`.
 
+### Operations log
+
+Each operation appends one JSON row to a daily segment file
+`operations-YYYY-MM-DD.jsonl`, named by UTC date. The segments are in the same
+build channel state directory as the process logs. Read the log with the glob
+`operations-*.jsonl`. Operation rows never go into a process log file.
+
+```toml
+[logging]
+operations = true                    # set false to write no rows
+operations_max_total_bytes = 52428800 # 50 MiB across all segments
+```
+
+The log is on by default. Rows are best effort: when the daemon row queue is
+full or a row write fails, the row is dropped and the operation result does
+not change. A missing row does not prove that an operation did not run. When the
+segments together pass `operations_max_total_bytes`, the daemon deletes the
+oldest segments after its own append. It never deletes the segment for the
+current UTC date, and other processes never delete segments. Each process
+reads both keys once at its start. Both keys are baseline-owned like the rest
+of `[logging]`, so a repository configuration that sets them to a non-default
+value is an error.
+
+See [Operations log](/hallouminate/operations-log/) for the row schema.
+
 ## Watcher failure reminders
 
 `[watch].failure_reminder_secs` defaults to `60`. Identical watcher reindex

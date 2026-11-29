@@ -28,7 +28,8 @@
 //! hook so stderr output stays.
 //!
 //! The returned [`LogGuard`] must be held while logging is active. Dropping it
-//! attempts a bounded flush, then closes the file and releases its lock.
+//! waits a bounded time for queued operation rows, attempts a bounded flush,
+//! then closes the file and releases its lock.
 //!
 //! Filter precedence: `HALLOUMINATE_LOG` env var → `RUST_LOG` → default
 //! `hallouminate=info`. Use the same syntax as `RUST_LOG`
@@ -44,7 +45,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::NaiveDate;
+use hallouminate_daemon::oplog::{self, OpLog};
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -55,10 +58,12 @@ const LEGACY_LOG_SUFFIX: &str = ".log";
 const DAEMON_FAMILY: &str = "daemon";
 const LEGACY_FAMILY: &str = "hallouminate";
 const PID_FAMILY_PREFIXES: [&str; 3] = ["daemon-", "serve-", "cli-"];
-const LOCK_ATTEMPTS: u32 = 50;
+/// Wall-clock budget to claim one log family. It stays below the 1 s that
+/// `WorkerGuard` waits at shutdown, so a first write still lands in a file.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_DEAD_FAMILIES: usize = 32;
-const RETENTION_WAIT_ATTEMPTS: u32 = 100;
+const RETENTION_WAIT: Duration = Duration::from_secs(1);
 const LEGACY_ACTIVE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const OPEN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const RETENTION_LOCK: &str = ".log-retention";
@@ -77,15 +82,20 @@ pub enum LogRole {
 
 /// Keeps the background log writer alive.
 ///
-/// Dropping the guard attempts a bounded flush of queued records, then closes
-/// the log file and releases its owner lock.
+/// Dropping the guard first waits, for a bounded time, until the operations
+/// log writes its queued rows. It then attempts a bounded flush of queued log
+/// records, closes the log file, and releases its owner lock.
 pub struct LogGuard {
+    oplog: Option<OpLog>,
     worker: Option<WorkerGuard>,
     slot: Arc<Mutex<Slot>>,
 }
 
 impl Drop for LogGuard {
     fn drop(&mut self) {
+        if let Some(oplog) = self.oplog.take() {
+            oplog.flush();
+        }
         drop(self.worker.take());
         match self.slot.try_lock() {
             Ok(mut slot) => *slot = Slot::Closed,
@@ -122,18 +132,29 @@ fn install(
     pid: u32,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<LogGuard> {
-    let (non_blocking, guard) = log_writer(dir, role, pid, config)?;
+    let (non_blocking, mut guard) = log_writer(dir, role, pid, config)?;
+    let operations = OpLog::in_dir(dir, config);
+    let daemon_rows = match (role, config.operations) {
+        (LogRole::Daemon, true) => Some(oplog::layer(operations.clone())),
+        (LogRole::Daemon, false) | (LogRole::Serve | LogRole::Cli, true | false) => None,
+    };
 
     let filter = EnvFilter::try_from_env("HALLOUMINATE_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
 
     tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
+        .with(
+            fmt::layer()
+                .with_writer(non_blocking)
+                .with_ansi(false)
+                .with_filter(filter),
+        )
+        .with(daemon_rows)
         .try_init()
         .map_err(|e| anyhow::anyhow!("install tracing subscriber: {e}"))?;
 
+    guard.oplog = Some(operations);
     install_panic_hook();
     Ok(guard)
 }
@@ -191,6 +212,7 @@ fn log_writer(
     // WorkerGuard attempts a bounded flush when LogGuard drops.
     let (writer, worker) = NonBlockingBuilder::default().finish(sink);
     let guard = LogGuard {
+        oplog: None,
         worker: Some(worker),
         slot,
     };
@@ -460,13 +482,10 @@ impl FamilyLock {
     }
 
     fn wait_for(dir: &Path, family: &LogFamily) -> io::Result<Option<Self>> {
-        for _ in 0..LOCK_ATTEMPTS {
-            match Self::try_claim(dir, family)? {
-                Claim::Acquired(lock) => return Ok(Some(lock)),
-                Claim::Held => std::thread::sleep(LOCK_RETRY_DELAY),
-            }
-        }
-        Ok(None)
+        retry_until(LOCK_WAIT, || match Self::try_claim(dir, family)? {
+            Claim::Acquired(lock) => Ok(Some(lock)),
+            Claim::Held => Ok(None),
+        })
     }
 }
 
@@ -485,17 +504,37 @@ fn remove_log_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Repeat `attempt` until it returns a value or `budget` of wall-clock time
+/// passes. Returns `None` when the budget runs out.
+///
+/// The budget is a deadline, not an attempt count, because a short sleep can
+/// take many times its length on a loaded host.
+fn retry_until<T>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(value) = attempt()? {
+            return Ok(Some(value));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(LOCK_RETRY_DELAY));
+    }
+}
+
 /// Take the retention lock, waiting a bounded time. Returns `false` when a
 /// stuck holder keeps it, so the caller skips its pass.
 fn lock_retention(file: &File) -> io::Result<bool> {
-    for _ in 0..RETENTION_WAIT_ATTEMPTS {
-        match file.try_lock() {
-            Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(false)
+    let locked = retry_until(RETENTION_WAIT, || match file.try_lock() {
+        Ok(()) => Ok(Some(())),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    })?;
+    Ok(locked.is_some())
 }
 
 /// Delete log files oldest-first until all of them fit in
@@ -1135,6 +1174,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -1154,6 +1194,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -1176,6 +1217,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(
@@ -1201,6 +1243,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 184,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(!oversized.exists());
@@ -1221,6 +1264,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(archive.exists(), "another live archive was removed");
@@ -1236,6 +1280,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         writer.make_writer().write_all(b"valid\n")?;
@@ -1255,6 +1300,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         writer.make_writer().write_all(b"private\n")?;
@@ -1292,6 +1338,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let record = [b'x'; 40];
         for _ in 0..10 {
@@ -1359,6 +1406,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..Default::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
@@ -1395,6 +1443,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let (writer_a, guard_a) = log_writer(dir.path(), LogRole::Serve, 1001, &config)?;
         let (writer_b, guard_b) = log_writer(dir.path(), LogRole::Serve, 1002, &config)?;
@@ -1453,6 +1502,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 64,
                     max_total_bytes: 1 << 20,
+                    ..LoggingConfig::default()
                 };
                 let pid = std::process::id();
                 let (writer, guard) = log_writer(&dir, LogRole::Serve, pid, &config)?;
@@ -1480,6 +1530,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 256,
                     max_total_bytes: 768,
+                    ..LoggingConfig::default()
                 };
                 let guard = install(&dir, LogRole::Daemon, std::process::id(), &config)?;
                 let payload = "x".repeat(128 * 1024);
@@ -1499,6 +1550,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 2 << 20,
                     max_total_bytes: 4 << 20,
+                    ..LoggingConfig::default()
                 };
                 let (writer, guard) = log_writer(&dir, LogRole::Cli, std::process::id(), &config)?;
                 writer.make_writer().write_all(&vec![b'x'; 1 << 20])?;
@@ -1511,6 +1563,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 64,
                     max_total_bytes: 192,
+                    ..LoggingConfig::default()
                 };
                 prune(&dir, None, &config)?;
                 Ok(())
@@ -1520,6 +1573,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 512,
                     max_total_bytes: 4096,
+                    ..LoggingConfig::default()
                 };
                 let (writer, guard) = log_writer(&dir, LogRole::Cli, std::process::id(), &config)?;
                 let mut writer = writer.make_writer();
@@ -1538,6 +1592,7 @@ mod tests {
                 let config = LoggingConfig {
                     max_file_bytes: 1 << 20,
                     max_total_bytes: 4 << 20,
+                    ..LoggingConfig::default()
                 };
                 let guard = install(&dir, LogRole::Cli, std::process::id(), &config)?;
                 let joined = std::thread::Builder::new()
@@ -1548,10 +1603,25 @@ mod tests {
                 drop(guard);
                 Ok(())
             }
+            "op_row_daemon" => emit_daemon_op_row(&dir, LogRole::Daemon),
+            "op_row_serve" => emit_daemon_op_row(&dir, LogRole::Serve),
+            "op_row_cli" => emit_daemon_op_row(&dir, LogRole::Cli),
             other => anyhow::bail!("unknown child mode {other}"),
         }
     }
 
+    fn emit_daemon_op_row(dir: &Path, role: LogRole) -> anyhow::Result<()> {
+        let config = LoggingConfig {
+            operations: true,
+            ..LoggingConfig::default()
+        };
+        let guard = install(dir, role, std::process::id(), &config)?;
+        let root = oplog::root_span(&oplog::RequestId::generate(), "ping", None);
+        oplog::record_outcome(&root, oplog::Outcome::Ok);
+        drop(root);
+        drop(guard);
+        Ok(())
+    }
     fn child_command(mode: &str, dir: &Path) -> anyhow::Result<std::process::Command> {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command
@@ -1853,6 +1923,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99, &config)?;
@@ -1883,6 +1954,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99_999, &config)?;
@@ -1913,6 +1985,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         let first = format!("{}\n", "1".repeat(40));
         let second = format!("{}\n", "2".repeat(40));
@@ -1952,6 +2025,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..LoggingConfig::default()
         };
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))?;
         let result = log_writer(dir.path(), LogRole::Cli, 1, &config);
@@ -1984,6 +2058,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 100,
             max_total_bytes: 300,
+            ..LoggingConfig::default()
         };
 
         let (_writer, guard) = log_writer(dir.path(), LogRole::Cli, 99, &config)?;
@@ -2015,6 +2090,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 192,
+            ..LoggingConfig::default()
         };
 
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 77, &config)?;
@@ -2036,6 +2112,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 4096,
+            ..LoggingConfig::default()
         };
 
         let (writer, guard) = log_writer(dir.path(), LogRole::Daemon, 555, &config)?;
@@ -2068,6 +2145,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 104,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(!older.exists(), "lower-index archive survived the tie");
@@ -2090,6 +2168,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 100,
             max_total_bytes: 150,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(
@@ -2116,6 +2195,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 1024,
             max_total_bytes: 1 << 20,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         let mut kept = 0;
@@ -2137,6 +2217,25 @@ mod tests {
     }
 
     #[test]
+    fn lock_wait_ends_by_its_deadline_when_each_attempt_oversleeps() -> anyhow::Result<()> {
+        let mut attempts = 0_u32;
+        let started = Instant::now();
+        let claimed = retry_until(LOCK_WAIT, || {
+            attempts += 1;
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(None::<()>)
+        })?;
+        let elapsed = started.elapsed();
+        assert!(claimed.is_none());
+        assert!(attempts > 1, "the wait made only {attempts} attempt");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the wait took {elapsed:?}, longer than the WorkerGuard shutdown window"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stuck_retention_lock_skips_the_pass_instead_of_blocking() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let archive = dir.path().join("cli-1.log.1");
@@ -2151,6 +2250,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 1024,
+            ..LoggingConfig::default()
         };
         let started = Instant::now();
         prune(dir.path(), None, &config)?;
@@ -2186,6 +2286,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_the_daemon_role_writes_daemon_op_rows() -> anyhow::Result<()> {
+        for (mode, expected) in [("op_row_daemon", 1), ("op_row_serve", 0), ("op_row_cli", 0)] {
+            let dir = tempfile::tempdir()?;
+            let mut child = child_command(mode, dir.path())?
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            assert!(wait_child(&mut child)?.success(), "{mode} child failed");
+            let mut rows = 0;
+            for entry in std::fs::read_dir(dir.path())? {
+                let path = entry?.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with("operations-") {
+                    rows += std::fs::read_to_string(&path)?.lines().count();
+                }
+            }
+            assert_eq!(rows, expected, "{mode} wrote {rows} daemon_op rows");
+        }
+        Ok(())
+    }
+
     fn write_aged(path: &Path, age: SystemTime) -> anyhow::Result<()> {
         std::fs::write(path, [b'x'; 64])?;
         File::options().write(true).open(path)?.set_modified(age)?;
@@ -2201,6 +2325,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: 64,
             max_total_bytes: 128,
+            ..LoggingConfig::default()
         };
         prune(dir.path(), None, &config)?;
         assert!(
@@ -2225,6 +2350,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_TOTAL_BYTES,
+            ..Default::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
@@ -2299,6 +2425,7 @@ mod tests {
         let config = LoggingConfig {
             max_file_bytes: MAX_FILE_BYTES,
             max_total_bytes: MAX_FILE_BYTES,
+            ..Default::default()
         };
         let (writer, guard) = log_writer(dir.path(), LogRole::Cli, 1, &config)?;
         let mut writer = writer.make_writer();
