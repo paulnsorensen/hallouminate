@@ -95,9 +95,13 @@ per-directory lock serializes retention passes across processes. Live files of
 other processes can keep the total above the limit until those processes exit.
 Records larger than `max_file_bytes` are dropped without stderr payload output.
 Both limits must be nonzero and the total must be at least the per-file limit.
-New process logs and bootstrap captures are owner-only on Unix. Existing file
-permissions are not changed. Stored diagnostics can contain sensitive panic
-payloads.
+New process logs are owner-only on Unix. The daemon bootstrap capture is
+owner-only on Unix, and each spawn tightens an existing capture to that mode.
+Existing process log files keep their permissions. Stored diagnostics can
+contain sensitive panic payloads.
+The first dropped record prints a notice on stderr. If a process cannot open
+its log file, it copies records to stderr until it has copied
+`max_file_bytes`, then drops the rest.
 
 A panic in any thread is logged as an `ERROR` event with target
 `hallouminate::panic`. The event carries the thread name, location, payload,

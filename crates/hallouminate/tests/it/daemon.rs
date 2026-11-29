@@ -1528,6 +1528,24 @@ async fn ping_until_ready(socket: &Path, cwd: &Path) -> DaemonClient {
     }
 }
 
+/// Matches the daemon log family: `daemon.log[.N]` and `daemon-<pid>.log[.N]`.
+/// Excludes `daemon-bootstrap.log` and lock files.
+fn is_daemon_log_name(name: &str) -> bool {
+    let Some((stem, rest)) = name.split_once(".log") else {
+        return false;
+    };
+    let is_digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let stem_matches = match stem.strip_prefix("daemon-") {
+        Some(pid) => is_digits(pid),
+        None => stem == "daemon",
+    };
+    let rest_matches = match rest.strip_prefix('.') {
+        Some(index) => is_digits(index),
+        None => rest.is_empty(),
+    };
+    stem_matches && rest_matches
+}
+
 fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1541,7 +1559,7 @@ fn collect_daemon_logs(dir: &Path, logs: &mut Vec<PathBuf>) {
         let is_log = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("daemon.log"));
+            .is_some_and(is_daemon_log_name);
         if is_log {
             logs.push(path);
         }
