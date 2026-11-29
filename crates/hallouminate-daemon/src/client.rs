@@ -1389,12 +1389,22 @@ mod tests {
 
     #[tokio::test]
     async fn request_encode_failure_is_internal_not_unavailable() {
-        use std::os::unix::ffi::OsStrExt;
         let tmp = tempfile::tempdir().expect("temp");
         let client = DaemonClient {
             socket: tmp.path().join("missing.sock"),
         };
-        let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/not-utf8-\xff"));
+        #[cfg(unix)]
+        let cwd = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/not-utf8-\xff"))
+        };
+        #[cfg(windows)]
+        let cwd = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = r"C:\not-utf8-".encode_utf16().collect();
+            wide.push(0xD800);
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
         let request = DaemonRequest::new(cwd, DaemonRequestPayload::Ping);
         let TimedCall {
             result,

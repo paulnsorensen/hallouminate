@@ -2931,6 +2931,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "winapi-util",
  "windows-sys 0.61.2",
 ]
 

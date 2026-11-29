@@ -1476,7 +1476,7 @@ mod tests {
     // The search path raises an indexer error only for a non-UTF-8 canonical
     // root or a corrupt store. APFS rejects non-UTF-8 file names, so macOS
     // cannot create this fixture.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
     async fn logging_ground_search_failure_has_one_error_and_keeps_wire_message() {
         use hallouminate_domain::common::CorpusConfig;

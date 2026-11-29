@@ -40,10 +40,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-#[cfg(test)]
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1754,22 +1750,58 @@ struct MigrationProof {
 }
 
 fn directory_identity(path: &Path) -> anyhow::Result<DirectoryIdentity> {
-    let metadata = std::fs::symlink_metadata(path)
+    let (metadata, identity) = directory_metadata(path)
         .map_err(|error| anyhow::anyhow!("read migration path {}: {error}", path.display()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         anyhow::bail!("migration path is not a real directory: {}", path.display());
     }
-    Ok(DirectoryIdentity {
+    Ok(identity)
+}
+
+#[cfg(unix)]
+fn directory_metadata(path: &Path) -> std::io::Result<(std::fs::Metadata, DirectoryIdentity)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let identity = DirectoryIdentity {
         dev: metadata.dev(),
         ino: metadata.ino(),
-    })
+    };
+    Ok((metadata, identity))
+}
+
+#[cfg(windows)]
+fn directory_metadata(path: &Path) -> std::io::Result<(std::fs::Metadata, DirectoryIdentity)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let information = winapi_util::file::information(&file)?;
+    let identity = DirectoryIdentity {
+        dev: information.volume_serial_number(),
+        ino: information.file_index(),
+    };
+    Ok((file.metadata()?, identity))
 }
 
 fn migration_proof(marker: &Path) -> anyhow::Result<MigrationProof> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(marker)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(marker)?;
     if !file.metadata()?.is_file() {
         anyhow::bail!("migration proof is not a real file: {}", marker.display());
     }
@@ -1877,10 +1909,48 @@ fn cleanup_published_migration_logged(migration: &PublishedMigration) {
 }
 
 fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        options
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
     for path in paths {
-        std::fs::File::open(path)?.sync_all()?;
+        options.open(path)?.sync_all()?;
     }
     Ok(())
+}
+
+fn set_directory_modified(path: &Path, modified: SystemTime) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)?.set_modified(modified)
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(windows)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 /// Rolls back a migration that stopped before it published the backup. The
@@ -2090,13 +2160,13 @@ async fn move_stale_store(
                 ground_dir.display()
             );
         }
-        std::fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        create_private_dir(&stage)?;
         let next = stage.join("next");
         let previous = stage.join("previous");
         let mut moves = Vec::new();
         let mut marker_created = false;
         let result = (|| -> anyhow::Result<()> {
-            std::fs::DirBuilder::new().mode(0o700).create(&next)?;
+            create_private_dir(&next)?;
             let stage_identity = directory_identity(&stage)?;
             let next_identity = directory_identity(&next)?;
             let previous_identity = if path_exists_no_follow(&backup)? {
@@ -2104,11 +2174,14 @@ async fn move_stale_store(
             } else {
                 None
             };
-            let mut proof = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&marker)?;
+            let mut proof_options = std::fs::OpenOptions::new();
+            proof_options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                proof_options.mode(0o600);
+            }
+            let mut proof = proof_options.open(&marker)?;
             marker_created = true;
             serde_json::to_writer(
                 &mut proof,
@@ -2140,7 +2213,7 @@ async fn move_stale_store(
                     Err(error) => return Err(error.into()),
                 }
             }
-            std::fs::File::open(&next)?.set_modified(SystemTime::now())?;
+            set_directory_modified(&next, SystemTime::now())?;
             sync_dirs(&[&next, &ground_dir])?;
             if previous_identity.is_some() {
                 std::fs::rename(&backup, &previous)?;
@@ -2228,7 +2301,10 @@ async fn prune_stale_backups(
     };
     while let Some(entry) = entries.next_entry().await? {
         let file_name = entry.file_name();
-        let Some(suffix) = file_name.as_bytes().strip_prefix(prefix.as_bytes()) else {
+        let Some(suffix) = file_name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+        else {
             continue;
         };
         if suffix.is_empty() || !suffix.iter().all(u8::is_ascii_digit) {
@@ -3644,6 +3720,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn prune_stale_backups_does_not_follow_symlink() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -3698,12 +3775,16 @@ mod tests {
         let store_lock = LanceStore::lock(&ground_dir, &owner).await.expect("lock");
         let meta = ground_dir.join("meta.toml");
         std::fs::write(&meta, "stale").expect("meta");
-        std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o644))
-            .expect("readable stale metadata");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o644))
+                .expect("readable stale metadata");
+        }
 
         let old_mtime = SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
         let dir = ground_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::File::open(&dir)?.set_modified(old_mtime))
+        tokio::task::spawn_blocking(move || set_directory_modified(&dir, old_mtime))
             .await
             .expect("join")
             .expect("backdate ground dir mtime");
@@ -3713,17 +3794,21 @@ mod tests {
             .expect("move");
 
         let bak = tmp.path().join("ground.bak-v1");
-        assert_eq!(
-            std::fs::metadata(&bak).expect("backup metadata").mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            std::fs::metadata(bak.join("meta.toml"))
-                .expect("stale metadata")
-                .mode()
-                & 0o777,
-            0o644
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&bak).expect("backup metadata").mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(bak.join("meta.toml"))
+                    .expect("stale metadata")
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
         prune_stale_backups(&ground_dir, SystemTime::now(), STALE_BACKUP_MAX_AGE)
             .await
             .expect("prune");
@@ -3761,10 +3846,7 @@ mod tests {
         let backup = ground.with_file_name(format!("ground.bak-v{version}"));
         let identity = directory_identity(&backup).expect("published backup identity");
         let aged = SystemTime::now() - STALE_BACKUP_MAX_AGE - Duration::from_secs(86_400);
-        std::fs::File::open(&backup)
-            .expect("backup")
-            .set_modified(aged)
-            .expect("age");
+        set_directory_modified(&backup, aged).expect("age");
         prune_stale_backups(&ground, SystemTime::now(), STALE_BACKUP_MAX_AGE)
             .await
             .expect("prune while rebuild pending");
@@ -3780,14 +3862,8 @@ mod tests {
         let previous = stage.join("previous");
         let backup = tmp.path().join("ground.bak-v1");
         std::fs::create_dir(&ground).expect("ground");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage)
-            .expect("stage");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&next)
-            .expect("next");
+        create_private_dir(&stage).expect("stage");
+        create_private_dir(&next).expect("next");
         std::fs::create_dir(&previous).expect("previous");
         std::fs::write(previous.join("sentinel"), "prior").expect("prior data");
         std::fs::write(next.join("meta.toml"), "stale").expect("staged data");
@@ -3847,6 +3923,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn interrupted_recovery_removes_receipt_before_staged_next() {
         use std::os::unix::fs::PermissionsExt;
@@ -3856,14 +3933,8 @@ mod tests {
         let stage = migration_stage(&ground);
         let next = stage.join("next");
         std::fs::create_dir(&ground).expect("ground");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage)
-            .expect("stage");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&next)
-            .expect("next");
+        create_private_dir(&stage).expect("stage");
+        create_private_dir(&next).expect("next");
         let proof = MigrationProof {
             version: 1,
             stage: directory_identity(&stage).expect("stage identity"),
@@ -3899,14 +3970,8 @@ mod tests {
         let ground = tmp.path().join("ground");
         let stage = migration_stage(&ground);
         std::fs::create_dir(&ground).expect("ground");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage)
-            .expect("stage");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(stage.join("next"))
-            .expect("next");
+        create_private_dir(&stage).expect("stage");
+        create_private_dir(&stage.join("next")).expect("next");
 
         recover_interrupted_migration(&ground).expect("recover stage without receipt");
         assert!(!stage.exists(), "recovery must remove the stage");
@@ -3924,14 +3989,8 @@ mod tests {
         let stage = migration_stage(&ground);
         std::fs::create_dir(&ground).expect("ground");
         std::fs::write(ground.join("meta.toml"), "active").expect("active meta");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage)
-            .expect("stage");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(stage.join("next"))
-            .expect("next");
+        create_private_dir(&stage).expect("stage");
+        create_private_dir(&stage.join("next")).expect("next");
         std::fs::write(migration_marker(&ground), b"{\"version\":1,\"st").expect("torn receipt");
 
         recover_interrupted_migration(&ground).expect("recover torn receipt");
@@ -3953,14 +4012,8 @@ mod tests {
         let stage = migration_stage(&ground);
         let next = stage.join("next");
         std::fs::create_dir(&ground).expect("ground");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&stage)
-            .expect("stage");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&next)
-            .expect("next");
+        create_private_dir(&stage).expect("stage");
+        create_private_dir(&next).expect("next");
         std::fs::write(next.join("meta.toml"), "staged").expect("staged meta");
         std::fs::write(migration_marker(&ground), b"").expect("torn receipt");
 
@@ -4040,6 +4093,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resources_for_baseline_reuses_baseline_through_symlinked_ground_dir() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4133,10 +4187,7 @@ mod tests {
         let aged_backup = override_root.path().join("ground.bak-v0");
         std::fs::create_dir(&aged_backup).expect("create aged backup");
         let aged = SystemTime::now() - STALE_BACKUP_MAX_AGE - Duration::from_secs(86_400);
-        std::fs::File::open(&aged_backup)
-            .expect("open aged backup")
-            .set_modified(aged)
-            .expect("age the backup");
+        set_directory_modified(&aged_backup, aged).expect("age the backup");
 
         let resources = state
             .resources_for(&cfg)
