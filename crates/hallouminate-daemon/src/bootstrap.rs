@@ -420,7 +420,9 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        std::fs::write(&socket, "cd".repeat(32)).expect("write endpoint marker");
+        // Each busy-pipe test needs its own nonce: tests run in one process,
+        // and a pipe name allows one first instance.
+        std::fs::write(&socket, "12".repeat(32)).expect("write endpoint marker");
         let name = crate::transport::pipe_name(&socket).expect("pipe name");
         let server = ServerOptions::new()
             .first_pipe_instance(true)
