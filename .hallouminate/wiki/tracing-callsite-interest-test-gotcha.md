@@ -2,7 +2,7 @@
 
 A test that captures `tracing` events with a scoped subscriber can miss an event when another test runs on a parallel thread. The cause is the callsite interest cache in `tracing-core` 0.1.36 (`Cargo.lock:7479-7480`). With exactly one live dispatcher, a new callsite takes its interest only from the default dispatcher of the thread that registers it. A parallel test with no subscriber can therefore cache `Interest::never` for the callsite, and the capture never sees the event.
 
-Status on 2026-11-29: **open on `main`**. PR #838 holds the fix and is not merged.
+Status on 2026-11-29: **fixed on `main`**. PR #838 merged as `88cedcc`.
 
 ## The failing test
 
@@ -44,11 +44,11 @@ CI runs the suite with `cargo nextest run` (`.github/workflows/ci.yml:200`). Nex
 
 - A failure of this test with 0 captured events is this gotcha, not a regression in `search_fused`. Run it again with `--test-threads=1` to confirm.
 - A new test that captures events with a scoped subscriber has the same risk when its binary has one live dispatcher. Keep a second idle dispatcher live, as PR #838 does.
-- After PR #838 merges, update this page and remove the open status.
+- PR #838 merged on 2026-11-29 (`88cedcc`). The remaining risk in the section above still applies.
 
 ## Related
 
 - [[macos-ci-runs-only-on-main]] — another case where the CI result differs from a local run.
 - [[worktree-dev-gotchas]] — other test and environment traps.
 
-_Source: PR #838 description (open); `crates/hallouminate-domain/src/search.rs` at `f133bb4` · Updated: 2026-11-29 · Supersedes: —_
+_Source: PR #838 description (merged as `88cedcc`); `crates/hallouminate-domain/src/search.rs` at `f133bb4` · Updated: 2026-11-29 · Supersedes: —_
