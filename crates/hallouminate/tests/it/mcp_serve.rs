@@ -137,6 +137,25 @@ impl Mcp {
         )
     }
 
+    /// Waits up to five seconds for a `client_call` row with `request_id`,
+    /// then returns every `client_call` row the child wrote. The child
+    /// writer appends rows after the reply, and the test cannot flush it.
+    pub(crate) async fn client_rows_with(&self, request_id: &str) -> Vec<OperationRecord> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = self.client_rows();
+            for row in &rows {
+                if row.request_id.as_str() == request_id {
+                    return rows;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("no client_call row for request {request_id}: {rows:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn send(&mut self, value: Value) {
         let mut buf = serde_json::to_string(&value).unwrap();
         buf.push('\n');
