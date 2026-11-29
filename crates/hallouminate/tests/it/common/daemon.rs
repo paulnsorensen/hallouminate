@@ -179,7 +179,8 @@ impl DaemonHarness {
         }
     }
 
-    /// Stops the daemon and waits for its task to release owned resources.
+    /// Stops the daemon, waits for its task to release owned resources, and
+    /// waits until the row writer has appended every queued row.
     ///
     /// # Errors
     ///
@@ -190,6 +191,7 @@ impl DaemonHarness {
             let _ = tx.send(());
         }
         let Some(mut handle) = self.handle.take() else {
+            self.flush_rows();
             return Ok(());
         };
         match tokio::time::timeout(Duration::from_secs(5), &mut handle).await {
@@ -200,6 +202,7 @@ impl DaemonHarness {
                 anyhow::bail!("daemon harness shutdown timed out after five seconds");
             }
         }
+        self.flush_rows();
         Ok(())
     }
 
