@@ -142,7 +142,7 @@ impl DaemonClient {
     /// absent daemon use [`Self::call_raw_quiet`] instead.
     pub async fn call_raw(&self, req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        let (response, _response_bytes) = self.call_raw_inner(req, FailureLog::Warn(op)).await?;
+        let (response, _answer) = self.call_raw_inner(req, FailureLog::Warn(op)).await?;
         Ok(response)
     }
 
@@ -153,7 +153,7 @@ impl DaemonClient {
         req: DaemonRequest,
     ) -> anyhow::Result<DaemonResponse> {
         let op = req.payload.op_name();
-        let (response, _response_bytes) = self.call_raw_inner(req, FailureLog::Quiet(op)).await?;
+        let (response, _answer) = self.call_raw_inner(req, FailureLog::Quiet(op)).await?;
         Ok(response)
     }
 
@@ -161,8 +161,8 @@ impl DaemonClient {
         &self,
         req: DaemonRequest,
         failure_log: FailureLog,
-    ) -> anyhow::Result<(DaemonResponse, u64)> {
-        let line = self
+    ) -> anyhow::Result<(DaemonResponse, Answer)> {
+        let Reply { line, round_trip } = self
             .read_reply(req)
             .await
             .inspect_err(|error| self.log_call_failure(failure_log, error))?;
@@ -171,11 +171,20 @@ impl DaemonClient {
             daemon_client_unavailable("invalid daemon response")
         })?;
         let response_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        Ok((response, response_bytes))
+        Ok((
+            response,
+            Answer {
+                round_trip,
+                response_bytes,
+            },
+        ))
     }
 
-    async fn read_reply(&self, req: DaemonRequest) -> anyhow::Result<String> {
-        let mut text = serde_json::to_string(&req)?;
+    /// Sends `req` and reads the reply line. The round trip covers the
+    /// socket exchange only, not the request encode or the reply decode.
+    async fn read_reply(&self, req: DaemonRequest) -> anyhow::Result<Reply> {
+        let mut text = serde_json::to_string(&req)
+            .map_err(|e| DaemonRpcError::internal(format!("encode daemon request: {e}")))?;
         text.push('\n');
         if let DaemonRequestPayload::AddMarkdownBatch { .. } = &req.payload
             && text.len() > MAX_IPC_LINE_BYTES
@@ -191,6 +200,7 @@ impl DaemonClient {
         // truncates) surfaces as a bare I/O / JSON error and MCP/CLI
         // callers lose the actionable "start it with `hallouminate daemon`"
         // recovery suffix.
+        let start = Instant::now();
         let mut stream = UnixStream::connect(&self.socket).await.map_err(|e| {
             daemon_client_unavailable(format!("connect to {} failed: {e}", self.socket.display()))
         })?;
@@ -208,8 +218,12 @@ impl DaemonClient {
                 self.socket.display(),
             )));
         };
-        line.map_err(|e| {
+        let line = line.map_err(|e| {
             daemon_client_unavailable(format!("read from {} failed: {e}", self.socket.display()))
+        })?;
+        Ok(Reply {
+            line,
+            round_trip: start.elapsed(),
         })
     }
 
@@ -326,13 +340,8 @@ impl DaemonClient {
         if let DaemonRequestPayload::AddMarkdownBatch { .. } = &req.payload {
             timeout_hint = "batch completion is uncertain; inspect files before retrying. No automatic retry or rollback occurred";
         }
-        let start = Instant::now();
         match tokio::time::timeout(timeout, self.call_raw_inner(req, failure_log)).await {
-            Ok(Ok((response, response_bytes))) => {
-                let answer = Answer {
-                    round_trip: start.elapsed(),
-                    response_bytes,
-                };
+            Ok(Ok((response, answer))) => {
                 let outcome = match &response {
                     DaemonResponse::Ok { .. } => Outcome::Ok,
                     DaemonResponse::Err { kind, .. } => kind_outcome(*kind),
@@ -407,6 +416,11 @@ struct TimedCall {
     result: anyhow::Result<DaemonResponse>,
     outcome: Outcome,
     answer: Option<Answer>,
+}
+
+struct Reply {
+    line: String,
+    round_trip: Duration,
 }
 
 fn kind_outcome(kind: ErrorKind) -> Outcome {
@@ -1309,6 +1323,31 @@ mod tests {
             .expect("input error before connection");
         assert_eq!(error.kind, ErrorKind::InvalidParams);
         assert!(error.message.contains("4 MiB"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn request_encode_failure_is_internal_not_unavailable() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().expect("temp");
+        let client = DaemonClient {
+            socket: tmp.path().join("missing.sock"),
+        };
+        let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/not-utf8-\xff"));
+        let request = DaemonRequest::new(cwd, DaemonRequestPayload::Ping);
+        let TimedCall {
+            result,
+            outcome,
+            answer,
+        } = client
+            .call_raw_with_timeout_inner(request, Duration::from_secs(5), FailureLog::Quiet("ping"))
+            .await;
+        let error = result.expect_err("a non-UTF-8 cwd cannot encode");
+        let error = error
+            .downcast_ref::<DaemonRpcError>()
+            .expect("typed encode error");
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(outcome, Outcome::Internal);
+        assert!(answer.is_none());
     }
 
     #[tokio::test]
