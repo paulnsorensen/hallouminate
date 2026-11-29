@@ -105,6 +105,7 @@ Implemented in `crates/hallouminate-config/src/lib.rs::merge_layers`. Rules:
 - Scalars (`top_files_default`, etc.) — repo wins if it sets a non-default value; otherwise baseline. Conflicting non-default values error with both source paths named.
 - Baseline-only scalars — `storage.ground_dir`, `embeddings.cache_dir`, `watch.reconcile_interval_secs`, and `watch.catch_up_concurrency` (`merge_baseline_only`). The active value is the baseline value, or the built-in default when the baseline omits the key. A repo layer may omit the key or restate the active value. For `storage.ground_dir` and `embeddings.cache_dir` only, a repo value equal to the built-in default counts as omitted, so a baseline value stays active. Any other repo value is an error, even when the baseline file does not set the key.[^baseline-only] `[logging]` and `[security]` are also baseline-owned; any non-default repo block errors.
 - `inherit_global_corpora = false` does not relax these rules. A repo cannot get a private `ground_dir`; all repos share one store, and its rows are keyed by root.
+- A dev build changes the release default `ground_dir` to its `hallouminate-dev` path. A custom `ground_dir` stays as written. See [[build-channel-paths]].
 
 Conflict messages always name the source path of the offending value:
 
