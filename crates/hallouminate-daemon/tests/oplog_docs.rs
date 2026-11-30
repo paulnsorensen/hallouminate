@@ -77,3 +77,69 @@ fn oplog_documented_examples_parse() {
         assert!(PAGE.contains(phrase), "page lacks `{phrase}`");
     }
 }
+
+const DISPATCH_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dispatch.rs"));
+const BACKPRESSURE_SRC: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/backpressure.rs"));
+const GROUND_SRC: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../hallouminate-domain/src/ground/orchestrate.rs"
+));
+const CLIENT_CALL_SRC: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/oplog/client_call.rs"
+));
+
+fn documented_stage_names() -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_section = false;
+    let mut in_table = false;
+    for line in PAGE.lines() {
+        if line == "## Stage names" {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if !line.starts_with('|') {
+            if in_table {
+                break;
+            }
+            continue;
+        }
+        in_table = true;
+        let cells: Vec<&str> = line.split('|').collect();
+        let [_, operation, stages, _] = cells.as_slice() else {
+            panic!("stage table row does not have two cells: {line}");
+        };
+        if operation.trim() == "Operation" || operation.trim() == "---" {
+            continue;
+        }
+        let stages = stages.split('(').next().unwrap_or(stages);
+        for (index, part) in stages.split('`').enumerate() {
+            if index % 2 == 1 {
+                names.push(part.to_owned());
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn oplog_documented_stage_names_exist_in_code() {
+    let names = documented_stage_names();
+    assert!(
+        names.len() >= 15,
+        "stage table parsed too few names: {names:?}"
+    );
+    for name in &names {
+        let stage_call = format!("stage(\"{name}\")");
+        let client_const = format!("_STAGE: &str = \"{name}\";");
+        let known = DISPATCH_SRC.contains(&stage_call)
+            || BACKPRESSURE_SRC.contains(&stage_call)
+            || GROUND_SRC.contains(&stage_call)
+            || CLIENT_CALL_SRC.contains(&client_const);
+        assert!(known, "documented stage `{name}` is not a code stage name");
+    }
+}
