@@ -67,16 +67,17 @@ impl BuildChannel {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn build_label_is_dev_exactly_when_the_build_is_dev() {
-        match BUILD_CHANNEL {
-            BuildChannel::Release => assert_ne!(build_label(), "dev"),
-            BuildChannel::Dev => assert_eq!(build_label(), "dev"),
-        }
+    fn from_marker_maps_each_marker_form_to_a_channel() {
+        assert_eq!(
+            BuildChannel::from_marker(Some("crates-io")),
+            BuildChannel::Release
+        );
+        assert_eq!(BuildChannel::from_marker(Some("")), BuildChannel::Dev);
+        assert_eq!(BuildChannel::from_marker(None), BuildChannel::Dev);
     }
 }
