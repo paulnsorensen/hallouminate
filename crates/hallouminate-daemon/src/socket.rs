@@ -1,6 +1,8 @@
 //! Daemon socket path resolution.
 
-use std::ffi::{CStr, OsStr};
+#[cfg(unix)]
+use std::ffi::CStr;
+use std::ffi::OsStr;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -8,11 +10,15 @@ use std::path::PathBuf;
 
 use hallouminate_config::channel::{BUILD_CHANNEL, BuildChannel};
 
+#[cfg(windows)]
+use crate::windows_security::account_home as account_home_for_current_user;
+
 const SOCKET_NAME: &str = "daemon.sock";
 const SOCKET_ENV: &str = "HALLOUMINATE_SOCKET";
 
 /// Bytes in `sockaddr_un.sun_path`, including the trailing NUL: 108 on
 /// Linux and 104 on macOS.
+#[cfg(unix)]
 pub(crate) const SUN_PATH_CAPACITY: usize =
     std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
 
@@ -50,12 +56,19 @@ fn resolve_socket_path(
     if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         return checked_socket_path(PathBuf::from(explicit), SocketSource::Override);
     }
-    checked_socket_path(
-        canonical_socket_path(account_home()?, channel),
-        SocketSource::Default,
-    )
+    #[cfg(unix)]
+    let path = canonical_socket_path(account_home()?, channel);
+    #[cfg(windows)]
+    let path = windows_socket_path(account_home()?, channel);
+    checked_socket_path(path, SocketSource::Default)
 }
 
+#[cfg(windows)]
+pub(crate) fn checked_socket_path(path: PathBuf, _source: SocketSource) -> io::Result<PathBuf> {
+    Ok(path)
+}
+
+#[cfg(unix)]
 pub(crate) fn checked_socket_path(path: PathBuf, source: SocketSource) -> io::Result<PathBuf> {
     let length = path.as_os_str().as_bytes().len();
     if length < SUN_PATH_CAPACITY {
@@ -86,6 +99,7 @@ pub(crate) fn checked_socket_path(path: PathBuf, source: SocketSource) -> io::Re
     ))
 }
 
+#[cfg(unix)]
 fn account_home_for_current_user() -> io::Result<PathBuf> {
     let uid = rustix::process::geteuid().as_raw();
     let mut passwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -109,9 +123,27 @@ fn account_home_for_current_user() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(home.to_bytes())))
 }
 
+#[cfg(unix)]
 fn canonical_socket_path(account_home: PathBuf, channel: BuildChannel) -> PathBuf {
     account_home
         .join(".cache")
+        .join(channel.app_dir())
+        .join(SOCKET_NAME)
+}
+
+/// Resolves the account-home socket path and ignores `HALLOUMINATE_SOCKET`.
+#[cfg(windows)]
+pub(crate) fn default_windows_socket_path() -> io::Result<PathBuf> {
+    Ok(windows_socket_path(
+        account_home_for_current_user()?,
+        BUILD_CHANNEL,
+    ))
+}
+#[cfg(windows)]
+fn windows_socket_path(account_home: PathBuf, channel: BuildChannel) -> PathBuf {
+    account_home
+        .join("AppData")
+        .join("Local")
         .join(channel.app_dir())
         .join(SOCKET_NAME)
 }
@@ -120,12 +152,22 @@ fn canonical_socket_path(account_home: PathBuf, channel: BuildChannel) -> PathBu
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn canonical_path_uses_windows_account_home() {
+        assert_eq!(
+            windows_socket_path(PathBuf::from(r"C:\Users\ada"), BuildChannel::Release),
+            PathBuf::from(r"C:\Users\ada\AppData\Local\hallouminate\daemon.sock")
+        );
+    }
+
     const CHANNELS: [BuildChannel; 2] = [BuildChannel::Release, BuildChannel::Dev];
 
     fn ada_home() -> io::Result<PathBuf> {
         Ok(PathBuf::from("/accounts/ada"))
     }
 
+    #[cfg(unix)]
     #[test]
     fn release_canonical_path_keeps_the_installed_location() {
         assert_eq!(
@@ -134,6 +176,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn dev_canonical_path_differs_from_release() {
         assert_eq!(
@@ -142,6 +185,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn compiled_default_socket_follows_the_build_channel() {
         let resolved = resolve_socket_path(None, ada_home, BUILD_CHANNEL).expect("default");
@@ -162,6 +206,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn empty_override_falls_back_to_the_channel_default() {
         for channel in CHANNELS {
@@ -174,6 +219,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn sun_path_capacity_matches_the_platform_limit() {
         #[cfg(target_os = "linux")]
@@ -182,6 +228,7 @@ mod tests {
         assert_eq!(SUN_PATH_CAPACITY, 104);
     }
 
+    #[cfg(unix)]
     #[test]
     fn longest_fitting_override_is_accepted() {
         let path = format!("/{}", "s".repeat(SUN_PATH_CAPACITY - 2));
@@ -191,6 +238,7 @@ mod tests {
         assert_eq!(resolved, PathBuf::from(path));
     }
 
+    #[cfg(unix)]
     #[test]
     fn over_long_override_names_the_variable_and_the_limit() {
         let path = format!("/{}", "s".repeat(SUN_PATH_CAPACITY - 1));
@@ -209,6 +257,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn over_long_default_path_points_at_the_override() {
         let home = || Ok(PathBuf::from(format!("/{}", "h".repeat(SUN_PATH_CAPACITY))));
