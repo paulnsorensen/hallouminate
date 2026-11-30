@@ -573,6 +573,45 @@ fn not_configured_error(cwd: &Path, root: &Path) -> HallouminateError {
     ))
 }
 
+const REPO_CONFIG_DIR: &str = ".hallouminate";
+const REPO_CONFIG_FILE: &str = "config.toml";
+
+/// Returns the repo-layer config path of the checkout at `repo_root`.
+fn repo_config_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(REPO_CONFIG_DIR).join(REPO_CONFIG_FILE)
+}
+
+/// Returns the checkout root of a repo-layer config path.
+///
+/// This inverts the layout that [`discover_repo_config`] searches for. It
+/// returns `None` when `config_path` is not `<root>/.hallouminate/config.toml`.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+///
+/// let config = Path::new("/work/repo/.hallouminate/config.toml");
+/// assert_eq!(
+///     hallouminate_config::repo_root_of_config_path(config),
+///     Some(Path::new("/work/repo")),
+/// );
+/// assert_eq!(
+///     hallouminate_config::repo_root_of_config_path(Path::new("/work/repo/config.toml")),
+///     None,
+/// );
+/// ```
+pub fn repo_root_of_config_path(config_path: &Path) -> Option<&Path> {
+    if config_path.file_name()? != REPO_CONFIG_FILE {
+        return None;
+    }
+    let config_dir = config_path.parent()?;
+    if config_dir.file_name()? != REPO_CONFIG_DIR {
+        return None;
+    }
+    config_dir.parent()
+}
+
 /// Walk from `cwd` up looking for `.hallouminate/config.toml`.
 ///
 /// First-match-wins; never composes multiple repo configs. Three outcomes:
@@ -599,7 +638,7 @@ pub fn discover_repo_config(cwd: &Path) -> Result<Option<PathBuf>> {
     };
     let mut current: Option<&Path> = Some(&absolute_cwd);
     while let Some(level) = current {
-        let candidate = level.join(".hallouminate").join("config.toml");
+        let candidate = repo_config_path(level);
         // `is_file` returns false on io errors (permission denied, broken
         // symlink), which is the right call here — we want to continue
         // walking instead of erroring out partway up the tree.
@@ -692,7 +731,7 @@ fn worktree_main_root(git_file: &Path) -> Option<PathBuf> {
 fn discover_repo_config_from(cwd: &Path, start: &Path) -> Result<Option<PathBuf>> {
     let mut current: Option<&Path> = Some(start);
     while let Some(level) = current {
-        let candidate = level.join(".hallouminate").join("config.toml");
+        let candidate = repo_config_path(level);
         if candidate.is_file() {
             return Ok(Some(candidate));
         }
@@ -1749,6 +1788,27 @@ fn default_boot_backoff_cap_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_root_of_config_path_inverts_repo_config_path() {
+        let root = Path::new("/work/repo");
+        assert_eq!(
+            repo_root_of_config_path(&repo_config_path(root)),
+            Some(root)
+        );
+    }
+
+    #[test]
+    fn repo_root_of_config_path_rejects_other_layouts() {
+        for path in [
+            "/work/repo/config.toml",
+            "/work/repo/.hallouminate/other.toml",
+            "/work/repo/wiki/config.toml",
+            "config.toml",
+        ] {
+            assert_eq!(repo_root_of_config_path(Path::new(path)), None, "{path}");
+        }
+    }
 
     #[test]
     fn parse_rejects_two_global_corpora() {

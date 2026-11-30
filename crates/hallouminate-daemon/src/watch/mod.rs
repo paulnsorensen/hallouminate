@@ -486,22 +486,7 @@ fn checkout_confirmed_absent(source: &ConfigSource) -> bool {
     let ConfigSource::RepoLayer(config_path) = source else {
         return false;
     };
-    if config_path
-        .file_name()
-        .is_none_or(|name| name != "config.toml")
-    {
-        return false;
-    }
-    let Some(config_dir) = config_path.parent() else {
-        return false;
-    };
-    if config_dir
-        .file_name()
-        .is_none_or(|name| name != ".hallouminate")
-    {
-        return false;
-    }
-    let Some(repo) = config_dir.parent() else {
+    let Some(repo) = hallouminate_config::repo_root_of_config_path(config_path) else {
         return false;
     };
     confirmed_absent(repo)

@@ -19,12 +19,10 @@ use super::{
     SCHEMA_VERSION, Stages,
 };
 
-/// Target of the root span of one daemon operation.
-pub const TARGET: &str = "hallouminate_daemon::oplog";
+pub use hallouminate_domain::oplog::{STAGE_SPAN, TARGET, stage};
+
 /// Name of the root span of one daemon operation.
 pub const ROOT_SPAN: &str = "daemon_op";
-/// Name of a stage span under a root span from [`root_span`].
-pub const STAGE_SPAN: &str = "stage";
 /// `op` of a request line that did not parse.
 pub const UNKNOWN_OP: &str = "unknown";
 
@@ -68,22 +66,6 @@ pub fn record_outcome(span: &Span, outcome: Outcome) {
 pub fn record_warnings(span: &Span, count: u64, codes: &[String]) {
     span.record("warning_count", count);
     span.record("warning_codes", codes.join(CODE_SEPARATOR).as_str());
-}
-
-/// Opens the stage span `name` under the current span.
-///
-/// The stage runs from this call until the last handle of the returned span
-/// drops; the span need not be entered. The [`layer`] adds the elapsed time
-/// to the stage `name` of the enclosing root span from [`root_span`]. A
-/// stage that opens while another stage of the same root span is open
-/// counts toward neither the row nor the open stage, so the stage durations
-/// never sum to more than the operation duration.
-///
-/// Code that cannot reach this function opens the same span with
-/// `tracing::info_span!(target: TARGET, STAGE_SPAN, stage = name)`, using the
-/// string values of [`TARGET`] and [`STAGE_SPAN`].
-pub fn stage(name: &'static str) -> Span {
-    tracing::info_span!(target: TARGET, STAGE_SPAN, stage = name)
 }
 
 /// Builds the layer that writes one `daemon_op` row through `log` when a span
