@@ -1,7 +1,8 @@
 //! Tracing subscriber wiring.
 //!
-//! Each process writes its own log file in
-//! `$XDG_STATE_HOME/hallouminate/` (fallback `~/.local/state/hallouminate/`).
+//! `$XDG_STATE_HOME/<app dir>/` (fallback `~/.local/state/<app dir>/`), where
+//! `<app dir>` is `hallouminate` for a release build and `hallouminate-dev`
+//! for a dev build.
 //! The [`LogRole`] selects the file name: `daemon.log` for the daemon,
 //! `serve-<pid>.log` for an MCP stdio server, and `cli-<pid>.log` for any other
 //! command. Exactly one process writes each file, so size rotation cannot race.
