@@ -11,6 +11,7 @@ for each release window.
 
 ### Changed
 
+- Skills: `wiki-ingest` identifies a source page by its canonical URL or slug through `ingest-ledger source-key`, and a source-title rank miss is a warning instead of a rollback
 - Dependencies: zip 9.6.0
 
 ### Security
