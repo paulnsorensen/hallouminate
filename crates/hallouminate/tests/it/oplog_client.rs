@@ -531,6 +531,29 @@ async fn client_side_rejection_writes_client_row_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_cwd_writes_invalid_params_row_with_error_request_id() {
+    let McpFixture {
+        tmp: _tmp, mut mcp, ..
+    } = mcp_fixture("", "").await;
+
+    let response = tool(
+        &mut mcp,
+        2,
+        "list_corpora",
+        json!({ "cwd": "relative/dir" }),
+    )
+    .await;
+    assert_eq!(error_code(&response), Some(INVALID_PARAMS), "{response}");
+    let id = error_request_id(&response);
+
+    let client = row_with_id(&mcp.client_rows(), &id);
+    assert_eq!(client.outcome, Outcome::InvalidParams, "{client:?}");
+    assert_eq!(client_fields(&client).tool, "list_corpora", "{client:?}");
+    assert_eq!(client.request_id.as_str(), id);
+    mcp.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversize_response_is_invalid_params_on_both_rows() {
     let McpFixture {
         tmp: _tmp,
