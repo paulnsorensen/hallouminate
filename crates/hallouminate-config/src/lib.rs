@@ -1,4 +1,6 @@
 pub mod channel;
+#[cfg(test)]
+mod release_marker;
 pub mod xdg;
 use std::path::{Path, PathBuf};
 
@@ -1498,13 +1500,16 @@ fn parse(text: &str, source: Option<&Path>) -> Result<Config> {
 }
 
 fn normalize(cfg: &mut Config) -> Result<()> {
+    static REMAP_NOTICE: std::sync::Once = std::sync::Once::new();
     let configured = std::mem::take(&mut cfg.storage.ground_dir);
     cfg.storage.ground_dir = isolate_dev_ground_dir(channel::BUILD_CHANNEL, configured.clone());
     if cfg.storage.ground_dir != configured {
-        eprintln!(
-            "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
-            cfg.storage.ground_dir
-        );
+        REMAP_NOTICE.call_once(|| {
+            eprintln!(
+                "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
+                cfg.storage.ground_dir
+            );
+        });
     }
     cfg.embeddings.model = canonical_model_name(&cfg.embeddings.model)?.to_string();
     Ok(())

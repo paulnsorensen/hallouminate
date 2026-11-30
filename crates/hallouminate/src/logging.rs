@@ -1,7 +1,8 @@
 //! Tracing subscriber wiring.
 //!
-//! Each process writes its own log file in
-//! `$XDG_STATE_HOME/hallouminate/` (fallback `~/.local/state/hallouminate/`).
+//! `$XDG_STATE_HOME/<app dir>/` (fallback `~/.local/state/<app dir>/`), where
+//! `<app dir>` is `hallouminate` for a release build and `hallouminate-dev`
+//! for a dev build.
 //! The [`LogRole`] selects the file name: `daemon.log` for the daemon,
 //! `serve-<pid>.log` for an MCP stdio server, and `cli-<pid>.log` for any other
 //! command. Exactly one process writes each file, so size rotation cannot race.
@@ -465,12 +466,7 @@ impl FamilyLock {
         if owned_locks().contains(&path) {
             return Ok(Claim::Held);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = open_lock_file(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(Claim::Held),
@@ -561,12 +557,7 @@ fn prune(
     if scan.logs.is_empty() && scan.locks.is_empty() {
         return Ok(());
     }
-    let retention = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(RETENTION_LOCK))?;
+    let retention = open_lock_file(&dir.join(RETENTION_LOCK))?;
     if !lock_retention(&retention)? {
         return Ok(());
     }
@@ -1067,6 +1058,17 @@ impl ActiveLog {
     }
 }
 
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn open_append(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -1328,6 +1330,38 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o077, 0, "process log permits group or other access");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_lock_file_is_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let family = LogFamily("cli-1".to_owned());
+        let Claim::Acquired(_lock) = FamilyLock::try_claim(dir.path(), &family)? else {
+            panic!("a fresh family lock must be acquired");
+        };
+        let mode = std::fs::metadata(family.lock_path(dir.path()))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "family lock file is not owner-only");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_lock_file_is_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("cli-1.log"), b"x\n")?;
+        prune(dir.path(), None, &LoggingConfig::default())?;
+        let mode = std::fs::metadata(dir.path().join(RETENTION_LOCK))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "retention lock file is not owner-only");
         Ok(())
     }
 
