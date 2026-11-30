@@ -7,15 +7,38 @@ GitHub release notes for this project ship only install/download links, not
 change descriptions, so entries below are condensed from merged PR titles
 for each release window.
 
-## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.12.2...HEAD)
+## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.13.0...HEAD)
+
+## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
+
+### Added
+
+- Windows: native `x86_64-pc-windows-msvc` support. The release ships a zip archive, and npm installs it. The daemon listens on an account-restricted named pipe. Filesystem validation and store locks work on Windows
+- Daemon: an operations log. The daemon and each client append one outcome row per operation to `operations-YYYY-MM-DD.jsonl` in the state directory. The `[logging] operations*` keys control it
+- CI: native Windows and distribution verification jobs
 
 ### Changed
 
-- Dependencies: zip 9.6.0
+- Logging: each process writes its own log file (`daemon.log`, `serve-<pid>.log`, `cli-<pid>.log`) instead of one shared `hallouminate.log`
+- Daemon: the server logs each failed request once, and clients log daemon failures on their side
+- Search: the expected ripgrep pool-gating warning moves to a lower level
+- CI: the CI token has read access only, and checkouts do not keep it
+- Dependencies: zip 9.8.1, fastembed 7.8.0, notify 9.0.0, notify-debouncer-full 0.8.0-rc.4, rmcp 3.11.0, text-splitter 0.33.6, clap 4.6.9, toml 1.2.2, rust_xlsxwriter 0.103.0, Starlight 0.43, Astro 7.4.13, pnpm 12.23.0
+
+### Fixed
+
+- Daemon: a dev build from a source checkout uses its own `hallouminate-dev` socket, ground dir, and state dir, so it never touches an installed release. A second daemon that loses the start race exits quietly
+- Daemon: the operations log directory and the log lock files are owner-only on Unix
+- Watch: retire the registrations of deleted roots
 
 ### Security
 
 - Dependencies: bump url to 2.5.9 and form_urlencoded to 1.2.3 for RUSTSEC-2026-0592 to stop a stack overflow in `Url::origin()` on nested `blob:` URLs
+
+### Upgrade notes
+
+- A build without a release marker is a dev build. It uses the `hallouminate-dev` directories and socket, and starts with an empty store. `cargo install hallouminate`, the npm package, and the release archives are release builds and keep the existing paths. A build from `cargo install --git` or `--path` is a dev build
+- The shared `hallouminate.log` is no longer written. Read the per-process log files in the same state directory
 
 ## [0.12.2](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.12.2) - 2026-11-21
 
