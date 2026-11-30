@@ -125,11 +125,7 @@ async fn probe_running_daemon(socket: &Path) -> Option<(SkewVerdict, Option<Stri
         return Some(running_daemon_verdict(socket).await);
     };
     // A saturated Windows daemon refuses with a busy pipe, not an absent one.
-    #[cfg(windows)]
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(super::transport::is_pipe_busy)
-    {
+    if daemon_busy(&error) {
         return Some((SkewVerdict::Adopt, None));
     }
     drop(error);

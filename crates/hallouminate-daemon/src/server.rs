@@ -1117,6 +1117,37 @@ pub(super) fn acquire_single_instance(lock_path: &Path) -> anyhow::Result<Instan
     }
 }
 
+/// Reports whether no daemon holds the lock at `lock_path`.
+///
+/// A missing lockfile counts as released. A lock that this call can take
+/// counts as released, and the call drops it at once. A lock that another
+/// handle holds counts as held. This probe never creates the lockfile.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if the lockfile cannot be opened or locked for
+/// a reason other than absence or contention.
+///
+/// [`std::io::Error`]: std::io::Error
+pub(super) fn daemon_lock_released(lock_path: &Path) -> std::io::Result<bool> {
+    use std::fs::TryLockError;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Reject mutating requests (`AddMarkdown`/`DeleteMarkdown`/`Index`/
 /// `Shutdown`) from a peer whose identity (uid on Unix, SID on Windows)
 /// doesn't match the daemon's (B6 defense-in-depth). The endpoint is already
@@ -1245,6 +1276,43 @@ mod tests {
         let WarningSummary { count, codes } = warning_summary(&response);
         assert_eq!(count, 3);
         assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn daemon_lock_released_is_true_when_the_lockfile_is_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+
+        assert!(daemon_lock_released(&lock_path).expect("probe"));
+        assert!(
+            !lock_path.exists(),
+            "the probe must not create the lockfile"
+        );
+    }
+
+    #[test]
+    fn daemon_lock_released_is_true_when_the_lock_is_free() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+        std::fs::write(&lock_path, b"").expect("create lockfile");
+
+        assert!(daemon_lock_released(&lock_path).expect("probe"));
+        let relock = acquire_released_lock(&lock_path);
+        drop(relock);
+    }
+
+    #[test]
+    fn daemon_lock_released_is_false_while_another_handle_holds_the_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+        let InstanceLock::Acquired(held) = acquire_single_instance(&lock_path).expect("lock")
+        else {
+            panic!("first handle must acquire the lock");
+        };
+
+        assert!(!daemon_lock_released(&lock_path).expect("probe"));
+
+        drop(held);
     }
 
     fn ping_request_bytes() -> Vec<u8> {

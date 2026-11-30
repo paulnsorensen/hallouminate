@@ -9,13 +9,13 @@
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 use super::bootstrap::ensure_daemon_running;
 use super::client::{connect_at, daemon_busy};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, StatusReport};
 use super::oplog::{ClientCall, Outcome};
-use super::server::lock_path_for;
-#[cfg(unix)]
-use super::server::{InstanceLock, acquire_single_instance};
+use super::server::{daemon_lock_released, lock_path_for};
 use super::socket::daemon_socket_path;
 use super::transport::LocalStream;
 
@@ -175,9 +175,9 @@ async fn stop_with(socket: &Path, call: Option<&mut ClientCall>) -> anyhow::Resu
         let stopped = !socket.exists() || LocalStream::connect(socket).await.is_err();
         #[cfg(windows)]
         let stopped = {
-            use anyhow::Context as _;
-            daemon_lock_released(socket)
-                .with_context(|| format!("check daemon lock {}", lock_path_for(socket).display()))?
+            let lock_path = lock_path_for(socket);
+            daemon_lock_released(&lock_path)
+                .with_context(|| format!("check daemon lock {}", lock_path.display()))?
         };
         if stopped {
             return wait_for_lock_release(socket, deadline).await;
@@ -217,7 +217,7 @@ async fn connect_for_stop(
     if cause.kind() == std::io::ErrorKind::NotFound {
         return Ok(None);
     }
-    if super::transport::is_pipe_busy(cause) {
+    if daemon_busy(&error) {
         anyhow::bail!(
             "daemon did not stop within {}s (endpoint {})",
             STOP_TIMEOUT.as_secs(),
@@ -227,24 +227,6 @@ async fn connect_for_stop(
     Err(error)
 }
 
-#[cfg(windows)]
-fn daemon_lock_released(socket: &Path) -> std::io::Result<bool> {
-    use std::fs::{OpenOptions, TryLockError};
-
-    // The pipe can stop accepting clients before the daemon releases its lock.
-    let path = lock_path_for(socket);
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error),
-    }
-}
-
 /// Wait until the startup lock next to `socket` is free, or until a
 /// replacement daemon serves on `socket`. The old daemon drops the socket
 /// before it drops the lock, and a daemon that starts while the lock is held
@@ -252,21 +234,8 @@ fn daemon_lock_released(socket: &Path) -> std::io::Result<bool> {
 async fn wait_for_lock_release(socket: &Path, deadline: std::time::Instant) -> anyhow::Result<()> {
     let lock_path = lock_path_for(socket);
     loop {
-        #[cfg(unix)]
-        let released = !lock_path.exists()
-            || match acquire_single_instance(&lock_path)? {
-                InstanceLock::Acquired(lock) => {
-                    drop(lock);
-                    true
-                }
-                InstanceLock::HeldByAnother => false,
-            };
-        #[cfg(windows)]
-        let released = {
-            use anyhow::Context as _;
-            daemon_lock_released(socket)
-                .with_context(|| format!("check daemon lock {}", lock_path.display()))?
-        };
+        let released = daemon_lock_released(&lock_path)
+            .with_context(|| format!("check daemon lock {}", lock_path.display()))?;
         if released || LocalStream::connect(socket).await.is_ok() {
             return Ok(());
         }
@@ -342,6 +311,8 @@ where
 mod tests {
     use super::super::ipc::{DebtLevel, TripState, WatcherCounters};
     use super::super::oplog::{Client, OpLog, OperationRecord, RecordKind};
+    #[cfg(unix)]
+    use super::super::server::{InstanceLock, acquire_single_instance};
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
