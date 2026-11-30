@@ -1634,7 +1634,8 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
 
     for required in [
         "`sources/<slug>.md` page",
-        "search the corpus for both the canonical URL and",
+        "ingest-ledger source-key",
+        "never as a reuse",
         "The exact title, publisher or author, source type, date, contribution, and canonical URL",
         "During claim decomposition, before any drafting, freeze the retrieval probes",
         "Before journaling, verify the complete topic-and-source write set with the frozen probes",
@@ -1644,10 +1645,28 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "restore every overwritten page from its preimage",
         "`written-with-retrieval-warning`",
         "observed top three",
+        "ingest-ledger title-rank",
+        "source-title probe miss is a warning",
+        "findability-measure",
+        "findability-measure · — · <rank-1 count>/<page count>",
+        "Keep the writes of other claims",
+        "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
+        "The check passes when exactly one",
+        "match: \"phrase\"",
     ] {
         assert!(
             skill.contains(required),
             "wiki-ingest lacks policy: {required}"
+        );
+    }
+
+    for retired in [
+        "Exact topic-identity and source-title probes require",
+        "search the corpus for both the canonical URL and",
+    ] {
+        assert!(
+            !skill.contains(retired),
+            "wiki-ingest keeps retired policy: {retired}"
         );
     }
 }
