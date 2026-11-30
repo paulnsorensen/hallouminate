@@ -11,5 +11,6 @@ pub mod embeddings;
 pub mod footnotes;
 pub mod ground;
 pub mod indexer;
+pub mod oplog;
 pub mod repository;
 pub mod search;
