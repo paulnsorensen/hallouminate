@@ -10,6 +10,9 @@ This page records how the log works and why. The user reference is `site/src/con
 - The state directory is `xdg::state_dir()`: `$XDG_STATE_HOME` or `~/.local/state`, joined with the build channel's app directory (`crates/hallouminate-config/src/xdg.rs:19`). A dev build therefore writes to `hallouminate-dev`. See [[build-channel-paths]].
 - `OpLog::from_config` resolves that directory (`crates/hallouminate-daemon/src/oplog/writer.rs:117`).
 
+
+- On Unix, `append` creates the log directory with mode 0700, including missing parents (`create_private_dir_all` in `writer.rs`, PR #865). The log lock files are 0600 (`open_lock_file` in `crates/hallouminate/src/logging.rs`).
+
 ## Daemon rows: a queue and a writer thread
 
 The daemon writes one `daemon_op` row per request from a `tracing` layer, not from inline calls.
@@ -21,6 +24,14 @@ The daemon writes one `daemon_op` row per request from a `tracing` layer, not fr
 - Drop of the queue joins the writer thread (`row_layer.rs:189-196`).
 
 Why a queue: a row write must never change the result or the latency of an operation (ADR-001). A lost row under load is the accepted cost.
+
+
+
+### Stage span names have one owner
+
+- `hallouminate_domain::oplog` owns `TARGET`, `STAGE_SPAN`, and `stage()` (PR #868). The domain ground pipeline calls `crate::oplog::stage`, and `row_layer.rs` re-exports the same items, so `hallouminate_daemon::oplog::stage` keeps its path.
+- Why: the domain crate cannot depend on the daemon crate. Before #868 it copied the two strings, and only the end-to-end test `crates/hallouminate/tests/it/oplog_stages.rs` caught drift.
+- `crates/hallouminate-daemon/tests/oplog_docs.rs` checks that each stage name in the docs table appears as a `stage("<name>")` call or a `_STAGE` constant in the code (PR #866).
 
 ## Client rows: a synchronous append
 
@@ -69,4 +80,4 @@ Why rows first: the rows are the contract. The text log is lossy by design.
 - [[daemon-failure-logging]] — the one failure event per request, which the text log carries.
 - [[per-process-log-files]] — the text log files that share the state directory.
 
-_Source: PR #755 (merge `f133bb4`) · Updated: 2026-11-29 · Supersedes: —_
+_Source: PR #755 (merge `f133bb4`); PR #865; PR #866; PR #868 · Updated: 2026-11-30 · Supersedes: —_
