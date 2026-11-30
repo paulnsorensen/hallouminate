@@ -37,7 +37,7 @@ for each release window.
 
 ### Upgrade notes
 
-- A build without a release marker is a dev build. It uses the `hallouminate-dev` directories and socket, and starts with an empty store. `cargo install hallouminate`, the npm package, and the release archives are release builds and keep the existing paths. A build from `cargo install --git` or `--path` is a dev build
+- A build without a release marker is a dev build. It uses the `hallouminate-dev` directories and socket. The first dev build starts with an empty dev store, and later dev builds reuse it. `cargo install hallouminate`, the npm package, and the release archives are release builds and keep the existing paths. A build from `cargo install --git` or `--path` is a dev build
 - The shared `hallouminate.log` is no longer written. Read the per-process log files in the same state directory
 
 ## [0.12.2](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.12.2) - 2026-11-21
