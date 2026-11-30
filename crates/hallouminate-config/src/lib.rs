@@ -2372,7 +2372,15 @@ corpus_paths = ["docs"]
         let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["repo:tern:wiki", "repo:tern:corpus"]);
         let source = &all[1];
-        assert_eq!(source.paths, vec!["/repos/tern/docs".to_string()]);
+        assert_eq!(
+            source.paths,
+            vec![
+                PathBuf::from("/repos/tern")
+                    .join("docs")
+                    .display()
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -2969,17 +2977,19 @@ name = "absrepo"
 path = "/abs/repo"
 corpus_paths = ["/abs/repo/docs"]
 "#;
-        let cfg_path = write_repo_config(&repo_root, cfg);
-        let allowed = vec!["/abs".to_string()];
+        let prefix = if cfg!(windows) { "C:" } else { "" };
+        let cfg = cfg.replace("/abs", &format!("{prefix}/abs"));
+        let cfg_path = write_repo_config(&repo_root, &cfg);
+        let allowed = vec![format!("{prefix}/abs")];
         let parsed = load_repo_layer(&cfg_path, &allowed)
             .expect("load_repo_layer")
             .0;
 
-        assert_eq!(parsed.corpora[0].paths, vec!["/abs/docs".to_string()]);
-        assert_eq!(parsed.repositories[0].path, "/abs/repo");
+        assert_eq!(parsed.corpora[0].paths, vec![format!("{prefix}/abs/docs")]);
+        assert_eq!(parsed.repositories[0].path, format!("{prefix}/abs/repo"));
         assert_eq!(
             parsed.repositories[0].corpus_paths,
-            vec!["/abs/repo/docs".to_string()],
+            vec![format!("{prefix}/abs/repo/docs")],
         );
     }
 
@@ -3754,7 +3764,7 @@ paths = ["/srv/cheese-global"]
                 assert!(msg.contains("/etc/hallouminate/config.toml"), "got: {msg}");
                 assert!(msg.contains(&cfg_path.display().to_string()), "got: {msg}");
                 assert!(msg.contains("/xdg-cache"), "got: {msg}");
-                assert!(msg.contains("/repo-cache"), "got: {msg}");
+                assert!(msg.contains("repo-cache"), "got: {msg}");
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -3896,10 +3906,13 @@ path = "."
         let dir = tempfile::tempdir().expect("tempdir");
         let outer = canon(dir.path());
         let repo_root = outer.join("repo");
+        let outside = toml::Value::String(outer.join("outside").display().to_string()).to_string();
         write_repo_config(
             &repo_root,
-            "[security]\nallow_repo_paths_outside_root = [\"/etc\"]\n\n\
-             [[corpus]]\nname = \"etc\"\npaths = [\"/etc\"]\n",
+            &format!(
+                "[security]\nallow_repo_paths_outside_root = [{outside}]\n\n\
+                 [[corpus]]\nname = \"etc\"\npaths = [{outside}]\n"
+            ),
         );
 
         let err = resolve_for_cwd(&Config::default(), &repo_root, None)
@@ -4024,8 +4037,10 @@ path = "."
                 other => panic!("unexpected error: {other:?}"),
             }
         }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absolute = toml::Value::String(canon(dir.path()).display().to_string()).to_string();
         parse(
-            "[security]\nallow_repo_paths_outside_root = [\"/abs\", \"~/docs\"]\n",
+            &format!("[security]\nallow_repo_paths_outside_root = [{absolute}, \"~/docs\"]\n"),
             None,
         )
         .expect("absolute and ~/ entries stay valid");
@@ -4280,7 +4295,8 @@ path = "."
             ground_dir_for(channel::BuildChannel::Release),
             expanded.into_owned(),
         ] {
-            let cfg = parse(&format!("[storage]\nground_dir = \"{written}\"\n"), None)
+            let value = toml::Value::String(written.clone());
+            let cfg = parse(&format!("[storage]\nground_dir = {value}\n"), None)
                 .expect("old template ground_dir");
             assert_eq!(
                 cfg.storage.ground_dir,

@@ -140,6 +140,8 @@ jobs:
           path: target/distrib/
           merge-multiple: true
       - name: Install dependencies
+        if: runner.os != 'Windows'
+        shell: bash
         # Retry: GitHub-hosted runners (esp. ubuntu-24.04-arm) intermittently
         # can't reach ports.ubuntu.com / brew's mirror (transient network
         # blip, not a repo issue) — a bare apt-get/brew failure here should
@@ -156,6 +158,13 @@ jobs:
           done
           echo "::error::package install failed after 5 attempts"
           exit 1
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        # protoc from GitHub releases, like ci.yml. The Chocolatey feed can
+        # time out and still exit 0 with nothing installed.
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Expose Xcode compiler runtime
         if: ${{ startsWith(matrix.runner, 'macos-') }}
         # The prebuilt onnxruntime (ort-sys) uses Objective-C `@available`, which
@@ -185,7 +194,21 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      - name: Smoke-test the Windows release archive and guard its channel
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # The Windows archive is a ZIP, so the bash guard below cannot read it.
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP 'hallouminate-release-smoke'
+          Expand-Archive -LiteralPath target/distrib/hallouminate-x86_64-pc-windows-msvc.zip -DestinationPath $destination -Force
+          $version = & (Join-Path $destination 'hallouminate.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'hallouminate.exe --version failed' }
+          Write-Output $version
+          if ($version -notmatch ' \(stable\)$') {
+            throw "release binary reports '$version', expected the stable channel"
+          }
       - name: Guard release channel
+        if: runner.os != 'Windows'
         shell: bash
         env:
           HALLOUMINATE_GUARD_TARGET: ${{ join(matrix.targets, ' ') }}

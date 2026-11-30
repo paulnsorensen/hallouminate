@@ -20,7 +20,7 @@ use tokio::process::{Child, Command};
 use crate::common::daemon::{DaemonHarness, read_segment_rows};
 use crate::common::oplog_support::{
     assert_present, assert_stage_sum_within_duration, docs_config, dropped_connection_row,
-    unreachable_ground_row,
+    toml_path, unreachable_ground_row,
 };
 use crate::mcp_serve::{Mcp, write_minimal_config, write_repo_config};
 
@@ -646,7 +646,7 @@ async fn client_row_write_failure_keeps_tool_result() {
 async fn timed_out_status_row() -> (OperationRecord, ErrorKind) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let socket = tmp.path().join("silent.sock");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let _listener = hallouminate_daemon::transport::LocalListener::bind(&socket).expect("bind");
     let client = connect_at(&socket).await.expect("connect");
     let state = tmp.path().join("state");
     let oplog = OpLog::in_dir(&state, &LoggingConfig::default());
@@ -1001,8 +1001,8 @@ async fn acceptance_demonstration_joins_rows_on_request_id() {
     std::fs::write(
         xdg.join("hallouminate/config.toml"),
         format!(
-            "[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\n",
-            tmp.path().join("ground").display()
+            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n",
+            toml_path(&tmp.path().join("ground"))
         ),
     )
     .expect("write baseline config");
@@ -1058,8 +1058,8 @@ async fn disabled_log_daemon_process_writes_no_row() {
     std::fs::write(
         xdg.join("hallouminate/config.toml"),
         format!(
-            "[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\n\n[logging]\noperations = false\n",
-            tmp.path().join("ground").display()
+            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n\n[logging]\noperations = false\n",
+            toml_path(&tmp.path().join("ground"))
         ),
     )
     .expect("write baseline config");
@@ -1106,8 +1106,8 @@ async fn clean_stop_writes_queued_daemon_rows_before_exit() {
     std::fs::write(
         xdg.join("hallouminate/config.toml"),
         format!(
-            "[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\n",
-            tmp.path().join("ground").display()
+            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n",
+            toml_path(&tmp.path().join("ground"))
         ),
     )
     .expect("write baseline config");

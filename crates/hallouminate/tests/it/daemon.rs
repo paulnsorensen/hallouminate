@@ -21,7 +21,7 @@ use hallouminate_daemon::{
     AddMarkdownRequest, BacklinksRequest, CorpusStatsResult, DaemonClient, DaemonRequest,
     DaemonRequestPayload, DaemonResponse, DaemonState, DeleteMarkdownRequest, ErrorKind,
     GroundRequest, GroundResult, IndexRequest, LineRange, ListFilesRequest, ListFilesResult,
-    Position, ReadMarkdownRequest, StatusReport, connect_at, serve, spawn_signal_handlers,
+    Position, ReadMarkdownRequest, StatusReport, connect_at, serve,
 };
 use hallouminate_domain::common::CorpusKey;
 use hallouminate_domain::indexer::ChunkStore;
@@ -30,19 +30,20 @@ use hallouminate_domain::search::ChunkRetrieval;
 use tokio::time::timeout;
 
 use crate::common::daemon::DaemonHarness;
+use crate::common::oplog_support::toml_path;
 
 fn cfg_with_repository(ground_dir: &Path, repo_name: &str, repo_path: &Path) -> Config {
     let toml = format!(
         r#"
 [[repository]]
 name = "{repo_name}"
-path = "{repo}"
+path = {repo}
 
 [storage]
-ground_dir = "{ground}"
+ground_dir = {ground}
 "#,
-        repo = repo_path.display(),
-        ground = ground_dir.display(),
+        repo = toml::Value::String(repo_path.display().to_string()),
+        ground = toml::Value::String(ground_dir.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("repository toml parses");
     cfg
@@ -111,14 +112,14 @@ async fn daemon_client_reconnect_failure_carries_start_hint() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -179,14 +180,14 @@ async fn daemon_serializes_concurrent_writes_to_the_same_corpus() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{}"]
+paths = [{}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{}"
+ground_dir = {}
 "#,
-        corpus_root.display(),
-        ground.display(),
+        toml::Value::String(corpus_root.display().to_string()),
+        toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -271,20 +272,20 @@ async fn per_corpus_mutex_does_not_block_writes_to_different_corpora() {
         r#"
 [[corpus]]
 name = "a"
-paths = ["{a}"]
+paths = [{a}]
 globs = ["**/*.md"]
 
 [[corpus]]
 name = "b"
-paths = ["{b}"]
+paths = [{b}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        a = corpus_a.display(),
-        b = corpus_b.display(),
-        g = ground.display(),
+        a = toml::Value::String(corpus_a.display().to_string()),
+        b = toml::Value::String(corpus_b.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -456,17 +457,17 @@ async fn daemon_add_markdown_returns_lint_warnings_without_blocking_the_write() 
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -543,17 +544,17 @@ async fn daemon_add_markdown_flags_dangling_wikilink() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -634,17 +635,17 @@ async fn daemon_backlinks_returns_pages_linking_to_target() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -728,16 +729,16 @@ async fn daemon_backlinks_on_uninitialized_wiki_returns_empty_result() {
         r#"
 [[repository]]
 name = "repo1"
-path = "{r}"
+path = {r}
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        r = repo_root.display(),
-        g = ground.display(),
+        r = toml::Value::String(repo_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -779,17 +780,17 @@ async fn daemon_backlinks_disambiguates_basename_collision() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -864,17 +865,17 @@ async fn daemon_backlinks_reports_unreadable_file_as_warning() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1049,17 +1050,17 @@ async fn daemon_add_markdown_warns_on_malformed_frontmatter_block_and_stores_ver
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1147,17 +1148,17 @@ async fn daemon_add_markdown_warns_on_claim_marks_and_stores_verbatim() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1258,14 +1259,14 @@ async fn daemon_ping_returns_versioned_pong() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1298,14 +1299,14 @@ async fn daemon_index_with_paths_from_returns_invalid_params() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1343,8 +1344,8 @@ async fn daemon_malformed_json_request_returns_invalid_params() {
     // hang. Send raw bytes that look nothing like a DaemonRequest and
     // confirm the server still answers with one JSON line on the same
     // connection.
+    use hallouminate_daemon::transport::LocalStream as UnixStream;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
@@ -1354,14 +1355,14 @@ async fn daemon_malformed_json_request_returns_invalid_params() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -1402,8 +1403,8 @@ async fn daemon_closes_idle_connection_after_read_timeout() {
     // the per-connection task forever — the idle-read timeout closes the
     // connection so it can't leak. Use a harness-scoped short timeout so
     // this test doesn't wait out the real 30s production default.
+    use hallouminate_daemon::transport::LocalStream as UnixStream;
     use tokio::io::AsyncReadExt;
-    use tokio::net::UnixStream;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
@@ -1413,14 +1414,14 @@ async fn daemon_closes_idle_connection_after_read_timeout() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn_with_idle_timeout(cfg, Duration::from_millis(200)).await;
@@ -1453,14 +1454,14 @@ async fn daemon_single_instance_lock_blocks_second_serve_on_same_socket() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{c}"]
+paths = [{c}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 "#,
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
 
@@ -1767,9 +1768,9 @@ fn seed_cwd(tmp: &Path) -> PathBuf {
 
 fn docs_cfg(ground_dir: &Path, corpus_root: &Path) -> Config {
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{g}\"\n",
-        c = corpus_root.display(),
-        g = ground_dir.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {g}\n",
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground_dir.display().to_string()),
     );
     toml::from_str(&toml).expect("parse cfg")
 }
@@ -1886,6 +1887,7 @@ async fn ipc_shutdown_removes_socket_and_lockfile_and_refuses_new_connections() 
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_removes_socket_and_refuses_new_connections() {
     // Quality gate (Curd 1): a SIGTERM must drive the *same* graceful exit as
@@ -1909,7 +1911,7 @@ async fn sigterm_removes_socket_and_refuses_new_connections() {
     let state = DaemonState::open(cfg, None).await.expect("open state");
     // Install the real signal handlers against this state's shutdown token
     // *before* serving, mirroring `serve_with_config`'s production order.
-    spawn_signal_handlers(&state);
+    hallouminate_daemon::spawn_signal_handlers(&state);
     let serve_state = state.clone();
     let socket_clone = socket.clone();
     let handle = tokio::spawn(async move { serve(&serve_state, &socket_clone).await });
@@ -2037,14 +2039,11 @@ async fn idle_exit_removes_socket_and_lockfile_and_refuses_new_connections() {
     // asserting on the first attempt.
     let relock_deadline = std::time::Instant::now() + Duration::from_secs(2);
     let result = loop {
-        let attempt = rustix::fs::flock(
-            &relock,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        );
-        if attempt != Err(rustix::io::Errno::WOULDBLOCK)
-            || std::time::Instant::now() >= relock_deadline
-        {
-            break attempt;
+        match relock.try_lock() {
+            Ok(()) => break Ok(()),
+            Err(std::fs::TryLockError::WouldBlock)
+                if std::time::Instant::now() < relock_deadline => {}
+            Err(error) => break Err(error),
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
@@ -2113,14 +2112,15 @@ async fn client_for_default_socket_respawns_then_returns_the_reconnected_client(
     let respawns = Arc::new(AtomicUsize::new(0));
     // Keep the stub listener alive past the retry connect; a listener dropped
     // inside the closure would leave the retry dialing a dead socket.
-    let listener_holder: Arc<Mutex<Option<tokio::net::UnixListener>>> = Arc::new(Mutex::new(None));
+    let listener_holder: Arc<Mutex<Option<hallouminate_daemon::transport::LocalListener>>> =
+        Arc::new(Mutex::new(None));
     let respawns_ref = Arc::clone(&respawns);
     let holder_ref = Arc::clone(&listener_holder);
     let sock_ref = sock.clone();
 
     let result = hallouminate_daemon::client_for_with(None, move || async move {
         respawns_ref.fetch_add(1, Ordering::SeqCst);
-        let listener = tokio::net::UnixListener::bind(&sock_ref)?;
+        let listener = hallouminate_daemon::transport::LocalListener::bind(&sock_ref)?;
         *holder_ref.lock().unwrap() = Some(listener);
         anyhow::Ok(())
     })
@@ -2141,10 +2141,12 @@ async fn client_for_default_socket_respawns_then_returns_the_reconnected_client(
 
 /// Points `XDG_RUNTIME_DIR` at a directory for one test and restores the
 /// previous value on drop. Hold it only while an `EnvGuard` is alive.
+#[cfg(unix)]
 struct XdgRuntimeDir {
     previous: Option<std::ffi::OsString>,
 }
 
+#[cfg(unix)]
 impl XdgRuntimeDir {
     fn set(dir: &Path) -> Self {
         let previous = std::env::var_os("XDG_RUNTIME_DIR");
@@ -2153,6 +2155,7 @@ impl XdgRuntimeDir {
     }
 }
 
+#[cfg(unix)]
 impl Drop for XdgRuntimeDir {
     fn drop(&mut self) {
         match self.previous.take() {
@@ -2162,12 +2165,14 @@ impl Drop for XdgRuntimeDir {
     }
 }
 
+#[cfg(unix)]
 fn bind_legacy_xdg_socket(runtime_dir: &Path) -> tokio::net::UnixListener {
     let legacy_dir = runtime_dir.join("hallouminate");
     std::fs::create_dir_all(&legacy_dir).expect("mkdir legacy dir");
     tokio::net::UnixListener::bind(legacy_dir.join("daemon.sock")).expect("bind legacy socket")
 }
 
+#[cfg(unix)]
 async fn legacy_socket_was_dialed(listener: &tokio::net::UnixListener) -> bool {
     timeout(Duration::from_millis(200), listener.accept())
         .await
@@ -2178,6 +2183,7 @@ async fn legacy_socket_was_dialed(listener: &tokio::net::UnixListener) -> bool {
 // redirect it. On a host with a live canonical daemon, canonical-first code
 // with a legacy fallback also passes. CI runners have no canonical daemon, so
 // the test rejects a restored fallback there.
+#[cfg(unix)]
 #[tokio::test]
 async fn default_discovery_never_dials_a_socket_that_exists_only_at_the_legacy_xdg_path() {
     let _env = EnvGuard::set("HALLOUMINATE_SOCKET");
@@ -2196,6 +2202,7 @@ async fn default_discovery_never_dials_a_socket_that_exists_only_at_the_legacy_x
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn explicit_socket_override_wins_over_a_legacy_xdg_socket() {
     let _env = EnvGuard::set("HALLOUMINATE_SOCKET");
@@ -2499,7 +2506,8 @@ async fn status_surfaces_daemon_error_response_as_err_not_not_running() {
     let _env = EnvGuard::set("HALLOUMINATE_SOCKET");
     let tmp = tempfile::tempdir().expect("tempdir");
     let socket = tmp.path().join("erroring.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind stub socket");
+    let listener =
+        hallouminate_daemon::transport::LocalListener::bind(&socket).expect("bind stub socket");
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -2845,8 +2853,8 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let toml = format!(
-        "[embeddings]\nenabled = false\n\n[watch]\ndebounce_ms = 100\nreconcile_interval_secs = 3600\n\n[storage]\nground_dir = \"{g}\"\n",
-        g = ground.display(),
+        "[embeddings]\nenabled = false\n\n[watch]\ndebounce_ms = 100\nreconcile_interval_secs = 3600\n\n[storage]\nground_dir = {g}\n",
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -2859,8 +2867,8 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
     std::fs::write(
         repo_root.join(".hallouminate/config.toml"),
         format!(
-            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\nglobs = [\"**/*.md\"]\n",
-            corpus_root.display()
+            "[[corpus]]\nname = \"docs\"\npaths = [{}]\nglobs = [\"**/*.md\"]\n",
+            toml::Value::String(corpus_root.display().to_string()),
         ),
     )
     .expect("write runtime repo config");
@@ -3195,9 +3203,9 @@ async fn reconcile_tick_repairs_dropped_remove_event() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir corpus");
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n[embeddings]\nenabled = false\n\n[watch]\ndebounce_ms = 100\nreconcile_interval_secs = 3600\n\n[storage]\nground_dir = \"{g}\"\n",
-        c = corpus_root.display(),
-        g = ground.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n[embeddings]\nenabled = false\n\n[watch]\ndebounce_ms = 100\nreconcile_interval_secs = 3600\n\n[storage]\nground_dir = {g}\n",
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     let watched = corpus_root.join("watched.md");
@@ -3284,17 +3292,17 @@ async fn reconcile_tick_repairs_dropped_remove_event() {
 
 fn cfg_request_scoped_corpora(ground: &Path) -> Config {
     let toml = format!(
-        "[storage]\nground_dir = \"{g}\"\n\n\
+        "[storage]\nground_dir = {g}\n\n\
          [embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-        g = ground.display(),
+        g = toml::Value::String(ground.display().to_string()),
     );
     toml::from_str(&toml).expect("request-scoped corpus baseline parses")
 }
 
 fn repo_corpus_cwd(cwd: &Path, root: &Path) -> PathBuf {
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{root}\"]\nglobs = [\"**/*.md\"]\n",
-        root = root.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{root}]\nglobs = [\"**/*.md\"]\n",
+        root = toml::Value::String(root.display().to_string()),
     );
     repo_override_cwd(cwd, &toml)
 }
@@ -3640,8 +3648,8 @@ async fn daemon_ground_skips_repo_layer_corpus_outside_repo_root_with_warning() 
         &repo,
         &format!(
             "[[corpus]]\nname = \"local\"\npaths = [\"docs\"]\nglobs = [\"**/*.md\"]\n\n\
-             [[corpus]]\nname = \"hostile\"\npaths = [\"{}\"]\nglobs = [\"**/*.md\"]\n",
-            outside.display()
+             [[corpus]]\nname = \"hostile\"\npaths = [{}]\nglobs = [\"**/*.md\"]\n",
+            toml::Value::String(outside.display().to_string())
         ),
     );
 
@@ -3694,18 +3702,18 @@ fn cfg_two_root_corpus(ground: &Path, root_a: &Path, root_b: &Path) -> Config {
         r#"
 [[corpus]]
 name = "multi"
-paths = ["{a}", "{b}"]
+paths = [{a}, {b}]
 globs = ["**/*.md", "**/*.png"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        a = root_a.display(),
-        b = root_b.display(),
-        g = ground.display(),
+        a = toml::Value::String(root_a.display().to_string()),
+        b = toml::Value::String(root_b.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     toml::from_str(&toml).expect("two-root corpus toml parses")
 }
@@ -3913,17 +3921,17 @@ fn cfg_single_root_corpus(ground: &Path, root: &Path) -> Config {
         r#"
 [[corpus]]
 name = "wiki"
-paths = ["{r}"]
+paths = [{r}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 "#,
-        r = root.display(),
-        g = ground.display(),
+        r = toml::Value::String(root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     toml::from_str(&toml).expect("single-root corpus toml parses")
 }
@@ -3956,6 +3964,9 @@ async fn daemon_read_markdown_citation_miss_suggests_bare_path() {
     let root = tmp.path().join("wiki");
     std::fs::create_dir_all(&root).expect("mkdir wiki");
     std::fs::write(root.join("notes.md"), "private-content-sentinel").expect("seed notes");
+    #[cfg(windows)]
+    std::fs::write(root.join("notes.md:12"), "private-content-sentinel")
+        .expect("seed alternate data stream");
     std::fs::write(root.join("other.md"), "other").expect("seed other");
     let harness =
         DaemonHarness::spawn(cfg_single_root_corpus(&tmp.path().join("ground"), &root)).await;
@@ -4034,7 +4045,12 @@ async fn daemon_read_markdown_citation_miss_rejects_invalid_suffixes() {
     ] {
         let message = read_miss_message(&client, harness.cwd(), path).await;
         assert!(
-            message.starts_with(&format!("{path} does not exist")),
+            message.starts_with(&format!("{path} does not exist"))
+                || (cfg!(windows)
+                    && message
+                        == hallouminate_domain::corpus::safe_relative_path(path)
+                            .expect_err("Windows must reject colon paths")
+                            .to_string()),
             "{message}"
         );
         assert!(!message.contains("Use path="), "{message}");
@@ -4042,6 +4058,7 @@ async fn daemon_read_markdown_citation_miss_rejects_invalid_suffixes() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn daemon_read_markdown_citation_exact_colon_filename_wins() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -4102,14 +4119,14 @@ async fn daemon_read_markdown_citation_miss_preserves_path_protections() {
     }
     let message = read_miss_message(&client, harness.cwd(), "excluded.md:12").await;
     assert!(
-        message.starts_with("excluded.md:12 does not exist"),
+        message.starts_with("excluded.md:12 does not exist")
+            || (cfg!(windows) && message == "path contains a Windows reserved character"),
         "{message}"
     );
     assert!(!message.contains("Use path="), "{message}");
     assert!(!message.contains("private-content-sentinel"), "{message}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_order() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -4119,9 +4136,16 @@ async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_o
     std::fs::create_dir_all(&root_b).expect("mkdir b");
     std::fs::write(root_b.join("notes.md"), "private-content-sentinel").expect("seed notes");
     std::fs::write(root_b.join("blocked.md"), "private-content-sentinel").expect("seed blocked");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(root_b.join("blocked.md"), root_a.join("blocked.md"))
         .expect("symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(root_b.join("blocked.md"), root_a.join("blocked.md"))
+        .expect("symlink");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&root_b, root_a.join("linked")).expect("symlink directory");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&root_b, root_a.join("linked")).expect("symlink directory");
     let mut cfg = cfg_two_root_corpus(&tmp.path().join("ground"), &root_a, &root_b);
     cfg.corpora[0].name = "wiki".into();
     let harness = DaemonHarness::spawn(cfg).await;
@@ -4133,14 +4157,21 @@ async fn daemon_read_markdown_citation_miss_rejects_symlinks_and_respects_root_o
         "{message}"
     );
     assert!(!message.contains("private-content-sentinel"), "{message}");
+    // On Windows `:` is a reserved path character, so the sandbox refuses the
+    // citation path itself. The refusal still gives no hint and no content.
+    let reserved = "path contains a Windows reserved character";
     let message = read_miss_message(&client, harness.cwd(), "blocked.md:12").await;
     assert!(
-        message.starts_with("blocked.md:12 does not exist"),
+        message.starts_with("blocked.md:12 does not exist")
+            || (cfg!(windows) && message == reserved),
         "{message}"
     );
     assert!(!message.contains("Use path="), "{message}");
     let message = read_miss_message(&client, harness.cwd(), "linked/notes.md:12").await;
-    assert!(message.contains("symlink"), "{message}");
+    assert!(
+        message.contains("symlink") || (cfg!(windows) && message == reserved),
+        "{message}"
+    );
     assert!(!message.contains("Use path="), "{message}");
     assert!(!message.contains("contains:"), "{message}");
 }
@@ -4381,23 +4412,23 @@ fn cfg_two_corpora_one_missing(
         r#"
 [[corpus]]
 name = "healthy"
-paths = ["{healthy}"]
+paths = [{healthy}]
 globs = ["**/*.md"]
 
 [[corpus]]
 name = "ghost"
-paths = ["{ghost}"]
+paths = [{ghost}]
 globs = ["**/*.md"]
 
 [storage]
-ground_dir = "{ground}"
+ground_dir = {ground}
 
 [embeddings]
 enabled = false
 "#,
-        healthy = healthy_root.display(),
-        ghost = ghost_root.display(),
-        ground = ground_dir.display(),
+        healthy = toml::Value::String(healthy_root.display().to_string()),
+        ghost = toml::Value::String(ghost_root.display().to_string()),
+        ground = toml::Value::String(ground_dir.display().to_string()),
     );
     toml::from_str(&toml).expect("two-corpora toml parses")
 }
@@ -4517,9 +4548,9 @@ async fn index_strict_aborts_on_missing_corpus_root() {
 /// Build a single-corpus daemon config with embeddings disabled.
 fn cfg_stale_corpus(ground: &Path, corpus_root: &Path) -> Config {
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{g}\"\n\n[embeddings]\nenabled = false\n\n[search]\ncold_wait_ms = 0\n",
-        c = corpus_root.display(),
-        g = ground.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {g}\n\n[embeddings]\nenabled = false\n\n[search]\ncold_wait_ms = 0\n",
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     toml::from_str(&toml).expect("stale corpus toml parses")
 }
@@ -4801,10 +4832,10 @@ async fn t20_mode_exclusivity_under_heading_plus_replace_lines_rejected() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -4870,10 +4901,10 @@ async fn t21_mode_exclusivity_replace_lines_plus_replace_match_rejected() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -4937,10 +4968,10 @@ async fn t22_under_heading_on_missing_file_returns_invalid_params() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -4985,10 +5016,10 @@ async fn t23_replace_lines_on_missing_file_returns_invalid_params() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5033,10 +5064,10 @@ async fn t24_replace_match_on_missing_file_returns_invalid_params() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5082,10 +5113,10 @@ async fn t25_section_write_reindexes_file() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5152,10 +5183,10 @@ async fn t26_replace_lines_write_reindexes_file() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5217,10 +5248,10 @@ async fn t27_whole_file_write_with_new_fields_omitted_is_unchanged() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5268,10 +5299,10 @@ async fn t28_edit_mode_lint_warnings_ride_back_on_composed_file() {
     let corpus_root = tmp.path().join("corpus");
     std::fs::create_dir_all(&corpus_root).expect("mkdir");
     let cfg: Config = toml::from_str(&format!(
-        "[[corpus]]\nname=\"docs\"\npaths=[\"{c}\"]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir=\"{g}\"\n[embeddings]\nenabled=false",
-        c = corpus_root.display(),
-        g = ground.display()
-    ))
+"[[corpus]]\nname=\"docs\"\npaths=[{c}]\nglobs=[\"**/*.md\"]\n[storage]\nground_dir={g}\n[embeddings]\nenabled=false",
+c = toml::Value::String(corpus_root.display().to_string()),
+g = toml::Value::String(ground.display().to_string()),
+))
     .expect("cfg");
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
@@ -5353,11 +5384,11 @@ fn write_stale_meta(ground_dir: &Path, schema_version: u32) {
 /// matches the `write_stale_meta` sidecar (both must agree on model name).
 fn cfg_with_corpus(ground_dir: &Path, corpus_root: &Path) -> Config {
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n\
-         [storage]\nground_dir = \"{g}\"\n\n\
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n\
+         [storage]\nground_dir = {g}\n\n\
          [embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-        c = corpus_root.display(),
-        g = ground_dir.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground_dir.display().to_string()),
     );
     toml::from_str(&toml).expect("cfg_with_corpus toml parses")
 }
@@ -5373,10 +5404,66 @@ fn read_schema_version(ground_dir: &Path) -> u32 {
     m.schema_version
 }
 
+#[cfg(unix)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).expect("file metadata");
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    let handle = winapi_util::Handle::from_path_any(path).expect("open file or directory");
+    let information = winapi_util::file::information(&handle).expect("file information");
+    (information.volume_serial_number(), information.file_index())
+}
+
+fn set_directory_modified(path: &Path, modified: std::time::SystemTime) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)?.set_modified(modified)
+}
+
+#[cfg(unix)]
+fn hold_legacy_lock(file: &std::fs::File) {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("hold legacy lock");
+}
+
+#[cfg(windows)]
+fn hold_legacy_lock(file: &std::fs::File) {
+    file.try_lock().expect("hold legacy lock");
+}
+
+#[cfg(unix)]
+fn legacy_lock_is_held(file: &std::fs::File) -> bool {
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => false,
+        Err(error) if error == rustix::io::Errno::WOULDBLOCK => true,
+        Err(error) => panic!("probe legacy lock: {error}"),
+    }
+}
+
+#[cfg(windows)]
+fn legacy_lock_is_held(file: &std::fs::File) -> bool {
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(error)) => panic!("probe legacy lock: {error}"),
+    }
+}
+
 #[tokio::test]
 async fn stale_store_refuses_legacy_lock_before_moving_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus_root = tmp.path().join("corpus");
@@ -5396,20 +5483,20 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
         .truncate(false)
         .open(&lock_path)
         .expect("open legacy lock");
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .expect("hold legacy lock");
-    let inode = std::fs::metadata(&lock_path).expect("lock metadata").ino();
+    hold_legacy_lock(&lock);
+    let identity = file_identity(&lock_path);
 
     let first_socket = tmp.path().join("old-daemon.sock");
     let second_socket = tmp.path().join("new-daemon.sock");
-    let _first_listener =
-        std::os::unix::net::UnixListener::bind(&first_socket).expect("old daemon socket");
+    let _first_listener = hallouminate_daemon::transport::LocalListener::bind(&first_socket)
+        .expect("old daemon socket");
     let config = tmp.path().join("config.toml");
     std::fs::write(
         &config,
         format!(
-            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{}\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-            corpus_root.display(), ground.display()
+            "[[corpus]]\nname = \"docs\"\npaths = [{}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            toml_path(&corpus_root),
+            toml_path(&ground)
         ),
     )
     .expect("daemon config");
@@ -5429,10 +5516,7 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
         .spawn()
         .expect("spawn second daemon");
     let output = timeout(Duration::from_secs(10), child.wait_with_output()).await;
-    assert_eq!(
-        std::fs::metadata(&lock_path).expect("active lock").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock_path), identity);
     assert_eq!(
         std::fs::read_to_string(&marker).expect("active data"),
         "live owner data"
@@ -5462,8 +5546,6 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
 // T1: stale store auto-rebuilds
 #[tokio::test]
 async fn stale_store_auto_rebuilds_on_daemon_open() {
-    use std::os::unix::fs::MetadataExt;
-
     // Setup: ground dir with a stale meta.toml (expected - 1) + a seeded wiki
     // file. DaemonState::open must return Ok, moving the stale store aside and
     // reindexing from source.
@@ -5481,9 +5563,7 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
 
     let lock_path = ground.join("store.lock");
     std::fs::write(&lock_path, "").expect("legacy lock inode");
-    let lock_inode = std::fs::metadata(&lock_path)
-        .expect("legacy lock metadata")
-        .ino();
+    let lock_identity = file_identity(&lock_path);
 
     let cfg = cfg_with_corpus(&ground, &corpus_root);
     // DaemonState::open must succeed (no crash).
@@ -5498,10 +5578,8 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
         "backup ground.bak-v{stale} must exist after rebuild"
     );
     assert_eq!(
-        std::fs::metadata(&lock_path)
-            .expect("active lock metadata")
-            .ino(),
-        lock_inode,
+        file_identity(&lock_path),
+        lock_identity,
         "the active store must retain the legacy lock inode"
     );
     assert!(!bak.join("store.lock").exists());
@@ -5511,12 +5589,8 @@ async fn stale_store_auto_rebuilds_on_daemon_open() {
         .write(true)
         .open(&lock_path)
         .expect("active lock path");
-    assert_eq!(
-        rustix::fs::flock(
-            &contender,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive
-        ),
-        Err(rustix::io::Errno::WOULDBLOCK),
+    assert!(
+        legacy_lock_is_held(&contender),
         "a legacy daemon must still see the active store as locked"
     );
     // The backup must contain the original stale meta.toml so the store is
@@ -5643,8 +5717,6 @@ async fn kill_migration_boot(ground: &Path, stop_at: &str) {
 }
 
 async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -5664,7 +5736,7 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
     kill_migration_boot(&ground, stop_at).await;
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
     assert_eq!(read_schema_version(&backup), stale);
     match stop_at {
         "publication" => assert!(
@@ -5681,22 +5753,15 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
 
     if interrupt_twice {
         let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
-        std::fs::File::open(&backup)
-            .expect("backup for age test")
-            .set_modified(aged)
-            .expect("age backup before interrupted restart");
+        set_directory_modified(&backup, aged).expect("age backup before interrupted restart");
         kill_migration_boot(&ground, "first_corpus").await;
         assert_eq!(
-            std::fs::metadata(&backup)
-                .expect("backup after second kill")
-                .ino(),
-            inode,
+            file_identity(&backup),
+            identity,
             "interrupted recovery must not move the backup again"
         );
         assert_eq!(read_schema_version(&backup), stale);
-        std::fs::File::open(&backup)
-            .expect("backup for completed recovery")
-            .set_modified(std::time::SystemTime::now())
+        set_directory_modified(&backup, std::time::SystemTime::now())
             .expect("renew backup age after incomplete restart");
     }
 
@@ -5717,7 +5782,7 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
     });
     let hit = signals.hits.get(chunk_id).expect("later Markdown hit");
     assert!(
-        hit.file_ref.ends_with("/later.md"),
+        Path::new(&hit.file_ref).ends_with("later.md"),
         "wrong result: {}",
         hit.file_ref
     );
@@ -5728,10 +5793,8 @@ async fn interrupted_boot_recovers(stop_at: &str, interrupt_twice: bool) {
         Some("Later")
     );
     assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after recovery")
-            .ino(),
-        inode,
+        file_identity(&backup),
+        identity,
         "successful recovery must not publish the backup twice"
     );
 }
@@ -5933,8 +5996,6 @@ async fn stale_rebuild_overwrites_prior_backup() {
 
 #[tokio::test]
 async fn stale_rebuild_refuses_working_directory_without_moving_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -5945,13 +6006,13 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
     std::fs::write(&unrelated, "keep").expect("unrelated data");
     let lock = ground.join("store.lock");
     std::fs::write(&lock, "").expect("legacy lock");
-    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let identity = file_identity(&lock);
     let config = tmp.path().join("config.toml");
     std::fs::write(
         &config,
         format!(
-            "[[corpus]]\nname = \"docs\"\npaths = [\"{}\"]\n\n[storage]\nground_dir = \".\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-            corpus.display()
+            "[[corpus]]\nname = \"docs\"\npaths = [{}]\n\n[storage]\nground_dir = \".\"\n\n[embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            toml_path(&corpus)
         ),
     )
     .expect("config");
@@ -5980,10 +6041,7 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         std::fs::read_to_string(&unrelated).expect("unrelated data"),
         "keep"
     );
-    assert_eq!(
-        std::fs::metadata(&lock).expect("lock metadata").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock), identity);
     assert!(
         !ground
             .with_file_name(format!("ground.bak-v{stale}"))
@@ -5993,8 +6051,6 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
 
 #[tokio::test]
 async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -6009,8 +6065,8 @@ async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
         std::fs::rename(ground.join(name), next.join(name)).expect("stage entry");
     }
     let identity = |path: &std::path::Path| {
-        let metadata = std::fs::metadata(path).expect("identity");
-        format!("{{\"dev\":{},\"ino\":{}}}", metadata.dev(), metadata.ino())
+        let (dev, ino) = file_identity(path);
+        format!("{{\"dev\":{dev},\"ino\":{ino}}}")
     };
     std::fs::write(
         ground.join(".migration-published"),
@@ -6038,8 +6094,6 @@ async fn interrupted_store_migration_rolls_back_when_the_daemon_opens() {
 
 #[tokio::test]
 async fn failed_store_move_preserves_prior_backup_and_active_data() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
     let corpus = tmp.path().join("corpus");
@@ -6049,7 +6103,11 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
     std::fs::create_dir(ground.join("chunks.lance")).expect("managed chunks");
     let target = tmp.path().join("target");
     std::fs::write(&target, "do not follow").expect("target");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, ground.join("root_files.lance"))
+        .expect("blocking managed symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, ground.join("root_files.lance"))
         .expect("blocking managed symlink");
     let unrelated = ground.join("unrelated.txt");
     std::fs::write(&unrelated, "keep").expect("unrelated data");
@@ -6058,7 +6116,7 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
     std::fs::write(backup.join("sentinel"), "prior").expect("sentinel");
     let lock = ground.join("store.lock");
     std::fs::write(&lock, "").expect("legacy lock");
-    let inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+    let identity = file_identity(&lock);
     let error = DaemonState::open(cfg_with_corpus(&ground, &corpus), None)
         .await
         .expect_err("unsafe managed entry must stop migration");
@@ -6077,10 +6135,7 @@ async fn failed_store_move_preserves_prior_backup_and_active_data() {
         std::fs::read_to_string(&target).expect("target"),
         "do not follow"
     );
-    assert_eq!(
-        std::fs::metadata(&lock).expect("lock metadata").ino(),
-        inode
-    );
+    assert_eq!(file_identity(&lock), identity);
     assert!(!ground.join(".migration-stage").exists());
 }
 
@@ -6098,11 +6153,11 @@ async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
     write_stale_meta(&ground, 3);
 
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"[invalid\"]\n\n\
-         [storage]\nground_dir = \"{g}\"\n\n\
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"[invalid\"]\n\n\
+         [storage]\nground_dir = {g}\n\n\
          [embeddings]\nenabled = false\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-        c = corpus_root.display(),
-        g = ground.display(),
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("toml parses");
     let logs = capture_daemon_warnings(|| async move {
@@ -6150,9 +6205,17 @@ async fn stale_v3_daemon_startup_failure_warns_and_preserves_backup() {
         names.push(entry.file_name().to_str().expect("guard name").to_owned());
     }
     names.sort();
+    // On Windows the owner metadata lives beside the lock, not inside it.
+    #[cfg(unix)]
+    let guards = ["store.lock", "store.lock.diagnostics"];
+    #[cfg(windows)]
+    let guards = [
+        "store.lock",
+        "store.lock.diagnostics",
+        "store.lock.owner.json",
+    ];
     assert_eq!(
-        names,
-        ["store.lock", "store.lock.diagnostics"],
+        names, guards,
         "failed rebuild must leave only the shared lock guards"
     );
 }
@@ -6167,8 +6230,8 @@ async fn daemon_returns_structured_error_when_request_line_exceeds_cap() {
     // bare transport EOF with no error payload (a legitimate oversized
     // `add_markdown.content` write would otherwise look identical to a
     // crashed connection).
+    use hallouminate_daemon::transport::LocalStream as UnixStream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-    use tokio::net::UnixStream;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
@@ -6247,7 +6310,7 @@ async fn ipc_shutdown_waits_for_in_flight_handler_before_releasing_socket() {
     // until the per-connection idle timeout elapses, giving us a real
     // in-flight handler without any test-only injection seam.
     use hallouminate_daemon::serve_with_idle_timeout;
-    use tokio::net::UnixStream;
+    use hallouminate_daemon::transport::LocalStream as UnixStream;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ground = tmp.path().join("ground");
@@ -6347,9 +6410,9 @@ async fn resources_for_observes_repo_layer_embeddings_enabled_override_without_r
     std::fs::create_dir_all(&corpus_root).expect("mkdir corpus");
     let ground = tmp.path().join("ground");
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{g}\"\n",
-        c = corpus_root.display(),
-        g = ground.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {g}\n",
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     // Baseline config leaves `[embeddings]` unset, so `enabled` defaults to
@@ -6428,9 +6491,9 @@ async fn resources_for_observes_repo_layer_embeddings_model_override_without_res
     std::fs::create_dir_all(&corpus_root).expect("mkdir corpus");
     let ground = tmp.path().join("ground");
     let toml = format!(
-        "[[corpus]]\nname = \"docs\"\npaths = [\"{c}\"]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = \"{g}\"\n\n[embeddings]\nenabled = false\n",
-        c = corpus_root.display(),
-        g = ground.display(),
+        "[[corpus]]\nname = \"docs\"\npaths = [{c}]\nglobs = [\"**/*.md\"]\n\n[storage]\nground_dir = {g}\n\n[embeddings]\nenabled = false\n",
+        c = toml::Value::String(corpus_root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("parse cfg");
     // Baseline leaves `embeddings.model` unset (default: snowflake-arctic-embed-s),
@@ -6556,8 +6619,8 @@ async fn rebuild_wiki_indexes_uses_per_request_embedder_not_baseline() {
     let override_cwd = repo_override_cwd(
         &tmp.path().join("override"),
         &format!(
-            "[storage]\nground_dir = \"{g}\"\n\n[embeddings]\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
-            g = ground_override.display(),
+            "[storage]\nground_dir = {g}\n\n[embeddings]\nmodel = \"BAAI/bge-small-en-v1.5\"\n",
+            g = toml::Value::String(ground_override.display().to_string()),
         ),
     );
 
@@ -6600,15 +6663,15 @@ async fn daemon_markdown_batch_enforces_bounds_before_side_effects() {
         r#"
 [[corpus]]
 name = "docs"
-paths = ["{}"]
+paths = [{}]
 globs = ["**/*.md"]
 [storage]
-ground_dir = "{}"
+ground_dir = {}
 [embeddings]
 enabled = false
 "#,
-        root.display(),
-        tmp.path().join("ground").display()
+        toml::Value::String(root.display().to_string()),
+        toml::Value::String(tmp.path().join("ground").display().to_string()),
     ))
     .expect("config");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -6682,22 +6745,22 @@ async fn daemon_markdown_batch_retains_exclusion_and_multi_root_guards() {
         r#"
 [[corpus]]
 name = "excluded"
-paths = ["{}"]
+paths = [{}]
 globs = ["**/*.md"]
 exclude = ["private/**"]
 [[corpus]]
 name = "multi"
-paths = ["{}", "{}"]
+paths = [{}, {}]
 globs = ["**/*.md"]
 [storage]
-ground_dir = "{}"
+ground_dir = {}
 [embeddings]
 enabled = false
 "#,
-        first.display(),
-        first.display(),
-        second.display(),
-        tmp.path().join("ground").display()
+        toml::Value::String(first.display().to_string()),
+        toml::Value::String(first.display().to_string()),
+        toml::Value::String(second.display().to_string()),
+        toml::Value::String(tmp.path().join("ground").display().to_string()),
     ))
     .expect("config");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -6776,17 +6839,17 @@ async fn daemon_add_markdown_deep_page_reindexes_ancestors_in_one_commit() {
         r#"
 [[repository]]
 name = "myrepo"
-path = "{r}"
+path = {r}
 
 [storage]
-ground_dir = "{g}"
+ground_dir = {g}
 
 [embeddings]
 enabled = false
 model = "BAAI/bge-small-en-v1.5"
 "#,
-        r = repo.display(),
-        g = ground.display(),
+        r = toml::Value::String(repo.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
     );
     let cfg: Config = toml::from_str(&toml).expect("cfg parses");
     let harness = DaemonHarness::spawn(cfg).await;
@@ -6861,8 +6924,6 @@ model = "BAAI/bge-small-en-v1.5"
 
 #[tokio::test]
 async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_content() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -6875,7 +6936,7 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
     kill_migration_boot(&ground, "file_map").await;
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
     let mut cfg = interrupted_boot_config(&ground, &first, &tmp.path().join("later"));
     cfg.corpora.truncate(1);
     cfg.daemon.maintenance_interval_secs = 0;
@@ -6892,7 +6953,7 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
     assert_eq!(interrupted.count_rows().await.expect("content rows"), 1);
     let mapped = interrupted.list_files(&key).await.expect("file mapping");
     assert_eq!(mapped.len(), 1);
-    assert!(mapped[0].file_ref.ends_with("/first.md"));
+    assert!(Path::new(&mapped[0].file_ref).ends_with("first.md"));
     assert!(
         interrupted
             .retrieve_signals(&key, "first-unique-needle", 10)
@@ -6927,25 +6988,18 @@ async fn interrupted_boot_after_file_map_restores_ranked_search_without_new_cont
         .first()
         .expect("FTS hit after unchanged recovery");
     let hit = signals.hits.get(chunk_id).expect("mapped Markdown hit");
-    assert!(hit.file_ref.ends_with("/first.md"));
+    assert!(Path::new(&hit.file_ref).ends_with("first.md"));
     assert_eq!(
         hit.structure
             .as_ref()
             .and_then(|structure| structure.title.as_deref()),
         Some("First")
     );
-    assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after recovery")
-            .ino(),
-        inode
-    );
+    assert_eq!(file_identity(&backup), identity);
 }
 
 #[tokio::test]
 async fn interrupted_empty_boot_recovers_without_search_indexes() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -6954,7 +7008,7 @@ async fn interrupted_empty_boot_recovers_without_search_indexes() {
     write_stale_meta(&ground, stale);
     kill_migration_boot(&ground, "publication").await;
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
-    let inode = std::fs::metadata(&backup).expect("published backup").ino();
+    let identity = file_identity(&backup);
 
     let mut cfg = cfg_with_corpus(&ground, &first);
     cfg.daemon.maintenance_interval_secs = 0;
@@ -6973,13 +7027,11 @@ async fn interrupted_empty_boot_recovers_without_search_indexes() {
             .is_empty()
     );
     assert!(!ground.join(".migration-rebuild").exists());
-    assert_eq!(std::fs::metadata(&backup).expect("backup").ino(), inode);
+    assert_eq!(file_identity(&backup), identity);
 }
 
 #[tokio::test]
 async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
-    use std::os::unix::fs::MetadataExt;
-
     let tmp = tempfile::tempdir().expect("private migration fixture");
     let ground = tmp.path().join("ground");
     let first = tmp.path().join("first");
@@ -6992,11 +7044,9 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
 
     let backup = ground.with_file_name(format!("ground.bak-v{stale}"));
     let aged = std::time::SystemTime::now() - Duration::from_secs(60 * 86_400);
-    std::fs::File::open(&backup)
-        .expect("backup for age test")
-        .set_modified(aged)
-        .expect("age backup before failed recovery");
+    set_directory_modified(&backup, aged).expect("age backup before failed recovery");
     let backup_metadata = std::fs::metadata(&backup).expect("published backup");
+    let identity = file_identity(&backup);
     let pending = ground.join(".migration-rebuild");
     let receipt = std::fs::read(&pending).expect("pending receipt");
     let collision = ground.join("chunks.lance/_indices");
@@ -7016,15 +7066,13 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
     );
     assert_eq!(std::fs::read(&pending).expect("pending receipt"), receipt);
     let retained = std::fs::metadata(&backup).expect("retained backup");
-    assert_eq!(retained.ino(), backup_metadata.ino());
+    assert_eq!(file_identity(&backup), identity);
     assert_eq!(
         retained.modified().expect("retained age"),
         backup_metadata.modified().expect("initial age")
     );
     assert_eq!(read_schema_version(&backup), stale);
-    std::fs::File::open(&backup)
-        .expect("backup for completed recovery")
-        .set_modified(std::time::SystemTime::now())
+    set_directory_modified(&backup, std::time::SystemTime::now())
         .expect("renew backup age before retry");
 
     let state = DaemonState::open(cfg, None)
@@ -7037,10 +7085,5 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
         .await
         .expect("ranked retrieval after retry");
     assert!(!signals.fts.is_empty(), "retry must restore FTS");
-    assert_eq!(
-        std::fs::metadata(&backup)
-            .expect("backup after retry")
-            .ino(),
-        backup_metadata.ino()
-    );
+    assert_eq!(file_identity(&backup), identity);
 }

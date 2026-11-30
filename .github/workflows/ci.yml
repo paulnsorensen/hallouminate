@@ -10,13 +10,85 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  npm-installer:
+    name: npm installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - run: npm test --prefix npm
+
+  windows:
+    name: Windows MSVC verification
+    runs-on: windows-2022
+    # A run with no build cache takes about 60 minutes: `just verify` builds
+    # with one Cargo job. A job that is cancelled at the limit saves no cache,
+    # so each later run would be cold too.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+      - name: Install protoc
+        # From GitHub releases, like the other jobs. lancedb needs it.
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install ripgrep
+        # The Chocolatey feed can time out and still exit 0 with nothing
+        # installed. Retry until `rg` is on PATH.
+        shell: pwsh
+        run: |
+          foreach ($attempt in 1..5) {
+            choco install ripgrep --yes --no-progress
+            if (Get-Command rg -ErrorAction SilentlyContinue) {
+              rg --version
+              exit 0
+            }
+            Write-Output "ripgrep install failed (attempt $attempt/5) - retrying in 20s"
+            Start-Sleep -Seconds 20
+          }
+          Write-Output "::error::could not install ripgrep after 5 attempts"
+          exit 1
+      - name: Install Rust components
+        run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Warm tokenizer cache
+        # Fetch the tokenizer once, serially, with backoff. The test step then
+        # runs offline, so its parallel test threads make no huggingface.co
+        # calls (the HTTP 429 failure that reddened the ubuntu leg).
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if just verify cargo run --locked -p hallouminate --quiet -- config download --config tests/bdd/tokenizer.toml; then
+              exit 0
+            fi
+            echo "tokenizer warm attempt ${attempt} failed; retrying after backoff"
+            sleep $(( attempt * 20 ))
+          done
+          echo "::error::could not warm the tokenizer cache after 5 attempts"
+          exit 1
+      - name: Verify native Windows build and tests
+        # Offline is safe: every model-downloading test is #[ignore]-gated.
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: just verify
+
   verification-lease:
     name: verification lease (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
@@ -86,29 +158,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  # Compile and lint the Windows daemon code. Its tests need the Windows test
-  # fixture fixes that arrive with the full Windows verification job.
-  windows-daemon:
-    name: windows daemon (clippy)
-    runs-on: windows-2022
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install protoc
-        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install Rust toolchain
-        run: rustup show && rustup component add clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Clippy
-        run: cargo clippy --locked -p hallouminate-daemon --all-targets -- -D warnings
-
   build-test-matrix:
     name: build & test (${{ matrix.os }})
-    # Ubuntu and macOS legs; the Windows daemon transport has its own job.
+    # Windows runs the native verification gate in the separate windows job.
     needs: setup
     strategy:
       fail-fast: false

@@ -2,6 +2,7 @@
 //! daemon-only size cap) and the `daemon_op` rows of a served daemon.
 
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,12 +15,12 @@ use hallouminate_daemon::oplog::{
     Client, ClientCallFields, DaemonOpFields, Millis, OpLog, OperationRecord, Outcome, Reason,
     RecordKind, RequestId, SCHEMA_VERSION, Stages,
 };
+use hallouminate_daemon::transport::LocalStream;
 use hallouminate_daemon::{
     AddMarkdownRequest, DaemonRequest, DaemonRequestPayload, DaemonResponse, ErrorKind,
     GroundRequest, connect_at,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::common::daemon::{DaemonHarness, read_segment_rows, segment_paths};
 use crate::common::oplog_support::{Fixture, docs_config, fixture_for, fixture_with, toml_path};
@@ -94,6 +95,7 @@ fn current_segment(dir: &Path, before: NaiveDate, after: NaiveDate) -> PathBuf {
     panic!("no segment for {before} or {after} in {dir:?}");
 }
 
+#[cfg(unix)]
 fn command_under_umask(mask: &str, program: &str) -> Command {
     let mut command = Command::new("/bin/sh");
     command.args([
@@ -106,6 +108,7 @@ fn command_under_umask(mask: &str, program: &str) -> Command {
     command
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path)
         .expect("file metadata")
@@ -114,6 +117,7 @@ fn mode(path: &Path) -> u32 {
         & 0o777
 }
 
+#[cfg(unix)]
 fn traversable_log_dir(root: &Path) -> PathBuf {
     let dir = root.join("state").join(BUILD_CHANNEL.app_dir());
     let status = command_under_umask("022", "/bin/mkdir")
@@ -126,8 +130,25 @@ fn traversable_log_dir(root: &Path) -> PathBuf {
     dir
 }
 
+#[cfg(windows)]
+fn traversable_log_dir(root: &Path) -> PathBuf {
+    let dir = root.join("state").join(BUILD_CHANNEL.app_dir());
+    std::fs::create_dir_all(&dir).expect("create log directory");
+    dir
+}
+
+#[cfg(unix)]
+fn cli_command(mask: &str) -> Command {
+    command_under_umask(mask, env!("CARGO_BIN_EXE_hallouminate"))
+}
+
+#[cfg(windows)]
+fn cli_command(_mask: &str) -> Command {
+    Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+}
+
 fn log_cli_status(root: &Path, mask: &str) {
-    let output = command_under_umask(mask, env!("CARGO_BIN_EXE_hallouminate"))
+    let output = cli_command(mask)
         .args(["daemon", "status"])
         .current_dir(root)
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -205,6 +226,7 @@ fn operation_rows_never_reach_the_process_log() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn new_operation_log_mode_respects_umask() {
     for (mask, expected_mode) in [("022", 0o600), ("222", 0o400)] {
@@ -235,14 +257,35 @@ fn seed_writable_segments(dir: &Path) -> [PathBuf; 2] {
         dir.join(segment_name(tomorrow)),
     ];
     for path in &segments {
-        File::create(path)
-            .expect("create writable segment")
-            .set_permissions(PermissionsExt::from_mode(0o640))
-            .expect("set segment mode");
+        create_writable_segment(path);
     }
     segments
 }
 
+#[cfg(unix)]
+fn create_writable_segment(path: &Path) {
+    File::create(path)
+        .expect("create writable segment")
+        .set_permissions(PermissionsExt::from_mode(0o640))
+        .expect("set segment mode");
+}
+
+#[cfg(windows)]
+fn create_writable_segment(path: &Path) {
+    File::create(path).expect("create writable segment");
+}
+
+#[cfg(unix)]
+fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(unix)]
 #[test]
 fn operation_lock_reopens_after_restrictive_umask() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -281,6 +324,7 @@ fn operation_lock_reopens_after_restrictive_umask() {
     assert_eq!(mode(&dir), 0o755);
 }
 
+#[cfg(unix)]
 #[test]
 fn operation_lock_preserves_existing_inode_and_mode() {
     for permissions in [0o400, 0o000] {
@@ -332,7 +376,7 @@ fn operation_lock_does_not_replace_dangling_symlink() {
     seed_writable_segments(&dir);
     let lock = dir.join("operations.lock");
     let target = dir.join("absent");
-    std::os::unix::fs::symlink(&target, &lock).expect("create dangling lock symlink");
+    symlink_file(&target, &lock).expect("create dangling lock symlink");
 
     log_cli_status(root.path(), "022");
 
@@ -347,6 +391,7 @@ fn operation_lock_does_not_replace_dangling_symlink() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn operation_lock_allows_concurrent_first_users_under_restrictive_umask() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -379,6 +424,7 @@ fn operation_lock_allows_concurrent_first_users_under_restrictive_umask() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn append_preserves_existing_operation_log_mode() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -615,7 +661,7 @@ async fn rows_with_op(harness: &DaemonHarness, op: &str, count: usize) -> Vec<Op
 }
 
 async fn send_raw_line(harness: &DaemonHarness, line: &[u8]) -> DaemonResponse {
-    let mut stream = UnixStream::connect(harness.socket())
+    let mut stream = LocalStream::connect(harness.socket())
         .await
         .expect("connect");
     let mut written = 0;
@@ -898,8 +944,13 @@ async fn row_values_are_well_formed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warnings_are_counted_and_coded() {
+    // `"` cannot be part of a Windows path.
+    #[cfg(unix)]
+    let prefix = "oplog-\"quoted\"-";
+    #[cfg(windows)]
+    let prefix = "oplog-'quoted'-";
     let tmp = tempfile::Builder::new()
-        .prefix("oplog-\"quoted\"-")
+        .prefix(prefix)
         .tempdir()
         .expect("quoted tempdir");
     let Fixture {
@@ -1059,6 +1110,7 @@ async fn rows_written_when_operations_key_absent() {
     assert_eq!(harness.row_for(id.as_str()).await.op, "ping");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_request_unauthorized_peer() {
     let Fixture {
@@ -1175,7 +1227,7 @@ async fn client_disconnect_keeps_operation_outcome() {
     let mut line = serde_json::to_vec(&request).expect("serialize");
     line.push(b'\n');
     let dispatched = harness.state().dispatched_requests_for_tests();
-    let mut stream = UnixStream::connect(harness.socket())
+    let mut stream = LocalStream::connect(harness.socket())
         .await
         .expect("connect");
     stream.write_all(&line).await.expect("send request");
@@ -1190,6 +1242,25 @@ async fn client_disconnect_keeps_operation_outcome() {
     assert!(value_for(&values, id.as_str()).get("reason").is_none());
 }
 
+#[cfg(unix)]
+async fn close_without_request(mut stream: LocalStream) {
+    use tokio::io::AsyncReadExt;
+    stream.shutdown().await.expect("send EOF");
+    let mut byte = [0];
+    let count = tokio::time::timeout(IN_FLIGHT_WAIT, stream.read(&mut byte))
+        .await
+        .expect("daemon closes the empty connection")
+        .expect("read from the daemon");
+    assert_eq!(count, 0, "daemon must not reply to an empty connection");
+}
+
+// A named-pipe client cannot half-close, so it cannot read the daemon's EOF.
+// Dropping the client still ends the connection without a request.
+#[cfg(windows)]
+async fn close_without_request(stream: LocalStream) {
+    drop(stream);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_without_request_writes_no_row() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1197,17 +1268,10 @@ async fn connection_without_request_writes_no_row() {
     let state = tmp.path().join("state");
     let log = OpLog::in_dir(&state, &cfg.logging);
     let harness = DaemonHarness::spawn_with_oplog_writer(cfg, log).await;
-    let mut stream = UnixStream::connect(harness.socket())
+    let stream = LocalStream::connect(harness.socket())
         .await
         .expect("connect");
-    stream.shutdown().await.expect("send EOF");
-
-    let mut byte = [0];
-    let count = tokio::time::timeout(IN_FLIGHT_WAIT, stream.read(&mut byte))
-        .await
-        .expect("daemon closes the empty connection")
-        .expect("read from the daemon");
-    assert_eq!(count, 0, "daemon must not reply to an empty connection");
+    close_without_request(stream).await;
     harness.shutdown().await.expect("drain connection handlers");
 
     let rows = read_segment_rows(&state);
