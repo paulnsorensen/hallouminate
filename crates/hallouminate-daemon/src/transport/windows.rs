@@ -37,7 +37,14 @@ fn pipe_name_for_nonce(nonce: &str) -> String {
 /// create the pipe first. A missing or incomplete marker reports `NotFound`.
 pub(crate) fn pipe_name(path: &Path) -> io::Result<String> {
     let nonce = std::fs::read_to_string(path)?;
-    if nonce.len() != NONCE_HEX_LEN || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let mut all_hex = true;
+    for byte in nonce.bytes() {
+        if !byte.is_ascii_hexdigit() {
+            all_hex = false;
+            break;
+        }
+    }
+    if nonce.len() != NONCE_HEX_LEN || !all_hex {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "daemon endpoint marker is not ready",
