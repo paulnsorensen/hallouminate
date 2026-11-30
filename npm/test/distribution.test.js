@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { test } = require("node:test");
 const { artifactFor, PLATFORM_MAP } = require("../platform");
 const { installArchive } = require("../extract");
@@ -82,28 +82,39 @@ test("launcher preserves arguments and child exit status", () => {
 });
 
 // Preload that replaces https.get so install.js runs as a real entrypoint
-// against a local archive and checksum instead of GitHub.
+// against a local archive and checksum instead of GitHub. FAKE_SCRIPT is JSON:
+// `sha` and `archive` list the responses to give, in request order, for the
+// checksum and archive URLs. A response is `{ status, location? }`. A request
+// past the list gets the served file with status 200. FAKE_PLATFORM overrides
+// process.platform.
 const FAKE_HTTPS = `
 const https = require("node:https");
 const { EventEmitter } = require("node:events");
 const { Readable } = require("node:stream");
 const fs = require("node:fs");
+if (process.env.FAKE_PLATFORM) {
+  Object.defineProperty(process, "platform", { value: process.env.FAKE_PLATFORM });
+}
+const script = JSON.parse(process.env.FAKE_SCRIPT);
+const seen = { sha: 0, archive: 0 };
 https.get = (url, _options, callback) => {
   const req = new EventEmitter();
   req.setTimeout = () => {};
   req.destroy = () => {};
-  const file = url.endsWith(".sha256") ? process.env.FAKE_SHA_FILE : process.env.FAKE_ARCHIVE_FILE;
+  const kind = url.endsWith(".sha256") ? "sha" : "archive";
+  const scripted = (script[kind] || [])[seen[kind]++];
+  const file = kind === "sha" ? process.env.FAKE_SHA_FILE : process.env.FAKE_ARCHIVE_FILE;
   setImmediate(() => {
-    const res = Readable.from([fs.readFileSync(file)]);
-    res.statusCode = 200;
-    res.headers = {};
+    const res = Readable.from([scripted ? Buffer.alloc(0) : fs.readFileSync(file)]);
+    res.statusCode = scripted ? scripted.status : 200;
+    res.headers = scripted && scripted.location ? { location: scripted.location } : {};
     callback(res);
   });
   return req;
 };
 `;
 
-function runInstaller(root, archiveBuffer, checksum) {
+function runInstaller(root, archiveBuffer, checksum, fake = {}) {
   const artifact = artifactFor(process.platform, process.arch);
   const pkg = path.join(root, "pkg");
   fs.mkdirSync(pkg);
@@ -119,7 +130,13 @@ function runInstaller(root, archiveBuffer, checksum) {
   const result = spawnSync(process.execPath, ["-r", preload, path.join(pkg, "install.js")], {
     encoding: "utf8",
     windowsHide: true,
-    env: { ...process.env, FAKE_ARCHIVE_FILE: archiveFile, FAKE_SHA_FILE: shaFile },
+    env: {
+      ...process.env,
+      FAKE_ARCHIVE_FILE: archiveFile,
+      FAKE_SHA_FILE: shaFile,
+      FAKE_SCRIPT: JSON.stringify({ sha: fake.sha, archive: fake.archive }),
+      FAKE_PLATFORM: fake.platform ?? "",
+    },
   });
   assert.ifError(result.error);
   return { result, binary: path.join(pkg, "bin", artifact.binary) };
@@ -165,6 +182,69 @@ test("installer entrypoint exits non-zero when extraction fails", () => {
   }
 });
 
+function installerFails(fake, checksum, expected) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-installer-"));
+  try {
+    const artifact = artifactFor(process.platform, process.arch);
+    const buffer = fs.readFileSync(makeArchive(root, artifact));
+    const { result, binary } = runInstaller(root, buffer, checksum ?? sha256(buffer), fake);
+    assert.equal(result.status, 1, result.stderr);
+    for (const message of expected) assert.match(result.stderr, message);
+    assert.equal(fs.existsSync(binary), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const redirects = (count, location) =>
+  Array.from({ length: count }, (_, hop) => ({ status: 302, location: location(hop) }));
+
+test("installer entrypoint refuses an HTTP redirect target", () => {
+  installerFails({ sha: redirects(1, () => "http://example.test/checksum.sha256") }, undefined, [
+    /refusing non-HTTPS download URL: http:\/\/example\.test\/checksum\.sha256/,
+    /Install manually/,
+  ]);
+});
+
+test("installer entrypoint stops after more than five redirects", () => {
+  const hop = (index) => `https://example.test/hop${index}.sha256`;
+  installerFails({ sha: redirects(6, hop) }, undefined, [/too many redirects fetching https:\/\/example\.test\/hop4\.sha256/, /Install manually/]);
+});
+
+test("installer entrypoint follows exactly five redirects", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-installer-"));
+  try {
+    const artifact = artifactFor(process.platform, process.arch);
+    const buffer = fs.readFileSync(makeArchive(root, artifact));
+    const sha = redirects(5, (index) => `https://example.test/hop${index}.sha256`);
+    const { result, binary } = runInstaller(root, buffer, sha256(buffer), { sha });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(binary, "utf8"), "executable fixture");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installer entrypoint exits non-zero on a non-200 response", () => {
+  installerFails({ archive: [{ status: 404 }] }, undefined, [
+    /download failed \(HTTP 404\)/,
+    /URL: https:\/\/github\.com\/.*\.(tar\.xz|zip)$/m,
+    /Install manually/,
+  ]);
+});
+
+test("installer entrypoint rejects a malformed checksum file", () => {
+  installerFails({}, "not-a-sha256", [/malformed checksum file at https:\/\/.*\.sha256/, /Install manually/]);
+});
+
+test("installer entrypoint exits non-zero on an unsupported platform", () => {
+  installerFails({ platform: "plan9" }, undefined, [
+    /unsupported platform plan9-/,
+    /Supported: /,
+    /Install manually/,
+  ]);
+});
+
 test("launcher re-raises the signal that terminated the child", { skip: process.platform === "win32" }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-launcher-"));
   try {
@@ -179,6 +259,51 @@ test("launcher re-raises the signal that terminated the child", { skip: process.
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Spawn run.js with a child that traps SIGTERM, send SIGTERM to the launcher,
+// and report what the child saw. `platform` is forced with a preload.
+function signalChild(platform) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-launcher-"));
+  const binary = platform === "win32" ? "hallouminate.exe" : "hallouminate";
+  fs.mkdirSync(path.join(root, "bin"));
+  fs.copyFileSync(process.execPath, path.join(root, "bin", binary));
+  fs.chmodSync(path.join(root, "bin", binary), 0o755);
+  fs.copyFileSync(path.join(__dirname, "../run.js"), path.join(root, "run.js"));
+  const preload = path.join(root, "force-platform.js");
+  fs.writeFileSync(preload, `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });`);
+  const childScript = [
+    "process.on('SIGTERM', () => { console.log('child-got-sigterm'); process.exit(42); });",
+    "console.log('child-ready');",
+    "setTimeout(() => process.exit(7), 1500);",
+  ].join("\n");
+  return new Promise((resolve, reject) => {
+    const launcher = spawn(process.execPath, ["-r", preload, path.join(root, "run.js"), "-e", childScript], { windowsHide: true });
+    let stdout = "";
+    let signalled = false;
+    launcher.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      if (!signalled && stdout.includes("child-ready")) {
+        signalled = true;
+        launcher.kill("SIGTERM");
+      }
+    });
+    launcher.on("error", reject);
+    launcher.on("close", (status, signal) => resolve({ status, signal, stdout }));
+  }).finally(() => fs.rmSync(root, { recursive: true, force: true }));
+}
+
+test("launcher forwards SIGTERM to the child off Windows", { skip: process.platform === "win32" }, async () => {
+  const outcome = await signalChild("linux");
+  assert.match(outcome.stdout, /child-got-sigterm/);
+  assert.equal(outcome.status, 42);
+});
+
+test("launcher installs no signal forwarding on win32", { skip: process.platform === "win32" }, async () => {
+  const outcome = await signalChild("win32");
+  assert.doesNotMatch(outcome.stdout, /child-got-sigterm/);
+  assert.equal(outcome.signal, null);
+  assert.equal(outcome.status, 7);
 });
 
 test("AC-13 package version and release runners", () => {
