@@ -311,6 +311,7 @@ where
 mod tests {
     use super::super::ipc::{DebtLevel, TripState, WatcherCounters};
     use super::super::oplog::{Client, OpLog, OperationRecord, RecordKind};
+    #[cfg(unix)]
     use super::super::server::{InstanceLock, acquire_single_instance};
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
