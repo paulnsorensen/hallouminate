@@ -53,7 +53,12 @@ impl Drop for LocalAllocation {
 
 /// Encodes `text` as a null-terminated UTF-16 buffer for a Win32 `PCWSTR` argument.
 fn to_wide_null(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain(std::iter::once(0)).collect()
+    let mut wide = Vec::new();
+    for unit in text.encode_wide() {
+        wide.push(unit);
+    }
+    wide.push(0);
+    wide
 }
 
 /// Counts the UTF-16 units before the first null in `text`.

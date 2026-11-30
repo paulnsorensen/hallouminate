@@ -704,17 +704,16 @@ impl WatchRegistry {
             source,
             corpus_key: corpus_key(&corpus, &roots),
         };
-        let obsolete: Vec<RegistrationId> = guard
-            .regs
-            .iter()
-            .filter(|(existing, reg)| {
-                existing.source == id.source
-                    && existing.corpus_key.name == id.corpus_key.name
-                    && existing.corpus_key != id.corpus_key
-                    && !reg.retirement_due
-            })
-            .map(|(existing, _)| existing.clone())
-            .collect();
+        let mut obsolete: Vec<RegistrationId> = Vec::new();
+        for (existing, reg) in &guard.regs {
+            if existing.source == id.source
+                && existing.corpus_key.name == id.corpus_key.name
+                && existing.corpus_key != id.corpus_key
+                && !reg.retirement_due
+            {
+                obsolete.push(existing.clone());
+            }
+        }
         let unchanged = guard.regs.get(&id).is_some_and(|existing| {
             !existing.retirement_due && registration_equivalent(existing, &corpus, &cfg, &roots)
         });
@@ -733,24 +732,26 @@ impl WatchRegistry {
             ConfigSource::RepoLayer(_) => false,
         };
         if !is_baseline {
-            let runtime_count = guard
-                .regs
-                .keys()
-                .filter(|existing| {
-                    let existing_is_baseline = match &existing.source {
-                        ConfigSource::Baseline => true,
-                        ConfigSource::RepoLayer(_) => false,
-                    };
-                    !existing_is_baseline
-                })
-                .count();
-            let replaces_runtime = guard.regs.contains_key(&id)
-                || obsolete
-                    .iter()
-                    .any(|existing| matches!(existing.source, ConfigSource::RepoLayer(_)))
-                || guard.detached.iter().any(|detached| {
-                    detached._ticket.is_some() && detached_matches(detached, &id, &cfg, &roots)
-                });
+            let mut runtime_count = 0;
+            for existing in guard.regs.keys() {
+                match &existing.source {
+                    ConfigSource::Baseline => {}
+                    ConfigSource::RepoLayer(_) => runtime_count += 1,
+                }
+            }
+            let mut replaces_runtime = guard.regs.contains_key(&id);
+            for existing in &obsolete {
+                match &existing.source {
+                    ConfigSource::Baseline => {}
+                    ConfigSource::RepoLayer(_) => replaces_runtime = true,
+                }
+            }
+            for detached in &guard.detached {
+                if detached._ticket.is_some() && detached_matches(detached, &id, &cfg, &roots) {
+                    replaces_runtime = true;
+                    break;
+                }
+            }
             if runtime_count + self.retired_runtime.load(Ordering::SeqCst)
                 >= MAX_RUNTIME_REGISTRATIONS
                 && !replaces_runtime
@@ -825,12 +826,16 @@ impl WatchRegistry {
         let guard = self.lock();
         let mut roots = roots.to_vec();
         stabilize_unresolved_roots(&guard, corpus, &mut roots);
-        guard.regs.iter().any(|(id, existing)| {
-            id.source == *source
+        for (id, existing) in &guard.regs {
+            if id.source == *source
                 && id.corpus_key.name == corpus.name
                 && !existing.retirement_due
                 && registration_equivalent(existing, corpus, cfg, &roots)
-        })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Wakes the pump so it reconciles promptly instead of waiting for its
@@ -862,19 +867,19 @@ impl WatchRegistry {
     {
         let snapshot: Vec<(RegistrationId, CorpusConfig, Vec<WatchRoot>, Arc<()>)> = {
             let guard = self.lock();
-            guard
-                .regs
-                .iter()
-                .filter(|(_, registration)| !registration.retirement_due)
-                .map(|(id, registration)| {
-                    (
-                        id.clone(),
-                        registration.corpus.clone(),
-                        registration.roots.clone(),
-                        Arc::clone(&registration.binding),
-                    )
-                })
-                .collect()
+            let mut snapshot = Vec::new();
+            for (id, registration) in &guard.regs {
+                if registration.retirement_due {
+                    continue;
+                }
+                snapshot.push((
+                    id.clone(),
+                    registration.corpus.clone(),
+                    registration.roots.clone(),
+                    Arc::clone(&registration.binding),
+                ));
+            }
+            snapshot
         };
         let mut built = Vec::new();
         for (id, corpus, previous, binding) in snapshot {
@@ -975,24 +980,36 @@ impl WatchRegistry {
     /// cloning every registration's roots (unlike `snapshot_roots`, which
     /// materializes and sorts the whole flattened root list).
     pub(crate) fn registrations_for_root(&self, root: &WatchRoot) -> Vec<RegistrationId> {
-        self.lock()
-            .regs
-            .iter()
-            .filter(|(_, reg)| !reg.retirement_due && reg.roots.iter().any(|owned| owned == root))
-            .map(|(id, _)| id.clone())
-            .collect()
+        let guard = self.lock();
+        let mut ids = Vec::new();
+        for (id, reg) in &guard.regs {
+            if reg.retirement_due {
+                continue;
+            }
+            for owned in &reg.roots {
+                if owned == root {
+                    ids.push(id.clone());
+                    break;
+                }
+            }
+        }
+        ids
     }
 
     /// Every root across every registration, flattened, paired with the
     /// registration that owns it.
     pub(crate) fn snapshot_roots(&self) -> Vec<(RegistrationId, WatchRoot)> {
-        let mut roots: Vec<_> = self
-            .lock()
-            .regs
-            .iter()
-            .filter(|(_, reg)| !reg.retirement_due)
-            .flat_map(|(id, reg)| reg.roots.iter().map(move |root| (id.clone(), root.clone())))
-            .collect();
+        let guard = self.lock();
+        let mut roots = Vec::new();
+        for (id, reg) in &guard.regs {
+            if reg.retirement_due {
+                continue;
+            }
+            for root in &reg.roots {
+                roots.push((id.clone(), root.clone()));
+            }
+        }
+        drop(guard);
         roots.sort_by(|(left, _), (right, _)| {
             left.corpus_key
                 .name
@@ -1036,15 +1053,20 @@ impl WatchRegistry {
                 return Err(message);
             }
         }
-        let candidate_ids: HashSet<_> = candidates.iter().map(|(id, ..)| id.clone()).collect();
+        let mut candidate_ids: HashSet<RegistrationId> = HashSet::new();
+        for (id, ..) in &candidates {
+            candidate_ids.insert(id.clone());
+        }
         let over_limit = match &source {
             ConfigSource::Baseline => false,
             ConfigSource::RepoLayer(_) => {
-                let live = guard
-                    .regs
-                    .keys()
-                    .filter(|id| matches!(id.source, ConfigSource::RepoLayer(_)))
-                    .count();
+                let mut live = 0;
+                for id in guard.regs.keys() {
+                    match &id.source {
+                        ConfigSource::Baseline => {}
+                        ConfigSource::RepoLayer(_) => live += 1,
+                    }
+                }
                 let mut added = 0;
                 let mut reusable = HashSet::new();
                 let mut seen = HashSet::new();
@@ -1067,12 +1089,12 @@ impl WatchRegistry {
                     > MAX_RUNTIME_REGISTRATIONS
             }
         };
-        let removed: HashSet<_> = guard
-            .regs
-            .keys()
-            .filter(|id| id.source == source && !candidate_ids.contains(*id))
-            .cloned()
-            .collect();
+        let mut removed: HashSet<RegistrationId> = HashSet::new();
+        for id in guard.regs.keys() {
+            if id.source == source && !candidate_ids.contains(id) {
+                removed.insert(id.clone());
+            }
+        }
         let mut retired = Vec::new();
         if over_limit {
             let mut pending = self
@@ -1109,13 +1131,17 @@ impl WatchRegistry {
             }
         }
         for (id, corpus, roots) in candidates {
-            if over_limit
-                && !guard.regs.contains_key(&id)
-                && !guard.detached.iter().any(|detached| {
-                    detached._ticket.is_some() && detached_matches(detached, &id, &cfg, &roots)
-                })
-            {
-                continue;
+            if over_limit && !guard.regs.contains_key(&id) {
+                let mut reclaimable = false;
+                for detached in &guard.detached {
+                    if detached._ticket.is_some() && detached_matches(detached, &id, &cfg, &roots) {
+                        reclaimable = true;
+                        break;
+                    }
+                }
+                if !reclaimable {
+                    continue;
+                }
             }
             if guard
                 .regs
@@ -1183,8 +1209,10 @@ impl WatchRegistry {
 
     pub(crate) fn repo_layer_sources(&self) -> Vec<PathBuf> {
         let guard = self.lock();
-        let mut paths: std::collections::BTreeSet<PathBuf> =
-            guard.retry_sources.iter().cloned().collect();
+        let mut paths = std::collections::BTreeSet::new();
+        for path in &guard.retry_sources {
+            paths.insert(path.clone());
+        }
         for id in guard.regs.keys() {
             if let ConfigSource::RepoLayer(path) = &id.source {
                 paths.insert(path.clone());
@@ -1840,12 +1868,12 @@ impl WatchRegistry {
     /// on a pass that is already pending or running.
     pub(crate) fn mark_reconcile_due_all(&self) {
         let mut guard = self.lock();
-        let ids: Vec<RegistrationId> = guard
-            .regs
-            .iter()
-            .filter(|(_, reg)| !reg.retirement_due)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let mut ids: Vec<RegistrationId> = Vec::new();
+        for (id, reg) in &guard.regs {
+            if !reg.retirement_due {
+                ids.push(id.clone());
+            }
+        }
         for id in ids {
             if let Some(reg) = guard.regs.get_mut(&id) {
                 reg.retry_on_tick = false;
@@ -1865,9 +1893,11 @@ impl WatchRegistry {
         let Some(reg) = guard.regs.get_mut(id) else {
             return;
         };
-        if !reg.retirement_due
-            && matches!(reg.catch_up, CatchUpState::NotStarted | CatchUpState::Done)
-        {
+        let catch_up_idle = match reg.catch_up {
+            CatchUpState::NotStarted | CatchUpState::Done => true,
+            CatchUpState::Queued | CatchUpState::InFlight => false,
+        };
+        if !reg.retirement_due && catch_up_idle {
             reg.catch_up = CatchUpState::Queued;
             guard.queue.push_back(id.clone());
         }
