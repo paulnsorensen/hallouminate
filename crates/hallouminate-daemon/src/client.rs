@@ -796,7 +796,16 @@ mod tests {
         let exe = exe.display().to_string();
         assert!(rpc.message.contains(&socket), "{}", rpc.message);
         assert!(rpc.message.contains(&exe), "{}", rpc.message);
-        assert!(rpc.message.contains("os error 2"), "{}", rpc.message);
+        // The OS error number differs by platform: 2 on Unix, 3 on Windows
+        // when the parent directory is also missing. The hint proves that the
+        // error kind is `NotFound` on each platform.
+        assert!(
+            rpc.message
+                .contains("an upgrade may have replaced this binary"),
+            "{}",
+            rpc.message
+        );
+        assert!(rpc.message.contains("os error"), "{}", rpc.message);
     }
 
     async fn hangup_client() -> (tempfile::TempDir, DaemonClient) {
