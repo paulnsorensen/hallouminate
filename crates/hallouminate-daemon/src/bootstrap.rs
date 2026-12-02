@@ -18,6 +18,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 use super::transport::LocalStream;
 
 use super::client::{connect_at, daemon_busy};
@@ -84,26 +86,9 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
     // config errors) and is the fallback diagnostic when the daemon
     // refuses to come up.
     let log_path = hallouminate_config::xdg::state_dir().join("daemon-bootstrap.log");
-    if let Some(dir) = log_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    truncate_log_if_oversized(&log_path, MAX_BOOTSTRAP_LOG_BYTES)?;
-    let log = open_bootstrap_capture(&log_path)?;
-    let log_err = log.try_clone()?;
-
-    let exe = std::env::current_exe()?;
-    let mut command = Command::new(&exe);
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    command.spawn()?;
-
+    let exe =
+        std::env::current_exe().context("cannot resolve the running hallouminate executable")?;
+    spawn_detached_daemon(&exe, &log_path)?;
     let started = std::time::Instant::now();
     let socket_for_connect = socket.to_path_buf();
     wait_for_daemon_socket(
@@ -130,6 +115,50 @@ async fn probe_running_daemon(socket: &Path) -> Option<(SkewVerdict, Option<Stri
     }
     drop(error);
     None
+}
+
+/// Starts `exe daemon` as a detached process whose stdout and stderr append
+/// to `log_path`.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be prepared or the process cannot
+/// start.
+pub(super) fn spawn_detached_daemon(exe: &Path, log_path: &Path) -> anyhow::Result<()> {
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create bootstrap log directory {}", dir.display()))?;
+    }
+    truncate_log_if_oversized(log_path, MAX_BOOTSTRAP_LOG_BYTES)
+        .with_context(|| format!("cannot truncate bootstrap log {}", log_path.display()))?;
+    let log = open_bootstrap_capture(log_path)
+        .with_context(|| format!("cannot open bootstrap log {}", log_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .with_context(|| format!("cannot duplicate bootstrap log {}", log_path.display()))?;
+
+    let mut command = Command::new(exe);
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let Err(error) = command.spawn() else {
+        return Ok(());
+    };
+    let hint = if error.kind() == std::io::ErrorKind::NotFound {
+        "; an upgrade may have replaced this binary, so restart the MCP server"
+    } else {
+        ""
+    };
+    Err(anyhow::Error::new(error).context(format!(
+        "cannot spawn daemon from executable {}{hint}",
+        exe.display()
+    )))
 }
 
 async fn wait_for_daemon_socket<Connect, ConnectFuture, Sleep, SleepFuture, Elapsed>(
