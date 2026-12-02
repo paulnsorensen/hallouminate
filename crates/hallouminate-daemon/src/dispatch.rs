@@ -2832,6 +2832,36 @@ mod tests {
     }
 
     #[test]
+    fn ground_opts_default_caps_are_five_files_and_two_chunks() {
+        let opts = ground_opts(&Config::default(), &ground_request());
+        assert_eq!(opts.top_files, 5);
+        assert_eq!(opts.chunks_per_file, 2);
+    }
+
+    #[test]
+    fn ground_opts_take_file_and_chunk_caps_from_config_when_the_request_omits_them() {
+        let mut cfg = Config::default();
+        cfg.search.top_files_default = 10;
+        cfg.search.chunks_per_file_default = 3;
+        let opts = ground_opts(&cfg, &ground_request());
+        assert_eq!(opts.top_files, 10);
+        assert_eq!(opts.chunks_per_file, 3);
+    }
+
+    #[test]
+    fn explicit_request_caps_override_the_configured_file_and_chunk_caps() {
+        let mut cfg = Config::default();
+        cfg.search.top_files_default = 10;
+        cfg.search.chunks_per_file_default = 3;
+        let mut req = ground_request();
+        req.top_files = Some(7);
+        req.chunks_per_file = Some(1);
+        let opts = ground_opts(&cfg, &req);
+        assert_eq!(opts.top_files, 7);
+        assert_eq!(opts.chunks_per_file, 1);
+    }
+
+    #[test]
     fn derived_corpus_name_emits_canonical_string_for_valid_inputs() {
         let name = derived_corpus_name("tern", RepoCorpusKind::Wiki)
             .expect("valid repo name must succeed");
