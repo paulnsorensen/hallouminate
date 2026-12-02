@@ -44,9 +44,9 @@ use hallouminate_domain::corpus::{
 };
 use hallouminate_domain::ground::warning_codes;
 use hallouminate_domain::ground::{
-    Format, GroundMatch, GroundOpts, IndexedFiles, Inventory, RenderOpts, RootInventory, Warning,
-    assemble_inventory, ground_union_inventoried, list_root_indexes, render, trim_snippets,
-    validate_shape,
+    Format, GroundMatch, GroundOpts, GroundOutput, IndexedFiles, Inventory, RenderOpts,
+    RootInventory, Warning, assemble_inventory, ground_union_inventoried, into_paths,
+    list_root_indexes, render, trim_snippets, validate_shape,
 };
 use hallouminate_domain::indexer::HandlerRegistry;
 use hallouminate_domain::indexer::{
@@ -856,6 +856,10 @@ async fn handle_ground(
 
     // #135: stale-index detection.
     mark_stale(&mut response).await;
+    let mut response = match req.output {
+        GroundOutput::Paths => into_paths(response, priority_corpus.as_deref()),
+        GroundOutput::Hits | GroundOutput::Counts => response,
+    };
 
     // Surface the cross-repo resolution advisories (name-collision shadowing)
     // on the union response so the merge is auditable rather than silent.
@@ -3451,6 +3455,7 @@ mod tests {
             took_ms: 0,
             stats: hallouminate_domain::ground::Stats { hits: 1 },
             docs,
+            files: Vec::new(),
             code: std::collections::BTreeMap::new(),
             warnings: vec![],
         };
@@ -3505,6 +3510,7 @@ mod tests {
             took_ms: 0,
             stats: hallouminate_domain::ground::Stats { hits: 1 },
             docs,
+            files: Vec::new(),
             code: std::collections::BTreeMap::new(),
             warnings: vec![],
         };

@@ -179,6 +179,25 @@ from another corpus do not show coverage of the selected corpus. Complete file
 coverage does not prove freshness or a complete reconciliation. Keep the
 original `cwd` and the selected `corpus` fixed during recovery.
 
+Set `output: "paths"` to use `ground` as a file locator. It works with both
+`match` modes. The response has an empty `docs` object and a `files` array in
+rank order. Each entry holds only `rank` (1-based), the corpus-relative `path`,
+`corpus`, the file `score`, `stale`, and the `heading_path` and `line_range`
+of the best chunk. Empty or absent fields are left out of the JSON. Rank
+follows file score descending, then the wiki for `cwd` first, then path. Paths
+mode honors `top_files` and `limit`. It ignores `chunks_per_file`,
+`snippet_chars`, `footnotes`, and `group_by`, and it adds no
+`phrase-truncated` warning. Other warnings stay in the response. Read the
+files you need with `read_markdown`.
+
+```json
+{"query": "lantern", "took_ms": 12, "stats": {"hits": 14}, "docs": {},
+ "files": [{"rank": 1, "path": "guides/lantern.md", "corpus": "docs",
+            "score": 0.032, "stale": false,
+            "heading_path": ["Lantern guide", "Procedure"], "line_range": [5, 7]}],
+ "code": {}, "warnings": []}
+```
+
 ### `add_markdown`
 
 Atomic-write a markdown file to the corpus' first configured root, then refresh
