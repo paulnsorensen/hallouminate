@@ -800,7 +800,8 @@ mod tests {
             "embeddings on by default in template"
         );
         assert_eq!(cfg.embeddings.model, "snowflake/snowflake-arctic-embed-s");
-        assert_eq!(cfg.search.top_files_default, 10);
+        assert_eq!(cfg.search.top_files_default, 5);
+        assert_eq!(cfg.search.chunks_per_file_default, 2);
     }
 
     #[test]

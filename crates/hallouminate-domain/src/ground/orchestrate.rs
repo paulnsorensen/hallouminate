@@ -128,8 +128,8 @@ pub struct GroundOpts {
 impl Default for GroundOpts {
     fn default() -> Self {
         Self {
-            top_files: 10,
-            chunks_per_file: 3,
+            top_files: 5,
+            chunks_per_file: 2,
             limit: 50,
             rerank_timeout: Duration::from_secs(2),
             footnote_mode: FootnoteMode::Include,

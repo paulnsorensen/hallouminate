@@ -16,8 +16,8 @@ use hallouminate_domain::repository::{
     union_discovered_repositories, wiki_directory,
 };
 
-const DEFAULT_TOP_FILES: usize = 10;
-const DEFAULT_CHUNKS_PER_FILE: usize = 3;
+const DEFAULT_TOP_FILES: usize = 5;
+const DEFAULT_CHUNKS_PER_FILE: usize = 2;
 // Candidate pool retrieved per signal before fusion. 50 is a fixed count, so
 // it is a large share of a small corpus and a small share of a large one —
 // which is why it is configurable per corpus rather than hardcoded.
@@ -44,10 +44,10 @@ const MAX_CATCH_UP_CONCURRENCY: usize = 16;
 /// Search and ranking defaults applied when a query does not override them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
-    /// Number of files returned per query by default (default `10`).
+    /// Number of files returned per query by default (default `5`).
     #[serde(default = "default_top_files")]
     pub top_files_default: usize,
-    /// Number of chunks shown per file by default (default `3`).
+    /// Number of chunks shown per file by default (default `2`).
     #[serde(default = "default_chunks_per_file")]
     pub chunks_per_file_default: usize,
     /// Candidate pool size retrieved per signal before fusion, used when a
@@ -2321,8 +2321,8 @@ boot_backoff_cap_secs = 600
 
     #[test]
     fn parse_partial_search_section_uses_defaults_for_missing_fields() {
-        let cfg = parse("[search]\ntop_files_default = 5\n", None).expect("partial search parses");
-        assert_eq!(cfg.search.top_files_default, 5);
+        let cfg = parse("[search]\ntop_files_default = 10\n", None).expect("partial search parses");
+        assert_eq!(cfg.search.top_files_default, 10);
         assert_eq!(cfg.search.chunks_per_file_default, DEFAULT_CHUNKS_PER_FILE);
         assert_eq!(
             cfg.search.rerank_timeout_ms, DEFAULT_RERANK_TIMEOUT_MS,
@@ -2332,6 +2332,25 @@ boot_backoff_cap_secs = 600
             cfg.search.limit_default, DEFAULT_LIMIT,
             "omitted limit_default must keep the historical 50-candidate pool"
         );
+    }
+
+    #[test]
+    fn omitted_search_section_returns_five_files_and_two_chunks_per_file() {
+        let cfg = parse("", None).expect("empty config parses");
+        assert_eq!(cfg.search.top_files_default, 5);
+        assert_eq!(cfg.search.chunks_per_file_default, 2);
+        assert_eq!(cfg.search.limit_default, 50);
+    }
+
+    #[test]
+    fn search_section_overrides_the_file_and_chunk_defaults() {
+        let cfg = parse(
+            "[search]\ntop_files_default = 10\nchunks_per_file_default = 3\n",
+            None,
+        )
+        .expect("search overrides parse");
+        assert_eq!(cfg.search.top_files_default, 10);
+        assert_eq!(cfg.search.chunks_per_file_default, 3);
     }
 
     #[test]
