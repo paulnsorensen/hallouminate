@@ -61,6 +61,16 @@ pub enum GroundOutput {
     /// Matched chunk and page counts for every matched file, with no chunks
     /// and no snippets. Phrase mode only.
     Counts,
+    /// A ranked file locator. The response puts one [`RankedFile`] per
+    /// matched file in [`GroundResponse::files`], ordered by `rank`, and
+    /// leaves `docs` empty. Each entry carries the corpus-relative path, the
+    /// corpus, the file score, `stale`, and the heading path and line range
+    /// of the best chunk. It carries no summary, keywords, snippets, chunk
+    /// ids, or provenance. Works with both match modes and honors
+    /// `top_files` and `limit`. It ignores `chunks_per_file`,
+    /// `snippet_chars`, `footnotes`, and `group_by`, and it adds no
+    /// `phrase-truncated` warning.
+    Paths,
 }
 
 /// Structured payload of the `ground` MCP tool: one semantic-search query and
@@ -78,13 +88,59 @@ pub struct GroundResponse {
     /// Aggregate counters for the search run.
     pub stats: Stats,
     /// Matched markdown files keyed by absolute path, ordered by the
-    /// `BTreeMap`'s path sort.
+    /// `BTreeMap`'s path sort. Empty for [`GroundOutput::Paths`].
     pub docs: BTreeMap<String, DocFile>,
+    /// Matched files in rank order. Set only for [`GroundOutput::Paths`];
+    /// absent from the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RankedFile>,
     /// Matched code-repo results keyed by absolute path. Empty unless a
     /// `[[repository]]` is configured; values are opaque to this layer.
     pub code: BTreeMap<String, serde_json::Value>,
     /// Non-fatal advisories (e.g. no code repos configured) attached to the run.
     pub warnings: Vec<Warning>,
+}
+
+/// One matched file in a [`GroundOutput::Paths`] response.
+///
+/// # Examples
+///
+/// ```
+/// use hallouminate_domain::ground::RankedFile;
+/// let file = RankedFile {
+///     rank: 1,
+///     path: "guides/setup.md".into(),
+///     corpus: "docs".into(),
+///     score: 0.5,
+///     stale: false,
+///     heading_path: vec!["Setup".into()],
+///     line_range: Some([1, 9]),
+/// };
+/// let json = serde_json::to_value(&file).unwrap();
+/// assert_eq!(json["rank"], 1);
+/// assert!(json.get("summary").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedFile {
+    /// 1-based position in the ranking: file score descending, then files
+    /// of the priority corpus first, then absolute path ascending.
+    pub rank: usize,
+    /// Corpus-relative path, or the absolute path when no corpus root is a
+    /// prefix of it.
+    pub path: String,
+    /// Name of the corpus this file belongs to.
+    pub corpus: String,
+    /// File-level relevance score, the same value as [`DocFile::score`].
+    pub score: f64,
+    /// Whether the file changed on disk after it was indexed.
+    #[serde(default)]
+    pub stale: bool,
+    /// Heading breadcrumb of the best chunk. Absent from the JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heading_path: Vec<String>,
+    /// Inclusive 1-based line range of the best chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<[u32; 2]>,
 }
 
 /// Aggregate counters describing a `ground` search run.
@@ -260,6 +316,7 @@ mod tests {
             took_ms: 47,
             stats: Stats { hits: 22 },
             docs,
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![],
         }
@@ -345,6 +402,7 @@ mod tests {
             took_ms: 0,
             stats: Stats::default(),
             docs: BTreeMap::new(),
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![],
         };

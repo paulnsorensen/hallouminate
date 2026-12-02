@@ -19,7 +19,8 @@ use super::inventory::{
     IndexedFiles, Inventory, RootInventory, assemble_inventory, list_root_indexes,
 };
 use super::types::{
-    DocFile, GroundGroupBy, GroundMatch, GroundOutput, GroundResponse, Stats, Warning,
+    DocChunk, DocFile, GroundGroupBy, GroundMatch, GroundOutput, GroundResponse, RankedFile, Stats,
+    Warning,
 };
 use super::warning_codes;
 
@@ -121,7 +122,10 @@ pub struct GroundOpts {
     /// Response shape. [`GroundOutput::Counts`] ignores `top_files`,
     /// `chunks_per_file`, and `limit`, lists at most [`MAX_COUNTS_FILES`]
     /// files with a `counts-truncated` warning, and needs
-    /// [`GroundMatch::Phrase`].
+    /// [`GroundMatch::Phrase`]. [`GroundOutput::Paths`] ignores
+    /// `chunks_per_file` and `group_by` and keeps only the best chunk of
+    /// each file in `docs`; the caller then calls [`into_paths`] (after any
+    /// stale marking) to build the ranked `files` list.
     pub output: GroundOutput,
 }
 
@@ -181,7 +185,7 @@ pub fn validate_shape(
 ) -> std::result::Result<(), GroundShapeError> {
     match (match_mode, output) {
         (GroundMatch::Ranked, GroundOutput::Counts) => Err(GroundShapeError::CountsNeedPhrase),
-        (GroundMatch::Ranked | GroundMatch::Phrase, GroundOutput::Hits)
+        (GroundMatch::Ranked | GroundMatch::Phrase, GroundOutput::Hits | GroundOutput::Paths)
         | (GroundMatch::Phrase, GroundOutput::Counts) => Ok(()),
     }
 }
@@ -422,7 +426,7 @@ pub async fn ground_union_inventoried(
         .map_err(|error| HallouminateError::Search(error.to_string()))?;
     let started = Instant::now();
     let limit = match opts.output {
-        GroundOutput::Hits => opts.limit,
+        GroundOutput::Hits | GroundOutput::Paths => opts.limit,
         GroundOutput::Counts => MAX_PHRASE_SCAN_ROWS,
     };
     let mut corpus_keys: Vec<(CorpusKey, &CorpusConfig)> = Vec::new();
@@ -533,8 +537,12 @@ pub async fn ground_union_inventoried(
         by_key.entry(hit.corpus_key.clone()).or_default().push(hit);
     }
 
+    let chunks_per_file = match opts.output {
+        GroundOutput::Hits | GroundOutput::Counts => opts.chunks_per_file,
+        GroundOutput::Paths => 1,
+    };
     let rollup = Rollup {
-        chunks_per_file: opts.chunks_per_file,
+        chunks_per_file,
         footnote_mode: opts.footnote_mode,
         match_mode: opts.match_mode,
         group_by: opts.group_by,
@@ -567,7 +575,7 @@ pub async fn ground_union_inventoried(
     }
 
     match opts.output {
-        GroundOutput::Hits => {
+        GroundOutput::Hits | GroundOutput::Paths => {
             if docs.len() > opts.top_files {
                 docs = cut_with_local_reserve(
                     docs,
@@ -616,8 +624,9 @@ pub async fn ground_union_inventoried(
                 });
             }
         }
-        (GroundMatch::Phrase, GroundOutput::Counts)
-        | (GroundMatch::Ranked, GroundOutput::Hits | GroundOutput::Counts) => {}
+        (GroundMatch::Phrase, GroundOutput::Counts | GroundOutput::Paths)
+        | (GroundMatch::Ranked, GroundOutput::Hits | GroundOutput::Counts | GroundOutput::Paths) => {
+        }
     }
 
     Ok(GroundResponse {
@@ -625,9 +634,116 @@ pub async fn ground_union_inventoried(
         took_ms: started.elapsed().as_millis() as u64,
         stats,
         docs,
+        files: Vec::new(),
         code: BTreeMap::new(),
         warnings,
     })
+}
+
+/// Moves the matched files of `response` from `docs` into the ranked
+/// [`GroundResponse::files`] list that [`GroundOutput::Paths`] returns.
+///
+/// The rank order is file score descending, then files of
+/// `priority_corpus` first, then absolute path ascending: the same order
+/// that the `top_files` cut uses. Each entry keeps the heading path and
+/// line range of the first chunk of its file, which is the best chunk.
+/// Warnings, stats, and the query stay unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use hallouminate_domain::ground::{DocFile, GroundResponse, Stats, into_paths};
+/// let doc = |score: f64| DocFile {
+///     summary: Some("gloss".into()),
+///     keywords: vec![],
+///     score,
+///     z_score: None,
+///     mtime: String::new(),
+///     corpus: "docs".into(),
+///     path: None,
+///     stale: false,
+///     chunks: vec![],
+///     coverage: None,
+/// };
+/// let mut docs = BTreeMap::new();
+/// docs.insert("/a.md".to_string(), doc(0.1));
+/// docs.insert("/b.md".to_string(), doc(0.9));
+/// let response = GroundResponse {
+///     query: "q".into(),
+///     took_ms: 0,
+///     stats: Stats::default(),
+///     docs,
+///     files: vec![],
+///     code: BTreeMap::new(),
+///     warnings: vec![],
+/// };
+/// let response = into_paths(response, None);
+/// assert!(response.docs.is_empty());
+/// assert_eq!(response.files[0].path, "/b.md");
+/// assert_eq!(response.files[1].rank, 2);
+/// ```
+pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> GroundResponse {
+    let GroundResponse {
+        query,
+        took_ms,
+        stats,
+        docs,
+        files: _,
+        code,
+        warnings,
+    } = response;
+    let mut ranked: Vec<(String, DocFile)> = Vec::with_capacity(docs.len());
+    for entry in docs {
+        ranked.push(entry);
+    }
+    ranked.sort_by(|a, b| rollup_order(priority_corpus, a, b));
+    let mut files = Vec::with_capacity(ranked.len());
+    for (index, (absolute_path, doc)) in ranked.into_iter().enumerate() {
+        let DocFile {
+            summary: _,
+            keywords: _,
+            score,
+            z_score: _,
+            mtime: _,
+            corpus,
+            path,
+            stale,
+            chunks,
+            coverage: _,
+        } = doc;
+        let (heading_path, line_range) = match chunks.into_iter().next() {
+            Some(DocChunk {
+                chunk_id: _,
+                heading_path,
+                line_range,
+                score: _,
+                z_score: _,
+                snippet: _,
+                provenance: _,
+                chunk_count: _,
+            }) => (heading_path, Some(line_range)),
+            None => (Vec::new(), None),
+        };
+        files.push(RankedFile {
+            rank: index + 1,
+            path: path.unwrap_or(absolute_path),
+            corpus,
+            score,
+            stale,
+            heading_path,
+            line_range,
+        });
+    }
+    GroundResponse {
+        query,
+        took_ms,
+        stats,
+        docs: BTreeMap::new(),
+        files,
+        code,
+        warnings,
+    }
 }
 
 /// Keeps up to `RESERVED_LOCAL_SLOTS` docs of `priority_corpus` in the final

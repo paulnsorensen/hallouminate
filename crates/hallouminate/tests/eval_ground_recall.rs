@@ -1806,6 +1806,7 @@ fn response_with_warning(code: &str, message: &str) -> GroundResponse {
         took_ms: 0,
         stats: Default::default(),
         docs: BTreeMap::new(),
+        files: Vec::new(),
         code: BTreeMap::new(),
         warnings: vec![Warning {
             code: code.into(),
