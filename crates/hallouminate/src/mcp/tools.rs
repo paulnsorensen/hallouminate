@@ -536,9 +536,9 @@ pub struct GroundParams {
     /// contains the whole query as a case-insensitive literal substring,
     /// ranked by occurrence count; use it for an exact URL or title.
     /// Punctuation and stopwords count literally, and each whitespace run
-    /// counts as one space. The query must hold 1 to 512 characters. A
-    /// `phrase-truncated` warning means more chunks matched than the
-    /// response holds.
+    /// counts as one space. The query must hold 1 to 512 characters and
+    /// must not be only whitespace. A `phrase-truncated` warning means more
+    /// chunks matched than the response holds.
     #[serde(default)]
     pub r#match: GroundMatch,
     /// Unit returned within each file. `chunk` (default) returns one entry
@@ -909,7 +909,7 @@ impl HallouminateTools {
     }
 
     #[tool(
-        description = "Semantic search over markdown corpora. `content` is a ripgrep-style outline. `structuredContent.docs` maps absolute path to file hits with ranked chunks; each hit's `path` and `corpus` feed `read_markdown`, and `docs` is ordered by path, so rank by `score`. `score` is a reciprocal-rank-fusion (RRF) rank score, not a similarity; do not threshold on it. With no `corpus`, ground searches every effective corpus and fuses the results, and the wiki of the repository that holds `cwd` wins ties; pass `corpus` to pin one corpus. Inspect `warnings` before you treat zero hits as absence: `index-coverage`, `index-reconciliation`, and `lexical-fallback*` mean retrieval was incomplete. Defaults: top_files=10, chunks_per_file=3, limit=50; snippets hold the full chunk unless `snippet_chars` is set. For exact lookups, PDF pages, or match counts, see the `match`, `group_by`, and `output` parameters.",
+        description = "Semantic search over markdown corpora. `content` is a ripgrep-style outline. `structuredContent.docs` maps absolute path to file hits with ranked chunks; each hit's `path` and `corpus` feed `read_markdown`, and `docs` is ordered by path, so rank by `score`. The default `score` is a reciprocal-rank-fusion (RRF) rank score, not a similarity; do not threshold on it. With no `corpus`, ground searches every effective corpus and fuses the results, and the wiki of the repository that holds `cwd` wins ties; pass `corpus` to pin one corpus. Inspect `warnings` before you treat zero hits as absence: `index-coverage`, `index-reconciliation`, and `lexical-fallback*` mean retrieval was incomplete. Defaults: top_files=10, chunks_per_file=3, limit=50; snippets cap at 240 chars, and `snippet_chars` trims them further. For exact lookups, PDF pages, or match counts, see the `match`, `group_by`, and `output` parameters.",
         annotations(
             // A queued catch-up refreshes only the server's own index, so the
             // tool stays read-only for hosts (Codex skips its approval prompt
@@ -1807,7 +1807,13 @@ mod tests {
             length <= GROUND_DESCRIPTION_MAX_CHARS,
             "ground description has {length} chars; the cap is {GROUND_DESCRIPTION_MAX_CHARS}"
         );
-        for term in ["`warnings`", "`score`", "`read_markdown`"] {
+        for term in [
+            "`warnings`",
+            "`score`",
+            "`read_markdown`",
+            "`index-coverage`",
+            "`index-reconciliation`",
+        ] {
             assert!(description.contains(term), "missing {term}: {description}");
         }
         for code in backticked_kebab_tokens(&description) {

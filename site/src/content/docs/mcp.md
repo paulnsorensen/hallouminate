@@ -60,8 +60,9 @@ LanceDB, and rolls up per-file with breadcrumb context. Params: `query`
 `footnotes`, `match`, `group_by`, `output`.
 Returns a ripgrep-style outline in `content` and the full structured response
 in `structuredContent.docs`. Defaults come from config: `top_files=10`,
-`chunks_per_file=3`, `limit=50`. Snippets hold the full chunk text unless
-`snippet_chars` is set.
+`chunks_per_file=3`, `limit=50`. A snippet holds at most 240 characters of the
+chunk, with each whitespace run collapsed to one space. `snippet_chars` trims
+it further. Call `read_markdown` for the full text.
 
 With no `corpus`, the union covers the wiki of the repository that holds
 `cwd` and every corpus that the configuration declares: user `[[corpus]]`
@@ -75,8 +76,13 @@ keywords, mtime, path, stale, chunks }`. Each chunk is `{ chunk_id,
 heading_path, line_range, score, snippet, provenance: { corpus } }`, and
 `provenance.corpus` names the source corpus of the chunk.
 
+- When two corpora return the same absolute file, the second key is
+  `<path> [<corpus>]`. That key is a label, not a filesystem path.
 - `path` is the corpus-relative path that `read_markdown` and `add_markdown`
-  accept. It is `null` when no corpus root matches.
+  accept. It is `null` when no corpus root matches. When two roots of one
+  corpus hold the same relative path, `read_markdown` and `add_markdown` use
+  the first root that holds it, so a hit from a later root can read or write
+  the wrong file.
 - `stale: true` means the file changed on disk after its last index, so the
   index can be stale.
 - `docs` is a map ordered by path, not by rank. Sort by `score` to rank files.
@@ -86,8 +92,10 @@ heading_path, line_range, score, snippet, provenance: { corpus } }`, and
 The default `score` is a reciprocal-rank-fusion (RRF) score. It derives from
 rank and is not a similarity value. Top hits cluster near 0.02 to 0.07, and
 scores are not comparable across queries. Do not threshold on it for dedup or
-routing. For a calibrated semantic score, enable the opt-in cross-encoder
-reranker with `search.crossencoder` in config.
+routing. The opt-in cross-encoder reranker (`search.crossencoder` in config)
+replaces `score` with a raw model score, and `z_score` normalizes scores
+within one query. Neither is a calibrated probability, so do not apply a
+fixed threshold to either.
 
 #### Cold start and lexical fallback
 
@@ -99,8 +107,9 @@ Every ranked `ground` (not `match: "phrase"`) also runs a lexical line-window
 scan of the files that the indexer selects but that have no indexed rows. The
 scan runs when the wait ended before the index was ready and when the index
 lacks those files. A fallback hit has a `chunk_id` that starts with
-`lexical-fallback:`, an empty `heading_path`, and `score` 0. Its `stale` flag
-does not report index freshness, because the hit reads the live file.
+`lexical-fallback:` and an empty `heading_path`. Fallback hits score below
+every indexed hit. Their `stale` flag does not report index freshness,
+because the hit reads the live file.
 
 #### Phrase mode, pages, and counts
 
