@@ -51,11 +51,14 @@ decision, and when you need the reason for an existing design.
 call. Do not use a document title or a long research question.
 3. Send independent queries as parallel calls in one turn.
 4. Rank hits by file-level `score`. `structuredContent.docs` is a map keyed \
-by absolute path, not in rank order.
-5. Before you rely on a hit, read the top hit in full: `read_markdown` with \
-the hit's `path` and `corpus`, or a file reader on its `docs` key.
+by absolute path, not in rank order. A key that ends with ` [<corpus>]` \
+names a file that another corpus also returned; remove the label to get the path.
+5. Before you rely on a hit, read the top hit in full with a file reader on \
+its absolute path. For a text hit with a `path`, `read_markdown` with that \
+`path` and `corpus` also works; in a multi-root corpus, confirm that its \
+`absolute_path` names the same file as the hit.
 6. Do not repeat a query that already has an answer.
-7. An error that starts with `hallouminate: not configured for this repo` is \
+7. An error that contains `hallouminate: not configured for this repo` is \
 terminal. Do not retry it; skip grounding.
 8. After you land on a page and before editing it, call `backlinks` to find \
 the pages that build on it.
@@ -1688,11 +1691,12 @@ mod tests {
         );
         let body = &SERVER_INSTRUCTIONS[body_start..loop_end];
         let directives = [
-            hallouminate_config::REPO_NOT_CONFIGURED_PREFIX,
             "one question per call",
             "one turn",
             "`score`",
             "`read_markdown`",
+            "` [<corpus>]`",
+            "`absolute_path`",
             "Do not repeat a query",
         ];
         for directive in directives {
@@ -1701,6 +1705,17 @@ mod tests {
                 "the consumer loop must state `{directive}`: {body}"
             );
         }
+        let prefix = hallouminate_config::REPO_NOT_CONFIGURED_PREFIX;
+        let contains_rule = format!("contains `{prefix}`");
+        assert!(
+            body.contains(&contains_rule),
+            "the consumer loop must state `{contains_rule}`: {body}"
+        );
+        let prefix_rule = format!("starts with `{prefix}`");
+        assert!(
+            !body.contains(&prefix_rule),
+            "the not-configured error carries a `config: ` prefix, so match a contained marker: {body}"
+        );
     }
 
     #[test]
