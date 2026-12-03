@@ -94,6 +94,31 @@ cap applies. A counts response lists at most 2,000 files and adds a
 `counts-truncated` warning when more files match. A response over the IPC frame
 limit returns an error. `output: "counts"` with `match: "ranked"` is rejected.
 
+Set `output: "paths"` to use `ground` as a file locator. It works with both
+`match` modes. The response has an empty `docs` object and a `files` array in
+rank order. Each entry holds only `rank` (1-based), the corpus-relative `path`,
+`corpus`, the file `score`, `stale`, and the `heading_path` and `line_range`
+of the best chunk. When two entries of one response share a corpus and a
+relative path, as two roots of one corpus can, those entries carry the absolute
+path instead. Empty or absent fields are left out of the JSON. Rank follows file
+score descending, then the wiki for `cwd` first, then path. Paths mode honors
+`top_files` and `limit`. It ignores `chunks_per_file`, `snippet_chars`,
+`footnotes`, and `group_by`. It skips the phrase rollup `phrase-truncated`
+warning. The scan-level `phrase-truncated` warning from `limit` or the
+10,000-match scan cap stays, because files can then be missing from the list.
+Other warnings stay in the response. Read a relative `path` with
+`read_markdown`. In a multi-root corpus, `read_markdown` reads the first root
+that holds that path. `read_markdown` rejects an absolute `path`, so read those
+files with a host file tool.
+
+```json
+{"query": "lantern", "took_ms": 12, "stats": {"hits": 14}, "docs": {},
+ "files": [{"rank": 1, "path": "guides/lantern.md", "corpus": "docs",
+            "score": 0.032, "stale": false,
+            "heading_path": ["Lantern guide", "Procedure"], "line_range": [5, 7]}],
+ "code": {}, "warnings": []}
+```
+
 ### `add_markdown`
 
 Atomic-write a markdown file to the corpus' first configured root, then refresh
