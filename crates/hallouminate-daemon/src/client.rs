@@ -108,7 +108,7 @@ where
              (retry after a daemon starts, or start it with `hallouminate daemon`)",
             socket.display()
         );
-        return Err(error.context(DaemonRpcError::retryable(message)));
+        return Err(anyhow::Error::new(DaemonRpcError::retryable(message)));
     }
     let connected = connect_at(socket).await;
     if let Err(error) = &connected {
@@ -768,10 +768,10 @@ mod tests {
     #[tokio::test]
     async fn spawn_from_a_replaced_executable_names_the_socket_and_the_executable() {
         // An upgrade replaces the binary of a long-lived `serve` process, so
-        // `current_exe` returns a `... (deleted)` path. After the daemon
-        // idle-exits, the respawn fails with a bare ENOENT. The error that
-        // reaches the MCP boundary must name the socket and the executable,
-        // and must be retryable.
+        // `current_exe` returns a `... (deleted)` path. When no replacement
+        // is usable, the respawn fails with ENOENT. The error that reaches
+        // the MCP boundary must name the socket and the executable, and must
+        // be retryable.
         let tmp = tempfile::tempdir().expect("tempdir");
         let socket = tmp.path().join("daemon.sock");
         let exe = tmp.path().join("bin").join("hallouminate (deleted)");
@@ -806,6 +806,12 @@ mod tests {
             rpc.message
         );
         assert!(rpc.message.contains("os error"), "{}", rpc.message);
+        let report = format!("{error:?}");
+        assert_eq!(
+            report.matches("cannot spawn daemon").count(),
+            1,
+            "the spawn cause must appear once in the CLI report: {report}"
+        );
     }
 
     async fn hangup_client() -> (tempfile::TempDir, DaemonClient) {
