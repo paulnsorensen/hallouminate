@@ -647,6 +647,8 @@ pub async fn ground_union_inventoried(
 /// `priority_corpus` first, then absolute path ascending: the same order
 /// that the `top_files` cut uses. Each entry keeps the heading path and
 /// line range of the first chunk of its file, which is the best chunk.
+/// When two roots of one corpus hold the same relative path, those entries
+/// use the absolute path so that each entry stays distinct.
 /// Warnings, stats, and the query stay unchanged.
 ///
 /// # Examples
@@ -698,8 +700,28 @@ pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> Gr
         ranked.push(entry);
     }
     ranked.sort_by(|a, b| rollup_order(priority_corpus, a, b));
+    let mut path_uses: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (_absolute_path, doc) in &ranked {
+        let Some(path) = &doc.path else {
+            continue;
+        };
+        *path_uses
+            .entry((doc.corpus.as_str(), path.as_str()))
+            .or_default() += 1;
+    }
+    let mut shared: Vec<bool> = Vec::with_capacity(ranked.len());
+    for (_absolute_path, doc) in &ranked {
+        let uses = match &doc.path {
+            Some(path) => path_uses
+                .get(&(doc.corpus.as_str(), path.as_str()))
+                .copied()
+                .unwrap_or_default(),
+            None => 0,
+        };
+        shared.push(uses > 1);
+    }
     let mut files = Vec::with_capacity(ranked.len());
-    for (index, (absolute_path, doc)) in ranked.into_iter().enumerate() {
+    for (index, ((absolute_path, doc), shared)) in ranked.into_iter().zip(shared).enumerate() {
         let DocFile {
             summary: _,
             keywords: _,
@@ -725,9 +747,19 @@ pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> Gr
             }) => (heading_path, Some(line_range)),
             None => (Vec::new(), None),
         };
+        let path = match (path, shared) {
+            (Some(path), false) => path,
+            (Some(_), true) | (None, false | true) => {
+                let suffix = format!(" [{corpus}]");
+                match absolute_path.strip_suffix(&suffix) {
+                    Some(real) => real.to_string(),
+                    None => absolute_path,
+                }
+            }
+        };
         files.push(RankedFile {
             rank: index + 1,
-            path: path.unwrap_or(absolute_path),
+            path,
             corpus,
             score,
             stale,
@@ -2411,5 +2443,64 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!((with, without), (1, 0), "{match_mode:?} reuses the handle");
         }
+    }
+
+    fn paths_doc(corpus: &str, relative: &str, score: f64) -> DocFile {
+        DocFile {
+            summary: None,
+            keywords: Vec::new(),
+            score,
+            z_score: None,
+            mtime: String::new(),
+            corpus: corpus.into(),
+            path: Some(relative.into()),
+            stale: false,
+            chunks: Vec::new(),
+            coverage: None,
+        }
+    }
+
+    #[test]
+    fn into_paths_keeps_absolute_paths_when_roots_share_a_relative_path() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "/a/guide.md".to_string(),
+            paths_doc("docs", "guide.md", 0.9),
+        );
+        docs.insert(
+            "/b/guide.md [docs]".to_string(),
+            paths_doc("docs", "guide.md", 0.5),
+        );
+        docs.insert(
+            "/a/other.md".to_string(),
+            paths_doc("docs", "other.md", 0.4),
+        );
+        docs.insert(
+            "/w/guide.md".to_string(),
+            paths_doc("wiki", "guide.md", 0.3),
+        );
+        let response = GroundResponse {
+            query: "q".into(),
+            took_ms: 0,
+            stats: Stats::default(),
+            docs,
+            files: Vec::new(),
+            code: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let response = into_paths(response, None);
+        let mut got = Vec::new();
+        for file in &response.files {
+            got.push((file.corpus.as_str(), file.path.as_str()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                ("docs", "/a/guide.md"),
+                ("docs", "/b/guide.md"),
+                ("docs", "other.md"),
+                ("wiki", "guide.md"),
+            ]
+        );
     }
 }
