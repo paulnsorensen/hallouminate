@@ -103,7 +103,12 @@ where
     );
     if let Err(error) = respawn().await {
         warn_socket_failure(None, socket, &error, "daemon spawn failed");
-        return Err(error);
+        let message = format!(
+            "daemon unavailable at {}: auto-spawn failed: {error:#} \
+             (retry after a daemon starts, or start it with `hallouminate daemon`)",
+            socket.display()
+        );
+        return Err(anyhow::Error::new(DaemonRpcError::retryable(message)));
     }
     let connected = connect_at(socket).await;
     if let Err(error) = &connected {
@@ -758,6 +763,55 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let error = warnings[0].fields.get("error").expect("error field");
         assert!(error.contains("spawn refused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn spawn_from_a_replaced_executable_names_the_socket_and_the_executable() {
+        // An upgrade replaces the binary of a long-lived `serve` process, so
+        // `current_exe` returns a `... (deleted)` path. When no replacement
+        // is usable, the respawn fails with ENOENT. The error that reaches
+        // the MCP boundary must name the socket and the executable, and must
+        // be retryable.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("daemon.sock");
+        let exe = tmp.path().join("bin").join("hallouminate (deleted)");
+        let log_path = tmp.path().join("state").join("daemon-bootstrap.log");
+        let result = connect_or_spawn(&socket, || async {
+            super::super::bootstrap::spawn_detached_daemon(&exe, &log_path)
+        })
+        .await;
+        let Err(error) = result else {
+            panic!("a spawn from a missing executable must fail the connect");
+        };
+        let Some(rpc) = error.downcast_ref::<DaemonRpcError>() else {
+            panic!("spawn failure must carry a typed DaemonRpcError: {error:#}");
+        };
+        match rpc.kind {
+            ErrorKind::Retryable => {}
+            ErrorKind::InvalidParams | ErrorKind::Internal => {
+                panic!("spawn failure must be retryable: {:?}", rpc.kind)
+            }
+        }
+        let socket = socket.display().to_string();
+        let exe = exe.display().to_string();
+        assert!(rpc.message.contains(&socket), "{}", rpc.message);
+        assert!(rpc.message.contains(&exe), "{}", rpc.message);
+        // The OS error number differs by platform: 2 on Unix, 3 on Windows
+        // when the parent directory is also missing. The hint proves that the
+        // error kind is `NotFound` on each platform.
+        assert!(
+            rpc.message
+                .contains("an upgrade may have replaced this binary"),
+            "{}",
+            rpc.message
+        );
+        assert!(rpc.message.contains("os error"), "{}", rpc.message);
+        let report = format!("{error:?}");
+        assert_eq!(
+            report.matches("cannot spawn daemon").count(),
+            1,
+            "the spawn cause must appear once in the CLI report: {report}"
+        );
     }
 
     async fn hangup_client() -> (tempfile::TempDir, DaemonClient) {

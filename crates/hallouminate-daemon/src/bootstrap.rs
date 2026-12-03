@@ -14,9 +14,11 @@
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+use anyhow::Context as _;
 
 use super::transport::LocalStream;
 
@@ -84,26 +86,10 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
     // config errors) and is the fallback diagnostic when the daemon
     // refuses to come up.
     let log_path = hallouminate_config::xdg::state_dir().join("daemon-bootstrap.log");
-    if let Some(dir) = log_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    truncate_log_if_oversized(&log_path, MAX_BOOTSTRAP_LOG_BYTES)?;
-    let log = open_bootstrap_capture(&log_path)?;
-    let log_err = log.try_clone()?;
-
-    let exe = std::env::current_exe()?;
-    let mut command = Command::new(&exe);
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    command.spawn()?;
-
+    let exe =
+        std::env::current_exe().context("cannot resolve the running hallouminate executable")?;
+    let exe = respawn_executable(exe, OWN_IMAGE.map(Path::new));
+    spawn_detached_daemon(&exe, &log_path)?;
     let started = std::time::Instant::now();
     let socket_for_connect = socket.to_path_buf();
     wait_for_daemon_socket(
@@ -130,6 +116,138 @@ async fn probe_running_daemon(socket: &Path) -> Option<(SkewVerdict, Option<Stri
     }
     drop(error);
     None
+}
+
+/// Starts `exe daemon` as a detached process whose stdout and stderr append
+/// to `log_path`.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be prepared or the process cannot
+/// start.
+pub(super) fn spawn_detached_daemon(exe: &Path, log_path: &Path) -> anyhow::Result<()> {
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create bootstrap log directory {}", dir.display()))?;
+    }
+    truncate_log_if_oversized(log_path, MAX_BOOTSTRAP_LOG_BYTES)
+        .with_context(|| format!("cannot truncate bootstrap log {}", log_path.display()))?;
+    let log = open_bootstrap_capture(log_path)
+        .with_context(|| format!("cannot open bootstrap log {}", log_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .with_context(|| format!("cannot duplicate bootstrap log {}", log_path.display()))?;
+
+    let mut command = Command::new(exe);
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let Err(error) = command.spawn() else {
+        return Ok(());
+    };
+    let hint = if error.kind() == std::io::ErrorKind::NotFound {
+        "; an upgrade may have replaced this binary, so restart the process that runs it \
+         (for example the MCP server)"
+    } else {
+        ""
+    };
+    Err(anyhow::Error::new(error).context(format!(
+        "cannot spawn daemon from executable {}{hint}",
+        exe.display()
+    )))
+}
+
+/// Suffix that Linux appends to `current_exe` after an upgrade unlinks the
+/// running binary.
+const DELETED_EXE_SUFFIX: &str = " (deleted)";
+
+/// Kernel link to the image of this process. It stays executable after an
+/// upgrade unlinks the binary file.
+#[cfg(target_os = "linux")]
+const OWN_IMAGE: Option<&str> = Some("/proc/self/exe");
+#[cfg(not(target_os = "linux"))]
+const OWN_IMAGE: Option<&str> = None;
+
+/// Returns the executable that respawns the daemon.
+///
+/// An upgrade can replace the binary of a long-lived `serve` process. Linux
+/// then reports `current` as `<path> (deleted)`. The upgraded binary at
+/// `<path>` takes precedence. An npm upgrade first renames the package
+/// directory to `.<name>-<suffix>`, so the upgraded binary under `<name>`
+/// comes next. `own_image` runs the replaced binary when no upgraded binary
+/// exists. Otherwise `current` returns unchanged, and the spawn reports the
+/// missing file.
+fn respawn_executable(current: PathBuf, own_image: Option<&Path>) -> PathBuf {
+    if current.exists() {
+        return current;
+    }
+    let replaced = current
+        .to_str()
+        .and_then(|path| path.strip_suffix(DELETED_EXE_SUFFIX))
+        .map(PathBuf::from);
+    if let Some(replaced) = replaced {
+        let retired = retired_npm_package(&replaced);
+        for upgraded in [Some(replaced), retired].into_iter().flatten() {
+            if !upgraded.exists() {
+                continue;
+            }
+            tracing::info!(
+                target: "hallouminate::daemon",
+                replaced = %current.display(),
+                upgraded = %upgraded.display(),
+                "running binary was replaced; spawning the daemon from the upgraded binary",
+            );
+            return upgraded;
+        }
+    }
+    let Some(own_image) = own_image else {
+        return current;
+    };
+    tracing::warn!(
+        target: "hallouminate::daemon",
+        replaced = %current.display(),
+        image = %own_image.display(),
+        "running binary was removed; spawning the daemon from this process image \
+         (restart the MCP server to pick up an upgrade)",
+    );
+    own_image.to_path_buf()
+}
+
+/// Maps the first `.<name>-<suffix>` component of `path` to `<name>` when
+/// that sibling directory exists.
+///
+/// npm renames a package directory this way before it deletes it during an
+/// upgrade, while the new package lands at `<name>`.
+fn retired_npm_package(path: &Path) -> Option<PathBuf> {
+    let mut live = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        if let Some(package) = name.to_str().and_then(npm_live_name)
+            && live.join(package).is_dir()
+        {
+            live.push(package);
+            live.extend(components);
+            return Some(live);
+        }
+        live.push(name);
+    }
+    None
+}
+
+/// Returns `<name>` from a retired npm package directory `.<name>-<suffix>`.
+fn npm_live_name(component: &str) -> Option<&str> {
+    let (name, _suffix) = component.strip_prefix('.')?.rsplit_once('-')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
 }
 
 async fn wait_for_daemon_socket<Connect, ConnectFuture, Sleep, SleepFuture, Elapsed>(
@@ -359,6 +477,109 @@ fn skew_verdict(ours: &str, resp: &DaemonResponse) -> SkewVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_present_executable_respawns_itself() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("hallouminate");
+        std::fs::write(&exe, b"")?;
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(exe.clone(), Some(&image)), exe);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_executable_respawns_the_upgraded_binary() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let upgraded = dir.path().join("hallouminate");
+        std::fs::write(&upgraded, b"")?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_executable_respawns_the_process_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_executable_without_an_image_stays_unchanged() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        assert_eq!(respawn_executable(replaced.clone(), None), replaced);
+        Ok(())
+    }
+
+    #[test]
+    fn an_npm_upgrade_respawns_the_binary_in_the_live_package() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = dir.path().join("node_modules").join("@paulnsorensen");
+        let upgraded = scope
+            .join("hallouminate-nightly")
+            .join("bin")
+            .join("hallouminate");
+        std::fs::create_dir_all(upgraded.parent().expect("bin dir"))?;
+        std::fs::write(&upgraded, b"")?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dotted_directory_without_a_live_package_respawns_the_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir
+            .path()
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
+    fn npm_live_name_reads_retired_package_directories() {
+        assert_eq!(
+            npm_live_name(".hallouminate-nightly-qNmSjDa3"),
+            Some("hallouminate-nightly")
+        );
+        assert_eq!(npm_live_name(".local"), None);
+        assert_eq!(npm_live_name(".-qNmSjDa3"), None);
+        assert_eq!(npm_live_name("hallouminate-nightly"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_replaced_executable_spawns_after_resolution() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = dir.path().join("node_modules").join("@paulnsorensen");
+        let bin = scope.join("hallouminate-nightly").join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink("/bin/sh", bin.join("hallouminate"))?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let log_path = dir.path().join("state").join("daemon-bootstrap.log");
+        assert!(
+            spawn_detached_daemon(&replaced, &log_path).is_err(),
+            "the replaced path must not spawn before resolution"
+        );
+        let exe = respawn_executable(replaced, None);
+        spawn_detached_daemon(&exe, &log_path)?;
+        Ok(())
+    }
 
     #[test]
     fn truncating_a_vanished_capture_is_not_an_error() -> std::io::Result<()> {
