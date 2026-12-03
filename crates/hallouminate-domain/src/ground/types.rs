@@ -68,8 +68,10 @@ pub enum GroundOutput {
     /// of the best chunk. It carries no summary, keywords, snippets, chunk
     /// ids, or provenance. Works with both match modes and honors
     /// `top_files` and `limit`. It ignores `chunks_per_file`,
-    /// `snippet_chars`, `footnotes`, and `group_by`, and it adds no
-    /// `phrase-truncated` warning.
+    /// `snippet_chars`, `footnotes`, and `group_by`. It skips the phrase
+    /// rollup `phrase-truncated` warning, but keeps the scan-level
+    /// `phrase-truncated` warning that `limit` or the scan cap causes,
+    /// because files can then be missing from the list.
     Paths,
 }
 
@@ -125,8 +127,9 @@ pub struct RankedFile {
     /// 1-based position in the ranking: file score descending, then files
     /// of the priority corpus first, then absolute path ascending.
     pub rank: usize,
-    /// Corpus-relative path, or the absolute path when no corpus root is a
-    /// prefix of it.
+    /// Corpus-relative path. It is the absolute path when no corpus root is
+    /// a prefix of it, or when two entries of the same response share the
+    /// corpus and the relative path.
     pub path: String,
     /// Name of the corpus this file belongs to.
     pub corpus: String,

@@ -5053,6 +5053,36 @@ async fn ground_paths_output_returns_compact_ranked_files() {
             );
         }
     }
+
+    let client = connect_at(harness.socket()).await.expect("reconnect");
+    let limited: GroundResult = client
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ground(GroundRequest {
+                query: "harbor lantern".into(),
+                corpus: Some("docs".into()),
+                top_files: None,
+                chunks_per_file: None,
+                limit: Some(1),
+                snippet_chars: None,
+                footnote_mode: Default::default(),
+                match_mode: GroundMatch::Phrase,
+                group_by: Default::default(),
+                output: GroundOutput::Paths,
+            }),
+        ))
+        .await
+        .expect("limited paths ground ok");
+    assert_eq!(limited.response.files.len(), 1, "limit caps the scan");
+    let mut codes = Vec::new();
+    for warning in &limited.response.warnings {
+        codes.push(warning.code.as_str());
+    }
+    assert_eq!(
+        codes,
+        ["phrase-truncated"],
+        "paths keeps the scan-level truncation warning"
+    );
 }
 
 // ─── Issue #134: add_markdown section / range / match-scoped writes ──────────

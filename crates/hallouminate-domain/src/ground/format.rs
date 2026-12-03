@@ -135,14 +135,14 @@ fn write_ranked_file_line(buf: &mut String, file: &RankedFile, strip_prefix: Opt
     let RankedFile {
         rank,
         path,
-        corpus: _,
+        corpus,
         score,
         stale,
         heading_path,
         line_range,
     } = file;
     let path = display_path(path, strip_prefix);
-    write!(buf, "{rank}. {path}  ({score:.3})").expect("paths line");
+    write!(buf, "{rank}. [{corpus}] {path}  ({score:.3})").expect("paths line");
     if let Some([start, end]) = line_range {
         write!(buf, "  L{start}-{end}").expect("paths line range");
     }
@@ -445,8 +445,8 @@ mod tests {
             concat!(
                 "lantern  3ms  4 hits\n\n",
                 "warning [rerank-timeout]: slow\n",
-                "1. guides/a.md  (0.500)  L3-9  Guide > Steps\n",
-                "2. guides/b.md  (0.250)  [stale]\n",
+                "1. [docs] guides/a.md  (0.500)  L3-9  Guide > Steps\n",
+                "2. [docs] guides/b.md  (0.250)  [stale]\n",
             )
         );
     }

@@ -557,12 +557,14 @@ pub struct GroundParams {
     /// more match.
     /// `paths` is a compact file locator for both match modes. It returns
     /// an empty `docs` and a `files` array in rank order. Each entry holds
-    /// `rank` (1-based), corpus-relative `path`, `corpus`, file `score`,
+    /// `rank` (1-based), corpus-relative `path` (absolute when two entries
+    /// share a corpus and relative path), `corpus`, file `score`,
     /// `stale`, and the best chunk's `heading_path` and `line_range`. It
     /// has no summary, keywords, snippets, chunk ids, or provenance. It
     /// honors `top_files` and `limit`, and ignores `chunks_per_file`,
     /// `snippet_chars`, `footnotes`, and `group_by`. Use it to find files,
-    /// then read them with `read_markdown`.
+    /// then read relative paths with `read_markdown`; it rejects absolute
+    /// paths.
     #[serde(default)]
     pub output: GroundOutput,
 }
