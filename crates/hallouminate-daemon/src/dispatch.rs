@@ -2836,6 +2836,19 @@ mod tests {
         let opts = ground_opts(&Config::default(), &ground_request());
         assert_eq!(opts.top_files, 5);
         assert_eq!(opts.chunks_per_file, 2);
+        let domain = GroundOpts::default();
+        assert_eq!(
+            opts.top_files, domain.top_files,
+            "config and domain file caps must agree"
+        );
+        assert_eq!(
+            opts.chunks_per_file, domain.chunks_per_file,
+            "config and domain chunk caps must agree"
+        );
+        assert_eq!(
+            opts.limit, domain.limit,
+            "config and domain candidate pools must agree"
+        );
     }
 
     #[test]

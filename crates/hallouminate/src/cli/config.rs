@@ -805,6 +805,21 @@ mod tests {
     }
 
     #[test]
+    fn default_template_leaves_file_and_chunk_caps_to_built_in_defaults() {
+        let template: toml::Value =
+            toml::from_str(DEFAULT_TEMPLATE).expect("template must be valid TOML");
+        let Some(toml::Value::Table(search)) = template.get("search") else {
+            panic!("template must keep a `[search]` table");
+        };
+        for key in ["top_files_default", "chunks_per_file_default"] {
+            assert!(
+                !search.contains_key(key),
+                "template must not pin `search.{key}`: a pinned value counts as a user override after the built-in default changes"
+            );
+        }
+    }
+
+    #[test]
     fn show_renders_loaded_config_as_toml_round_trip() {
         // `show` now requires a repo layer at `--cwd`; seed a tempdir with
         // both an explicit XDG path and a `.hallouminate/` so the layered
