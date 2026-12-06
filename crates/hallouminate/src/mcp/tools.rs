@@ -1822,6 +1822,21 @@ mod tests {
                 "ground description names unknown warning code `{code}`"
             );
         }
+        for (index, span) in description.split('`').enumerate() {
+            let is_code_span = index % 2 == 1;
+            let Some(prefix) = span.strip_suffix('*') else {
+                continue;
+            };
+            if !is_code_span {
+                continue;
+            }
+            assert!(
+                warning_codes::ALL
+                    .iter()
+                    .any(|code| code.starts_with(prefix)),
+                "ground description names unknown warning code family `{span}`"
+            );
+        }
     }
 
     /// Lines of the `#### Warning codes` section in the MCP site page.

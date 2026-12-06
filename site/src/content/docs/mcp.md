@@ -71,10 +71,10 @@ configured. See [Corpus scoping](#corpus-scoping) for the ranking rules.
 
 #### Response shape
 
-`structuredContent.docs` maps each absolute path to `{ corpus, score, summary,
-keywords, mtime, path, stale, chunks }`. Each chunk is `{ chunk_id,
-heading_path, line_range, score, snippet, provenance: { corpus } }`, and
-`provenance.corpus` names the source corpus of the chunk.
+`structuredContent.docs` maps each absolute path to `{ corpus, score, z_score,
+summary, keywords, mtime, path, stale, chunks }`. Each chunk is `{ chunk_id,
+heading_path, line_range, score, z_score, snippet, provenance: { corpus } }`,
+and `provenance.corpus` names the source corpus of the chunk.
 
 - When two corpora return the same absolute file, the second key is
   `<path> [<corpus>]`. That key is a label, not a filesystem path.
@@ -85,6 +85,8 @@ heading_path, line_range, score, snippet, provenance: { corpus } }`, and
   the wrong file.
 - `stale: true` means the file changed on disk after its last index, so the
   index can be stale.
+- `z_score` is `null` unless the cross-encoder ran and the query has at least
+  five candidates with different scores. See [Score](#score).
 - `docs` is a map ordered by path, not by rank. Sort by `score` to rank files.
 
 #### Score
