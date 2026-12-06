@@ -5462,6 +5462,26 @@ fn legacy_lock_is_held(file: &std::fs::File) -> bool {
     }
 }
 
+/// Returns the `hallouminate` binary path after one untimed launch.
+///
+/// macOS runs a Gatekeeper scan on the first exec of each newly written
+/// executable, and Cargo rewrites this binary on every invocation. The scan of
+/// the debug binary can take longer than a prompt-refusal budget, so a timed
+/// spawn must start after it.
+fn launched_hallouminate_binary() -> &'static str {
+    static LAUNCHED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let binary = env!("CARGO_BIN_EXE_hallouminate");
+    LAUNCHED.get_or_init(|| {
+        let status = std::process::Command::new(binary)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("launch hallouminate --version");
+        assert!(status.success(), "hallouminate --version failed: {status}");
+    });
+    binary
+}
+
 #[tokio::test]
 async fn stale_store_refuses_legacy_lock_before_moving_data() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5501,7 +5521,7 @@ async fn stale_store_refuses_legacy_lock_before_moving_data() {
     )
     .expect("daemon config");
     let cwd = seed_cwd(tmp.path());
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+    let child = tokio::process::Command::new(launched_hallouminate_binary())
         .arg("daemon")
         .arg("--config")
         .arg(&config)
@@ -6016,7 +6036,7 @@ async fn stale_rebuild_refuses_working_directory_without_moving_data() {
         ),
     )
     .expect("config");
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+    let child = tokio::process::Command::new(launched_hallouminate_binary())
         .arg("daemon")
         .arg("--config")
         .arg(&config)
