@@ -167,6 +167,9 @@ pub(super) fn spawn_detached_daemon(exe: &Path, log_path: &Path) -> anyhow::Resu
 /// running binary.
 const DELETED_EXE_SUFFIX: &str = " (deleted)";
 
+/// Directory that holds npm packages, directly or under an `@scope`.
+const NODE_MODULES: &str = "node_modules";
+
 /// Kernel link to the image of this process. It stays executable after an
 /// upgrade unlinks the binary file.
 #[cfg(target_os = "linux")]
@@ -187,24 +190,20 @@ fn respawn_executable(current: PathBuf, own_image: Option<&Path>) -> PathBuf {
     if current.exists() {
         return current;
     }
-    let replaced = current
-        .to_str()
-        .and_then(|path| path.strip_suffix(DELETED_EXE_SUFFIX))
-        .map(PathBuf::from);
-    if let Some(replaced) = replaced {
-        let retired = retired_npm_package(&replaced);
-        for upgraded in [Some(replaced), retired].into_iter().flatten() {
-            if !upgraded.exists() {
-                continue;
-            }
-            tracing::info!(
-                target: "hallouminate::daemon",
-                replaced = %current.display(),
-                upgraded = %upgraded.display(),
-                "running binary was replaced; spawning the daemon from the upgraded binary",
-            );
-            return upgraded;
-        }
+    let replaced = strip_deleted_suffix(&current);
+    let upgraded = match replaced {
+        Some(replaced) if replaced.exists() => Some(replaced),
+        Some(replaced) => retired_npm_package(&replaced),
+        None => None,
+    };
+    if let Some(upgraded) = upgraded {
+        tracing::info!(
+            target: "hallouminate::daemon",
+            replaced = %current.display(),
+            upgraded = %upgraded.display(),
+            "running binary was replaced; spawning the daemon from the upgraded binary",
+        );
+        return upgraded;
     }
     let Some(own_image) = own_image else {
         return current;
@@ -219,26 +218,66 @@ fn respawn_executable(current: PathBuf, own_image: Option<&Path>) -> PathBuf {
     own_image.to_path_buf()
 }
 
-/// Maps the first `.<name>-<suffix>` component of `path` to `<name>` when
-/// that sibling directory exists.
+/// Returns `current` without the ` (deleted)` suffix, also for a path that
+/// is not UTF-8.
+#[cfg(unix)]
+fn strip_deleted_suffix(current: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let replaced = current
+        .as_os_str()
+        .as_bytes()
+        .strip_suffix(DELETED_EXE_SUFFIX.as_bytes())?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(replaced)))
+}
+
+/// Returns `current` without the ` (deleted)` suffix.
+#[cfg(not(unix))]
+fn strip_deleted_suffix(current: &Path) -> Option<PathBuf> {
+    let replaced = current.to_str()?.strip_suffix(DELETED_EXE_SUFFIX)?;
+    Some(PathBuf::from(replaced))
+}
+
+/// Maps each `.<name>-<suffix>` package directory of `path` to `<name>` and
+/// returns the first mapped path that exists.
 ///
 /// npm renames a package directory this way before it deletes it during an
-/// upgrade, while the new package lands at `<name>`.
+/// upgrade, while the new package lands at `<name>`. Only a package
+/// directory in `node_modules` or in a `node_modules/@scope` qualifies, so a
+/// dotted ancestor such as `~/.npm-global` does not match.
 fn retired_npm_package(path: &Path) -> Option<PathBuf> {
-    let mut live = PathBuf::new();
+    let mut parent = PathBuf::new();
     let mut components = path.components();
     while let Some(component) = components.next() {
         let name = component.as_os_str();
         if let Some(package) = name.to_str().and_then(npm_live_name)
-            && live.join(package).is_dir()
+            && holds_npm_packages(&parent)
         {
-            live.push(package);
-            live.extend(components);
-            return Some(live);
+            let mut live = parent.join(package);
+            live.extend(components.clone());
+            if live.exists() {
+                return Some(live);
+            }
         }
-        live.push(name);
+        parent.push(name);
     }
     None
+}
+
+/// Returns whether `dir` is a `node_modules` directory or an `@scope`
+/// directory in one.
+fn holds_npm_packages(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == NODE_MODULES {
+        return true;
+    }
+    if !name.starts_with('@') {
+        return false;
+    }
+    dir.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|scope_parent| scope_parent == NODE_MODULES)
 }
 
 /// Returns `<name>` from a retired npm package directory `.<name>-<suffix>`.
@@ -549,6 +588,47 @@ mod tests {
     }
 
     #[test]
+    fn an_npm_prefix_with_a_dotted_ancestor_respawns_the_live_package() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("npm"))?;
+        let scope = dir
+            .path()
+            .join(".npm-global")
+            .join("lib")
+            .join("node_modules")
+            .join("@paulnsorensen");
+        let upgraded = scope
+            .join("hallouminate-nightly")
+            .join("bin")
+            .join("hallouminate");
+        std::fs::create_dir_all(upgraded.parent().expect("bin dir"))?;
+        std::fs::write(&upgraded, b"")?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dotted_directory_outside_node_modules_respawns_the_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let planted = dir.path().join("foo").join("bin").join("hallouminate");
+        std::fs::create_dir_all(planted.parent().expect("bin dir"))?;
+        std::fs::write(&planted, b"")?;
+        let replaced = dir
+            .path()
+            .join(".foo-bar")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
     fn npm_live_name_reads_retired_package_directories() {
         assert_eq!(
             npm_live_name(".hallouminate-nightly-qNmSjDa3"),
@@ -566,7 +646,7 @@ mod tests {
         let scope = dir.path().join("node_modules").join("@paulnsorensen");
         let bin = scope.join("hallouminate-nightly").join("bin");
         std::fs::create_dir_all(&bin)?;
-        std::os::unix::fs::symlink("/bin/sh", bin.join("hallouminate"))?;
+        std::os::unix::fs::symlink("/usr/bin/true", bin.join("hallouminate"))?;
         let replaced = scope
             .join(".hallouminate-nightly-qNmSjDa3")
             .join("bin")
@@ -578,6 +658,24 @@ mod tests {
         );
         let exe = respawn_executable(replaced, None);
         spawn_detached_daemon(&exe, &log_path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_executable_with_a_non_utf8_path_respawns_the_upgraded_binary()
+    -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir()?;
+        let upgraded = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"halloum\xffinate"));
+        std::fs::write(&upgraded, b"")?;
+        let replaced = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"halloum\xffinate (deleted)"));
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
         Ok(())
     }
 
