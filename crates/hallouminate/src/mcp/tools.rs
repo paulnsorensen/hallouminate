@@ -949,7 +949,7 @@ impl HallouminateTools {
     }
 
     #[tool(
-        description = "Write a markdown file under the corpus' single configured root, creating parent directories as needed, then refresh just that file's LanceDB rows. Alternatively pass items (1–20), sharing cwd and corpus, with each item's path, content, overwrite and edit fields. Never mix items with single-file fields. Batch results are ordered {results:[{index,path,result}|{index,path,error:{code,message,data?}}]}. Writes run sequentially; item errors do not undo successes or stop later items. Duplicate paths observe earlier writes. Other clients can interleave. Transport failures leave completion uncertain: inspect files before retrying; no automatic retry or rollback. Serialized batches must fit the 4 MiB IPC frame. Requires a single-root corpus — multi-root corpora are read- and search-only and reject writes. Atomic write, no-symlink-follow. Stores content verbatim — no markdown schema imposed. Returns advisory lint `warnings` (empty-destination links, empty mermaid blocks, heading-level jumps) without blocking or altering the write. For updates, call `read_markdown` first, then re-call with `overwrite=true`. For a targeted edit instead of a whole-file write, set exactly ONE of: `under_heading` (splice `content` into an existing heading's section; `position` = `append` (default, before the next same-or-higher heading) or `prepend` (right after the heading line)); `replace_lines` ({start, end}, 1-based inclusive, replace that line range with `content`); or `replace_match` (replace the unique literal occurrence of the given substring with `content`). All three require the file to already exist and ignore `overwrite`. Setting more than one is rejected. A missing/duplicate heading, an out-of-range line range, or a substring with zero or multiple matches is rejected with InvalidParams. Authoring rules (REQUIRED). ONE TOPIC PER FILE: the chunker splits on headings, so unrelated topics in one file rank together. FIRST NON-BLANK LINE IS H1: `# Topic Name`, after the closing `---` of optional frontmatter; the H1 is the breadcrumb root and the index gloss. FILE STEM MATCHES THE SLUG: \"Corpus walker\" → `corpus-walker.md`, lowercase kebab case, `.md` only. LEAD WITH THE CONCLUSION: cite code as `path:line` (`src/domain/corpus/walker.rs:42`), prefer concrete examples, and aim for 50-150 lines. OPTIONAL FRONTMATTER: a `---` fence on line 1, key/value lines, then a closing `---`. Keys: `status` (draft|reviewed|trusted|deprecated, case-insensitive), `owner`, `last_verified`, `confidence`, `sources`. Unknown keys are ignored. Indexing strips the block, and citations keep the on-disk lines. A malformed block stays in the body with one advisory warning. INDEX LINKS: after each write or delete, the daemon refreshes the link list between `<!-- HALLOUMINATE:INDEX-START -->` and `<!-- HALLOUMINATE:INDEX-END -->` in each ancestor `index.md`, scaffolds a missing `index.md`, and keeps prose outside the markers; remove the markers to opt out. Link files as `[stem](./stem.md)` and directories as `[subdir/](./subdir/index.md)`. FOOTNOTES: put `[^N]` after each non-obvious claim (path, line, URL, version, or derived fact) and a matching `[^N]: src/app/daemon/server.rs:42` definition at the end of the file; `read_markdown` with `footnotes: \"only\"` returns the citations without the body.",
+        description = "Write a markdown file under the corpus' single configured root, creating parent directories as needed, then refresh just that file's LanceDB rows. Alternatively pass items (1–20), sharing cwd and corpus, with each item's path, content, overwrite and edit fields. Never mix items with single-file fields. Batch results are ordered {results:[{index,path,result}|{index,path,error:{code,message,data?}}]}. Writes run sequentially; item errors do not undo successes or stop later items. Duplicate paths observe earlier writes. Other clients can interleave. Transport failures leave completion uncertain: inspect files before retrying; no automatic retry or rollback. Serialized batches must fit the 4 MiB IPC frame. Requires a single-root corpus — multi-root corpora are read- and search-only and reject writes. Atomic write, no-symlink-follow. Stores content verbatim — no markdown schema imposed. Returns advisory lint `warnings` (empty-destination links, empty mermaid blocks, heading-level jumps) without blocking or altering the write. For updates, call `read_markdown` first, then re-call with `overwrite=true`. For a targeted edit instead of a whole-file write, set exactly ONE of: `under_heading` (splice `content` into an existing heading's section; `position` = `append` (default, before the next same-or-higher heading) or `prepend` (right after the heading line)); `replace_lines` ({start, end}, 1-based inclusive, replace that line range with `content`); or `replace_match` (replace the unique literal occurrence of the given substring with `content`). All three require the file to already exist and ignore `overwrite`. Setting more than one is rejected. A missing/duplicate heading, an out-of-range line range, or a substring with zero or multiple matches is rejected with InvalidParams. Authoring rules (REQUIRED). ONE TOPIC PER FILE: the chunker splits on headings, so unrelated topics in one file rank together. FIRST NON-BLANK LINE IS H1: `# Topic Name`, after the closing `---` of optional frontmatter; the H1 is the breadcrumb root and the index gloss. FILE STEM MATCHES THE SLUG: \"Corpus walker\" → `corpus-walker.md`, lowercase kebab case, `.md` only. LEAD WITH THE CONCLUSION: cite code as `path:line` (`src/domain/corpus/walker.rs:42`), prefer concrete examples, and aim for 50-150 lines. OPTIONAL FRONTMATTER: a `---` fence on line 1, key/value lines, then a closing `---`. Keys: `status` (draft|reviewed|trusted|deprecated, case-insensitive), `owner`, `last_verified`, `confidence`, `sources`. Unknown keys are ignored. Indexing strips the block, and citations keep the on-disk lines. A malformed block stays in the body with one advisory warning. INDEX LINKS: after each write or delete, the daemon refreshes the link list between `<!-- HALLOUMINATE:INDEX-START -->` and `<!-- HALLOUMINATE:INDEX-END -->` in each ancestor `index.md`, scaffolds a missing `index.md`, and keeps prose outside the markers; remove the markers to opt out. Link files as `[stem](./stem.md)` and directories as `[subdir/](./subdir/index.md)`. FOOTNOTES: put `[^N]` after each non-obvious claim (path, line, URL, version, or derived fact) and a matching `[^N]: src/app/daemon/server.rs:42` definition at the end of the file; `read_markdown` with `footnotes: \"only\"` returns only the citations in its text block; `structuredContent.content` keeps the full body.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1724,7 +1724,6 @@ mod tests {
             .description
             .expect("add_markdown tool has a description")
             .to_lowercase();
-        let instructions = SERVER_INSTRUCTIONS.to_lowercase();
         let rules = [
             "one topic per file",
             "first non-blank line is h1",
@@ -1742,8 +1741,22 @@ mod tests {
         ];
         for rule in rules {
             assert!(
-                instructions.contains(rule) || description.contains(rule),
-                "neither SERVER_INSTRUCTIONS nor the add_markdown description states `{rule}`"
+                description.contains(rule),
+                "the add_markdown description must state `{rule}`"
+            );
+        }
+        let instructions = SERVER_INSTRUCTIONS.to_lowercase();
+        let headline_rules = [
+            "one topic per file",
+            "first non-blank line is h1",
+            "file stem matches the slug",
+            "lead with the conclusion",
+            "[^n]",
+        ];
+        for rule in headline_rules {
+            assert!(
+                instructions.contains(rule),
+                "the SERVER_INSTRUCTIONS authoring summary must state `{rule}`"
             );
         }
     }
