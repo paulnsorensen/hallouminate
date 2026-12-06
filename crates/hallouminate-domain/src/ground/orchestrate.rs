@@ -648,7 +648,8 @@ pub async fn ground_union_inventoried(
 /// that the `top_files` cut uses. Each entry keeps the heading path and
 /// line range of the first chunk of its file, which is the best chunk.
 /// When two roots of one corpus hold the same relative path, those entries
-/// use the absolute path so that each entry stays distinct.
+/// use the absolute path so that each entry stays distinct. A ` [<corpus>]`
+/// key suffix is removed only when the file name itself does not end with it.
 /// Warnings, stats, and the query stay unchanged.
 ///
 /// # Examples
@@ -749,6 +750,9 @@ pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> Gr
         };
         let path = match (path, shared) {
             (Some(path), false) => path,
+            (Some(path), true) if std::path::Path::new(&absolute_path).ends_with(&path) => {
+                absolute_path
+            }
             (Some(_), true) | (None, false | true) => {
                 let suffix = format!(" [{corpus}]");
                 match absolute_path.strip_suffix(&suffix) {
@@ -2500,6 +2504,50 @@ mod tests {
                 ("docs", "/b/guide.md"),
                 ("docs", "other.md"),
                 ("wiki", "guide.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn into_paths_keeps_a_literal_corpus_suffix_in_a_file_name() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "/a/Release notes [docs]".to_string(),
+            paths_doc("docs", "Release notes [docs]", 0.9),
+        );
+        docs.insert(
+            "/b/Release notes [docs]".to_string(),
+            paths_doc("docs", "Release notes [docs]", 0.8),
+        );
+        docs.insert(
+            "/a/guide.md".to_string(),
+            paths_doc("docs", "guide.md", 0.7),
+        );
+        docs.insert(
+            "/b/guide.md [docs]".to_string(),
+            paths_doc("docs", "guide.md", 0.6),
+        );
+        let response = GroundResponse {
+            query: "q".into(),
+            took_ms: 0,
+            stats: Stats::default(),
+            docs,
+            files: Vec::new(),
+            code: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let response = into_paths(response, None);
+        let mut got = Vec::new();
+        for file in &response.files {
+            got.push(file.path.as_str());
+        }
+        assert_eq!(
+            got,
+            vec![
+                "/a/Release notes [docs]",
+                "/b/Release notes [docs]",
+                "/a/guide.md",
+                "/b/guide.md",
             ]
         );
     }
