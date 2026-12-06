@@ -5170,7 +5170,11 @@ async fn ground_paths_output_returns_compact_ranked_files() {
     let Some(docs) = value["docs"].as_object() else {
         panic!("docs must be an object: {value}");
     };
-    assert_eq!(docs.len(), 7, "default top_files keeps every matching file");
+    assert_eq!(
+        docs.len(),
+        5,
+        "default top_files caps the seven matching files at five"
+    );
     for doc in docs.values() {
         assert_eq!(
             object_keys(doc),
