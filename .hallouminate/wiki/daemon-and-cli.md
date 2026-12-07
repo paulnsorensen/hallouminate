@@ -67,6 +67,30 @@ load duplicate models.[^2]
 [^2]: `crates/hallouminate-daemon/src/bootstrap.rs:24-26,94-153`; `crates/hallouminate-daemon/src/server.rs:119-128`
 [^3]: `serve_with_config` (`crates/hallouminate-daemon/src/server.rs:119-128`), the `run_daemon` doc (`server.rs:56-59`), `acquire_single_instance` (`server.rs:818-848`), `serve_with_idle_timeout` (`server.rs:505-508`); PR #790.
 
+## Daemon respawn after an upgrade replaces the binary
+
+A long-lived `hallouminate serve` process can outlive its own binary. An npm
+upgrade deletes the binary of each running process. `current_exe()` then
+names `<path> (deleted)`, and a daemon respawn from that path failed with
+only `No such file or directory (os error 2)`.[^respawn]
+
+`respawn_executable` in `crates/hallouminate-daemon/src/bootstrap.rs` now
+resolves the binary in this order:
+
+1. The current path, when it still exists.
+2. The path without the ` (deleted)` suffix, when a new binary is there.
+3. The live npm package. npm moves the old package to a `.<name>-<suffix>`
+   directory, and the resolver maps that directory to `<name>`. It accepts
+   only package directories in `node_modules` or `node_modules/@scope`.
+4. The image of the running process. This starts the old version, so the
+   daemon logs a warning to restart the MCP server.
+
+When the spawn still fails, `connect_or_spawn` in
+`crates/hallouminate-daemon/src/client.rs` returns a retryable error that
+names the socket and the cause.[^respawn]
+
+[^respawn]: crates/hallouminate-daemon/src/bootstrap.rs::respawn_executable; crates/hallouminate-daemon/src/client.rs::connect_or_spawn; PR #880
+
 ## Wire protocol
 
 JSON-lines over the socket: one request line in, one response line
