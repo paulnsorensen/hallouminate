@@ -800,7 +800,23 @@ mod tests {
             "embeddings on by default in template"
         );
         assert_eq!(cfg.embeddings.model, "snowflake/snowflake-arctic-embed-s");
-        assert_eq!(cfg.search.top_files_default, 10);
+        assert_eq!(cfg.search.top_files_default, 5);
+        assert_eq!(cfg.search.chunks_per_file_default, 2);
+    }
+
+    #[test]
+    fn default_template_leaves_file_and_chunk_caps_to_built_in_defaults() {
+        let template: toml::Value =
+            toml::from_str(DEFAULT_TEMPLATE).expect("template must be valid TOML");
+        let Some(toml::Value::Table(search)) = template.get("search") else {
+            panic!("template must keep a `[search]` table");
+        };
+        for key in ["top_files_default", "chunks_per_file_default"] {
+            assert!(
+                !search.contains_key(key),
+                "template must not pin `search.{key}`: a pinned value counts as a user override after the built-in default changes"
+            );
+        }
     }
 
     #[test]

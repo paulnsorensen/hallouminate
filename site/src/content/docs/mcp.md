@@ -59,8 +59,8 @@ LanceDB, and rolls up per-file with breadcrumb context. Params: `query`
 (required), `corpus`, `top_files`, `chunks_per_file`, `limit`, `snippet_chars`,
 `footnotes`, `match`, `group_by`, `output`.
 Returns a ripgrep-style outline in `content` and the full structured response
-in `structuredContent.docs`. Defaults come from config: `top_files=10`,
-`chunks_per_file=3`, `limit=50`. A snippet holds at most 240 characters of the
+in `structuredContent.docs`. Defaults come from config: `top_files=5`,
+`chunks_per_file=2`, `limit=50`. A snippet holds at most 240 characters of the
 chunk, with each whitespace run collapsed to one space. `snippet_chars` trims
 it further. Call `read_markdown` for the full text.
 

@@ -3835,6 +3835,153 @@ async fn daemon_multi_root_ground_unions_roots_and_retains_internal_provenance()
     assert_eq!(snapshot_b.file_ref, path_b);
 }
 
+/// Twelve files, each with four sections that all hold the query token, so
+/// every file cap and chunk cap under test is the binding limit. Each
+/// section fills more than half of the chunk token budget, so the chunker
+/// keeps every section as its own chunk.
+fn write_ground_caps_fixture(root: &Path) {
+    std::fs::create_dir_all(root).expect("mkdir caps root");
+    for file in 0..12 {
+        let mut body = format!("# Caps file {file}\n");
+        for section in 0..4 {
+            let sentence =
+                format!("groundcapstoken section {section} of file {file} carries filler text. ");
+            body.push_str(&format!(
+                "\n## Section {section}\n\n{}\n",
+                sentence.repeat(20)
+            ));
+        }
+        std::fs::write(root.join(format!("caps-{file}.md")), body).expect("write caps file");
+    }
+}
+
+fn cfg_ground_caps_corpus(ground: &Path, root: &Path, search: &str) -> Config {
+    let toml = format!(
+        r#"
+[[corpus]]
+name = "caps"
+paths = [{r}]
+globs = ["**/*.md"]
+
+[storage]
+ground_dir = {g}
+
+[embeddings]
+enabled = false
+{search}"#,
+        r = toml::Value::String(root.display().to_string()),
+        g = toml::Value::String(ground.display().to_string()),
+    );
+    toml::from_str(&toml).expect("ground caps corpus toml parses")
+}
+
+async fn ground_caps_through_ipc(
+    client: &hallouminate_daemon::DaemonClient,
+    cwd: &Path,
+    top_files: Option<usize>,
+    chunks_per_file: Option<usize>,
+) -> GroundResult {
+    let wire = daemon_ok_payload(
+        client
+            .call_raw(DaemonRequest::new(
+                cwd.to_path_buf(),
+                DaemonRequestPayload::Ground(GroundRequest {
+                    query: "groundcapstoken".into(),
+                    corpus: Some("caps".into()),
+                    top_files,
+                    chunks_per_file,
+                    limit: None,
+                    snippet_chars: None,
+                    footnote_mode: Default::default(),
+                    match_mode: Default::default(),
+                    group_by: Default::default(),
+                    output: Default::default(),
+                }),
+            ))
+            .await
+            .expect("ground caps through daemon IPC"),
+        "ground",
+    );
+    serde_json::from_value(wire).expect("decode ground caps result")
+}
+
+fn chunk_counts(result: &GroundResult) -> Vec<usize> {
+    let mut counts = Vec::new();
+    for doc in result.response.docs.values() {
+        counts.push(doc.chunks.len());
+    }
+    counts
+}
+
+#[tokio::test]
+async fn daemon_ground_applies_default_and_explicit_file_and_chunk_caps() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("caps");
+    write_ground_caps_fixture(&root);
+    let cfg = cfg_ground_caps_corpus(&tmp.path().join("ground"), &root, "");
+    let harness = DaemonHarness::spawn(cfg).await;
+    let client = connect_at(harness.socket()).await.expect("connect");
+    let (report, _) = index_corpus_through_ipc(&client, harness.cwd(), "caps").await;
+    assert_eq!(report.corpora[0].files_upserted, 12, "{report:#?}");
+    assert_eq!(report.corpora[0].chunks_inserted, 48, "{report:#?}");
+
+    let defaults = ground_caps_through_ipc(&client, harness.cwd(), None, None).await;
+    assert_eq!(
+        defaults.response.docs.len(),
+        5,
+        "default top_files must return 5 files: {:#?}",
+        defaults.response.docs
+    );
+    assert_eq!(
+        chunk_counts(&defaults),
+        vec![2; 5],
+        "default chunks_per_file must return 2 chunks per file"
+    );
+
+    let explicit = ground_caps_through_ipc(&client, harness.cwd(), Some(7), Some(3)).await;
+    assert_eq!(
+        explicit.response.docs.len(),
+        7,
+        "an explicit top_files must override the default: {:#?}",
+        explicit.response.docs
+    );
+    assert_eq!(
+        chunk_counts(&explicit),
+        vec![3; 7],
+        "an explicit chunks_per_file must override the default"
+    );
+}
+
+#[tokio::test]
+async fn daemon_ground_takes_file_cap_from_search_config() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("caps");
+    write_ground_caps_fixture(&root);
+    let cfg = cfg_ground_caps_corpus(
+        &tmp.path().join("ground"),
+        &root,
+        "\n[search]\ntop_files_default = 10\n",
+    );
+    let harness = DaemonHarness::spawn(cfg).await;
+    let client = connect_at(harness.socket()).await.expect("connect");
+    let (report, _) = index_corpus_through_ipc(&client, harness.cwd(), "caps").await;
+    assert_eq!(report.corpora[0].files_upserted, 12, "{report:#?}");
+    assert_eq!(report.corpora[0].chunks_inserted, 48, "{report:#?}");
+
+    let configured = ground_caps_through_ipc(&client, harness.cwd(), None, None).await;
+    assert_eq!(
+        configured.response.docs.len(),
+        10,
+        "[search] top_files_default must override the built-in default: {:#?}",
+        configured.response.docs
+    );
+    assert_eq!(
+        chunk_counts(&configured),
+        vec![2; 10],
+        "an unset chunks_per_file_default keeps the built-in default"
+    );
+}
+
 #[tokio::test]
 async fn daemon_read_markdown_resolves_file_under_a_non_first_root() {
     // Curd B core fix: a file that lives under the SECOND configured root is
