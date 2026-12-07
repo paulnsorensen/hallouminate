@@ -56,8 +56,9 @@ To skip inherited global corpora, set `inherit_global_corpora = false`
 ## Server instructions lead with a consumer loop
 
 `SERVER_INSTRUCTIONS` in `crates/hallouminate/src/mcp/tools.rs` opens with a
-numbered "Consumer loop" for agents that read the wiki. A test holds the text
-to a 4,000-character budget. PR #879 cut it from 7,545 to 2,557
+numbered "Consumer loop" for agents that read the wiki. One test holds the
+text to a 4,000-character budget. A second test requires the loop to end
+within the first 2,000 characters. PR #879 cut the text from 7,545 to 2,557
 characters.[^consumer-loop]
 
 Why: Claude Code truncates server instructions after about 4.8K characters,
@@ -134,17 +135,24 @@ smaller values on almost every call. Of 623 Claude calls that set
 Gotcha: a baseline config from an older `hallouminate config init` pins
 `top_files_default = 10` and `chunks_per_file_default = 3`. `merge_scalar`
 in `crates/hallouminate-config/src/lib.rs` treats a layer value equal to
-the built-in default as unset. After the default change, the two old lines
-count as user overrides. They keep the old caps, and a repo config that sets
-a different value for either key fails as a scalar conflict. Delete the two
-lines to get the new defaults. Issue #893 tracks this.[^ground-defaults]
+the built-in default as unset (see [[config-layering]] § Merge semantics).
+After the default change, the two old lines count as user overrides, and
+they keep the old caps. A repo value of 5 or 2 equals the new built-in
+default, so it counts as unset and the old baseline value still applies.
+Any other different repo value for either key fails as a scalar conflict.
+Delete the two lines to get the new defaults. Issue #893 tracks
+this.[^ground-defaults]
+
+A new `config init` template leaves both keys out, and a test guards that.
+Only a baseline from before PR #881 pins the old values.[^ground-defaults]
 
 A `ground` snippet holds at most 240 characters even without
 `snippet_chars`; `snippet_chars` trims it further.[^ground-description]
 
 #### `ground` paths output locates files
 
-`output: "paths"` makes `ground` a compact file locator. It works with both
+`output: "paths"` makes `ground` a compact file locator. The CLI exposes it
+as `hallouminate ground --output paths`. It works with both
 `match` modes. The response has an empty `docs` object and a `files` array in
 rank order. The response has no `files` field when no file
 matches.[^paths-output]
@@ -405,8 +413,8 @@ that's exactly the multi-process race the daemon exists to prevent.
 [^phrase-body]: crates/hallouminate-domain/src/search/phrase.rs::search_phrase_in and ::body_occurrence_count; crates/hallouminate-adapters/src/lance.rs::retrieve_phrase_with and test retrieve_phrase_scans_body_text_not_summary_only_rows; PR #586
 
 [^ground-description]: crates/hallouminate/src/mcp/tools.rs (`ground` tool description and test `ground_description_stays_short_and_names_the_key_fields`); site/src/content/docs/mcp.md; PR #878
-[^ground-defaults]: crates/hallouminate-config/src/lib.rs (`DEFAULT_TOP_FILES`, `DEFAULT_CHUNKS_PER_FILE`, `merge_scalar`); PR #881; https://github.com/paulnsorensen/hallouminate/issues/893
+[^ground-defaults]: crates/hallouminate-config/src/lib.rs (`DEFAULT_TOP_FILES`, `DEFAULT_CHUNKS_PER_FILE`, `merge_scalar`); crates/hallouminate/src/cli/config.rs test `default_template_leaves_file_and_chunk_caps_to_built_in_defaults`; PR #881; https://github.com/paulnsorensen/hallouminate/issues/893
 [^paths-output]: crates/hallouminate/src/mcp/tools.rs::GroundParams (`output`); crates/hallouminate-domain/src/ground/orchestrate.rs::into_paths; PR #882
-[^consumer-loop]: crates/hallouminate/src/mcp/tools.rs::SERVER_INSTRUCTIONS and test `consumer_loop_leads_server_instructions`; PR #879
+[^consumer-loop]: crates/hallouminate/src/mcp/tools.rs::SERVER_INSTRUCTIONS and tests `server_instructions_fit_the_length_budget` and `consumer_loop_leads_server_instructions`; PR #879
 
 _Source: PR #561, issue #453, PR #586, and PRs #878, #879, #881, #882 · Updated: 2026-12-07 · Supersedes: singular-only markdown call documentation, first-root write wording, phrase matching on breadcrumb or summary text, and the 10-file, 3-chunk `ground` defaults_
