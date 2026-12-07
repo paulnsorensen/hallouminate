@@ -25,6 +25,12 @@ A `permissions:` block on a job that `uses:` a reusable workflow REPLACES the wo
 
 `hallouminate --version` prints `hallouminate X.Y.Z (<build label>)` since PR #790, for example `hallouminate 0.12.2 (stable)`. The wrapper package version (`0.0.0-experimental.N.M`) never appears in binary output. The smoke assertion greps for `^hallouminate <semver>` — the first cut anchored on bare `^<semver>` and failed all 10 attempts despite exit 0 (fixed 2026-07-12).
 
+## Nightly runs queue, and the smoke test waits about 15 minutes
+
+nightly.yml sets `cancel-in-progress: false` on the `nightly-<ref>` concurrency group. A run in progress always finishes. GitHub keeps only the newest waiting run for the group, so the newest commit runs next and older waiting runs are replaced. Before this change, a newer push to `main` cancelled the run in progress. A run takes about 50 minutes, so 41 of the last 60 runs were cancelled and 18 succeeded. A cancelled run keeps the archives it already uploaded, so the `nightly` release held archives from different commits, and the npm package was five days old. The cost of queueing: the nightly for the newest commit can lag by up to one run.
+
+The step "Smoke test pinned nightly version" retries `npx --yes "${PKG}@${VERSION}" --version` 30 times, 30 seconds apart. The npm registry can serve a new version more than 5 minutes after `npm publish` returns. In run 478 (id 47758804969) the delay was 5 minutes 9 seconds, and all 10 attempts of the old budget (about 4.5 minutes) failed with `ETARGET` on both legs, although the package was fine.
+
 ## macOS CI flake on the idle-exit daemon test (fixed)
 
 `idle_exit_removes_socket_and_lockfile_and_refuses_new_connections` could fail on macOS with `WouldBlock` re-flocking the single-instance lockfile: the test relocked immediately after the serve future returned, racing the async drop of the lock-holding fd. Fixed in [PR #210](https://github.com/paulnsorensen/hallouminate/pull/210) ([issue #207](https://github.com/paulnsorensen/hallouminate/issues/207)) with a bounded 2s retry that only retries `EWOULDBLOCK`. If it reappears, the panic line is tests/daemon.rs ~1790.
