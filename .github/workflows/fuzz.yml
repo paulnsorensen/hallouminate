@@ -4,7 +4,8 @@ name: Fuzz
 #
 # - build: a PR that touches the parsers or the fuzz crate builds every target
 #   and replays the seeds and the newest daily corpus once. The harness cannot
-#   rot, and a PR never fails on a random new input.
+#   rot, and a PR never fails on a random new input. A Cargo.lock-only change
+#   does not start this job; the daily run builds with the new lockfile.
 # - fuzz: a daily run fuzzes each target on all runner cores from the newest
 #   fuzz-corpus-<target> artifact, then uploads the minimized corpus as a new
 #   artifact and crash inputs as fuzz-crash-<target>.
@@ -23,7 +24,6 @@ on:
     paths:
       - "fuzz/**"
       - "crates/hallouminate-domain/**"
-      - "Cargo.lock"
       - ".github/workflows/fuzz.yml"
   schedule:
     - cron: "17 4 * * *"

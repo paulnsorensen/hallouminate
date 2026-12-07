@@ -39,11 +39,23 @@ permissions:
 # If there's a prerelease-style suffix to the version, then the release(s)
 # will be marked as a prerelease.
 on:
+  # On a PR this runs only `dist plan`. Hand-edited (allow-dirty = ["ci"]):
+  # run it only when the release plan inputs change.
   pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "dist-workspace.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish-npm.yml"
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
 
+# A new push to a PR cancels the older run. Tag runs never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
   plan:

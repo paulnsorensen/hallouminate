@@ -2609,6 +2609,9 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }
+        // `wait_for` spins without advancing the paused clock, so an ambient
+        // non-`Ok` debt reading parks catch-up in its debt-gate sleep forever.
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;

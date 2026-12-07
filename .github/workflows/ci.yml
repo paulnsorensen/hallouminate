@@ -1,10 +1,25 @@
 name: CI
 
+# Runner load rules (the account runs at most 20 jobs at once):
+# - No `labeled` trigger. Dependabot adds labels one by one after it opens a
+#   PR, and each label started one more full run on the same commit.
+# - A new push to a PR cancels the older run of that PR. Runs on main, on the
+#   schedule, and from workflow_dispatch get their own group and never cancel.
+# - `setup` decides from the PR diff which platform jobs can break. Pushes to
+#   main, the daily schedule, and workflow_dispatch run every job.
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    # Daily full run, including Windows and macOS. A merge that GitHub
+    # auto-merge does with GITHUB_TOKEN starts no push run on main.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -15,6 +30,8 @@ env:
 jobs:
   npm-installer:
     name: npm installer (${{ matrix.os }})
+    needs: setup
+    if: needs.setup.outputs.npm == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +49,8 @@ jobs:
 
   windows:
     name: Windows MSVC verification
+    needs: setup
+    if: needs.setup.outputs.windows == 'true'
     runs-on: windows-2025
     # A run with no build cache takes about 60 minutes: `just verify` builds
     # with one Cargo job. A job that is cancelled at the limit saves no cache,
@@ -90,6 +109,8 @@ jobs:
 
   verification-lease:
     name: verification lease (${{ matrix.os }})
+    needs: setup
+    if: needs.setup.outputs.lease == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -106,51 +127,94 @@ jobs:
 
   setup:
     name: setup
-    # Pick the build & test OS matrix: ubuntu on every event, macOS only on
-    # main pushes or a PR labeled `ci:macos`. Keeps PR wall-clock and macOS
-    # runner minutes down while preserving full macOS coverage on main and on
-    # demand.
+    # Pick the build & test OS matrix and the platform jobs this run needs.
+    # macOS: ubuntu on every event, macOS only off pull requests or on a PR
+    # labeled `ci:macos`. The label takes effect on the next push or reopen.
+    # Windows, npm installer, and verification lease: every job off pull
+    # requests. On a pull request, only when the diff touches a path that can
+    # break that job. Any doubt runs the job.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       os: ${{ steps.pick.outputs.os }}
+      windows: ${{ steps.pick.outputs.windows }}
+      npm: ${{ steps.pick.outputs.npm }}
+      lease: ${{ steps.pick.outputs.lease }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          # HEAD is the PR merge commit. Depth 2 also fetches its parents.
+          fetch-depth: 2
       - id: pick
         env:
           EVENT_NAME: ${{ github.event_name }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ] || printf '%s' "$LABELS" | jq -e 'index("ci:macos")' >/dev/null; then
+          if [ "$EVENT_NAME" != "pull_request" ] || printf '%s' "$LABELS" | jq -e 'index("ci:macos")' >/dev/null; then
             echo 'os=["ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
           else
             echo 'os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
           fi
 
-  fmt:
-    name: fmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        # installs the channel pinned in rust-toolchain.toml
-        run: rustup show && rustup component add rustfmt
-      - run: cargo fmt --all --check
+          # Return 0 when a change to this path cannot break the Windows job.
+          # ci.yml holds this filter, so a change to it runs Windows. Every
+          # path not listed here runs Windows: Rust sources, Cargo manifests
+          # and lockfile, toolchain and .cargo config, justfile, scripts/,
+          # npm/, eval/, plugin manifests, and new top-level directories.
+          windows_safe() {
+            case "$1" in
+              .github/workflows/ci.yml | .github/actions/* | tests/bdd/tokenizer.toml) return 1 ;;
+              .github/* | site/* | docs/* | .hallouminate/wiki/* | plugins/hallouminate/skills/* \
+                | .agents/skills/* | .claude/* | .cheese/* | fuzz/* | npm-nightly/* | tests/bdd/*) return 0 ;;
+              pyproject.toml | uv.lock | renovate.json | deny.toml | dist-workspace.toml | LICENSE | .gitignore) return 0 ;;
+              */*) return 1 ;;
+              *.md) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
 
-  deny:
-    name: deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check bans advisories
+          windows=true npm=true lease=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # HEAD^1 is the base branch tip, so this lists what the PR changes.
+            # -z: raw NUL-separated names. Without it, Git C-quotes a name with
+            # non-ASCII characters or quotes, and the patterns below miss it.
+            list="$(mktemp)"
+            if git diff -z --no-renames --name-only HEAD^1 HEAD >"$list" && [ -s "$list" ]; then
+              windows=false npm=false lease=false
+              while IFS= read -r -d '' file; do
+                windows_safe "$file" || windows=true
+                case "$file" in
+                  # npm/test reads ci.yml, Cargo.toml, and dist-workspace.toml.
+                  .github/workflows/ci.yml | npm/* | Cargo.toml | dist-workspace.toml) npm=true ;;
+                esac
+                case "$file" in
+                  .github/workflows/ci.yml | justfile | scripts/verify.py | scripts/test_verify.py) lease=true ;;
+                esac
+              done <"$list"
+              # A PR controls these names. Pause workflow commands so a name
+              # such as `::error::x` prints as text.
+              token="$(openssl rand -hex 16)"
+              echo "::stop-commands::$token"
+              echo "changed files:"
+              tr '\0' '\n' <"$list"
+              echo "::$token::"
+            else
+              echo "::warning::could not list the changed files; running every job"
+            fi
+          fi
+          echo "windows=$windows npm=$npm lease=$lease"
+          {
+            echo "windows=$windows"
+            echo "npm=$npm"
+            echo "lease=$lease"
+          } >> "$GITHUB_OUTPUT"
 
+  # Not required by the ruleset. fmt shares this job to save a runner.
   clippy:
-    name: clippy
+    name: fmt & clippy
     runs-on: ubuntu-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -160,11 +224,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Rust toolchain
+        # installs the channel pinned in rust-toolchain.toml
+        run: rustup show && rustup component add rustfmt clippy
+      - name: fmt
+        run: cargo fmt --all --check
       - name: Install protoc
         # lance-encoding (via lancedb) runs a build script that needs protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Install Rust toolchain
-        run: rustup show && rustup component add clippy
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -173,6 +240,32 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  # The required `deny` check runs only the crate-boundary bans. A new RustSec
+  # advisory or a yanked crate applies to every branch at once, so it must not
+  # turn every open PR red. The `advisories` job reports it without blocking a
+  # merge, and security-recheck.yml opens an issue when main is affected.
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check bans
+
+  advisories:
+    name: advisories (not required)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
   build-test-matrix:
     name: build & test (${{ matrix.os }})
     # Windows runs the native verification gate in the separate windows job.
@@ -180,8 +273,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # OS set is computed by `setup`: ubuntu on every event, macOS only on
-        # main pushes or a `ci:macos`-labeled PR.
+        # OS set is computed by `setup`: ubuntu on every event, macOS off pull
+        # requests or on a `ci:macos`-labeled PR.
         os: ${{ fromJSON(needs.setup.outputs.os) }}
     runs-on: ${{ matrix.os }}
     env:
@@ -304,16 +397,47 @@ jobs:
 
   # Aggregation gate: the branch ruleset requires a single status check named
   # "build & test", but the matrix expands to "build & test (ubuntu-latest)" etc.
-  # This job collapses the matrix into one required context and fails unless
-  # the build-test matrix, the Windows job, the verification-lease matrix, and
-  # the npm-installer matrix all succeeded — so the required check stays stable
-  # when a matrix gains or loses an OS. The needs list is the only job list.
+  # This job collapses the gated jobs into one required context, so the
+  # required check stays stable when a matrix gains or loses an OS. The needs
+  # list is the only job list.
+  # A job may be skipped only when `setup` succeeded and chose not to run it.
+  # Any other result (failure, cancelled, or a skip after a `setup` failure)
+  # fails this check. always(), not !cancelled(): a cancelled run must also
+  # report a failure here, never a skip.
   build-test:
     name: build & test
-    needs: [build-test-matrix, windows, verification-lease, npm-installer]
+    needs: [setup, build-test-matrix, windows, verification-lease, npm-installer]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require all gated jobs to pass
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+        env:
+          SETUP: ${{ needs.setup.result }}
+          BUILD_TEST: ${{ needs.build-test-matrix.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          WANT_WINDOWS: ${{ needs.setup.outputs.windows }}
+          LEASE: ${{ needs.verification-lease.result }}
+          WANT_LEASE: ${{ needs.setup.outputs.lease }}
+          NPM: ${{ needs.npm-installer.result }}
+          WANT_NPM: ${{ needs.setup.outputs.npm }}
+        run: |
+          set -euo pipefail
+          status=0
+          gate() {
+            local job="$1" result="$2" wanted="$3"
+            if [ "$result" = "success" ]; then
+              echo "ok: $job"
+            elif [ "$result" = "skipped" ] && [ "$SETUP" = "success" ] && [ "$wanted" = "false" ]; then
+              echo "ok: $job skipped, the change cannot break it"
+            else
+              echo "::error::$job: $result"
+              status=1
+            fi
+          }
+          gate setup "$SETUP" true
+          gate "build & test matrix" "$BUILD_TEST" true
+          gate "Windows MSVC verification" "$WINDOWS" "$WANT_WINDOWS"
+          gate "verification lease" "$LEASE" "$WANT_LEASE"
+          gate "npm installer" "$NPM" "$WANT_NPM"
+          exit "$status"
