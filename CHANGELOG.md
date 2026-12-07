@@ -15,7 +15,7 @@ for each release window.
 
 ### Changed
 
-- Ground: a request without `top_files` or `chunks_per_file` returns at most 5 files and 2 chunks per file (was 10 and 3). `config init` no longer writes `top_files_default` and `chunks_per_file_default`
+- Ground: the built-in defaults change to 5 files and 2 chunks per file (were 10 and 3). They apply when a request omits `top_files` or `chunks_per_file` and the config sets no `top_files_default` or `chunks_per_file_default`. `output: "counts"` ignores `top_files` and can list more files. `config init` no longer writes the two default keys
 - MCP: the server instructions open with a short consumer loop and fit in 4,000 chars. The authoring rules move to the `add_markdown` tool description
 - MCP: the `ground` tool description drops from 4,164 to 913 chars. The response shape, score, fallback, and warning-code details move to the MCP page of the docs site
 - Dependencies: calamine 0.39, zip 9.9.0, rmcp 3.12.0, rust_xlsxwriter 0.104, toml 1.2.3, clap 4.6.10, Starlight 0.43.2
@@ -30,7 +30,7 @@ for each release window.
 
 ### Upgrade notes
 
-- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines to get the new defaults. While they stay, a repo config that sets either key to another value fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`). A repo value of 5 or 2 equals the built-in default, so it counts as unset and the old 10 or 3 stays
+- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines and restart the daemon to get the new defaults; a running daemon keeps the baseline config it read at startup. While they stay, a repo config that sets either key to another value fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`). A repo value of 5 or 2 equals the built-in default, so it counts as unset and the old 10 or 3 stays
 
 ## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
 
