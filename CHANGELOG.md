@@ -9,6 +9,28 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.13.0...HEAD)
 
+### Added
+
+- Ground: `output: "paths"` (CLI `--output paths`) returns a ranked file list with path, score, and the best chunk's heading and line range, without snippets
+
+### Changed
+
+- Ground: a request without `top_files` or `chunks_per_file` returns at most 5 files and 2 chunks per file (was 10 and 3). `config init` no longer writes `top_files_default` and `chunks_per_file_default`
+- MCP: the server instructions open with a short consumer loop and fit in 4,000 chars. The authoring rules move to the `add_markdown` tool description
+- MCP: the `ground` tool description drops from 4,164 to 913 chars. The response shape, score, fallback, and warning-code details move to the MCP page of the docs site
+- Dependencies: calamine 0.39, zip 9.9.0, rmcp 3.12.0, rust_xlsxwriter 0.104, toml 1.2.3, clap 4.6.10, Starlight 0.43.2
+
+### Fixed
+
+- Daemon: after an upgrade replaces the binary, a respawn starts the upgraded binary. Before, an npm upgrade made each running MCP server fail with `No such file or directory (os error 2)`
+
+### Security
+
+- Dependencies: bump calamine to 0.39 for RUSTSEC-2026-0628 to stop panics and unbounded allocations on crafted .xls, .xlsb, and .ods files. Replace the yanked pin-project-lite 0.2.17 with 0.2.19
+
+### Upgrade notes
+
+- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines to get the new defaults. While they stay, a repo config that sets a different value for either key fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`)
 ## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
 
 ### Added
