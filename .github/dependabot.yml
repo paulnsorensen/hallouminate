@@ -2,7 +2,9 @@
 # open-pull-requests-limit: 0 turns off Dependabot version-update PRs and keeps
 # Dependabot security updates for GitHub Advisory Database alerts. Two bots that
 # both open version updates made duplicate PRs (for example #847 and #884).
-# The groups and ignores stay so that the security PRs keep the same coupling.
+# A group applies only to version updates unless it sets
+# `applies-to: security-updates`, so the two coupling groups below set it. The
+# ignores apply to security updates as well.
 # See: https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 version: 2
 updates:
@@ -11,34 +13,27 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
-    cooldown:
-      default-days: 7
-    groups:
-      actions-minor-and-patch:
-        update-types: [minor, patch]
 
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
-    cooldown:
-      default-days: 7
     groups:
       # text-splitter's `ChunkSizer for Tokenizer` impl targets a specific
       # tokenizers major; they must bump in one PR or the crate graph splits.
       text-processing:
+        applies-to: security-updates
         patterns:
           - text-splitter
           - tokenizers
       # arrow must match the arrow major lancedb re-exports; bundle them so the
       # coupled bump arrives as one (mergeable) PR, not two singletons.
       lance-storage:
+        applies-to: security-updates
         patterns:
           - lancedb
           - arrow
-      cargo-minor-and-patch:
-        update-types: [minor, patch]
     ignore:
       # arrow majors ahead of lancedb create two arrow versions in the graph
       # (un-mergeable). Re-allow once lancedb ships a release built on arrow 59+.
