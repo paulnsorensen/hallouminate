@@ -6,6 +6,17 @@
   "platformAutomerge": true,
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
+  "prConcurrentLimit": 20,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "labels": ["security"],
+    "automerge": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["before 6am on monday"]
+  },
   "packageRules": [
     {
       "description": "Automerge patch updates after the required checks pass",
@@ -30,6 +41,25 @@
       "groupName": "onnx runtime",
       "dependencyDashboardApproval": true,
       "automerge": false
+    },
+    {
+      "description": "text-splitter's ChunkSizer for Tokenizer impl targets one tokenizers major, so they bump in one PR or the crate graph splits",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["text-splitter", "tokenizers"],
+      "groupName": "text processing"
+    },
+    {
+      "description": "arrow must match the arrow major that lancedb re-exports, so the coupled bump arrives as one PR",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["lancedb", "arrow"],
+      "groupName": "lance storage"
+    },
+    {
+      "description": "An arrow major ahead of lancedb puts two arrow versions in the graph. Allow it again when lancedb ships a release built on arrow 59 or later",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["arrow"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
     }
   ]
 }

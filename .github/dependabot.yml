@@ -1,4 +1,8 @@
-# Dependabot configuration — version updates only.
+# Dependabot configuration. Renovate (renovate.json) owns version updates.
+# open-pull-requests-limit: 0 turns off Dependabot version-update PRs and keeps
+# Dependabot security updates for GitHub Advisory Database alerts. Two bots that
+# both open version updates made duplicate PRs (for example #847 and #884).
+# The groups and ignores stay so that the security PRs keep the same coupling.
 # See: https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 version: 2
 updates:
@@ -6,7 +10,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7
     groups:
@@ -17,7 +21,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7
     groups:
