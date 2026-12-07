@@ -1,0 +1,43 @@
+name: changelog
+
+# A user-facing PR (title type feat, fix, or perf, or a breaking `!`) must add
+# a bullet under `## [Unreleased]` in CHANGELOG.md. The release reads that
+# section, so a missing entry blocks the release. Bot PRs skip the check: the
+# release condenses dependency bumps. The `no-changelog` label skips it for a
+# change with no user-facing effect.
+on:
+  pull_request:
+    # `edited` re-checks a changed title. `labeled` and `unlabeled` re-check
+    # the `no-changelog` label. The job is small and has no build.
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changelog:
+    name: changelog
+    if: >-
+      github.event.pull_request.user.type != 'Bot'
+      && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # HEAD is the PR merge commit. Depth 2 also fetches the base tip.
+          fetch-depth: 2
+      - name: Test the check
+        run: python3 scripts/test_check_changelog.py
+      - name: Require an [Unreleased] entry
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          git show HEAD^1:CHANGELOG.md > "$RUNNER_TEMP/base-changelog.md"
+          python3 scripts/check_changelog.py "$TITLE" "$RUNNER_TEMP/base-changelog.md" CHANGELOG.md
