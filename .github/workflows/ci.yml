@@ -240,6 +240,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  # The required `deny` check runs only the crate-boundary bans. A new RustSec
+  # advisory or a yanked crate applies to every branch at once, so it must not
+  # turn every open PR red. The `advisories` job reports it without blocking a
+  # merge, and security-recheck.yml opens an issue when main is affected.
   deny:
     name: deny
     runs-on: ubuntu-latest
@@ -249,7 +253,18 @@ jobs:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check bans advisories
+          command: check bans
+
+  advisories:
+    name: advisories (not required)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
 
   build-test-matrix:
     name: build & test (${{ matrix.os }})

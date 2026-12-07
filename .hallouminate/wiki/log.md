@@ -111,3 +111,5 @@
 - 2026-12-07 · 028525276df34fda · merged · mcp-surface.md · Record landed PRs #878, #879, #881, and #882: the 1,500-character cap on the `ground` description, the consumer loop in the server instructions, the 5-file and 2-chunk `ground` defaults with the old-baseline config gotcha (#893), and the `paths` output mode.
 - 2026-12-07 · 028525276df34fda · merged · daemon-and-cli.md · Record landed PR #880: the order in which a daemon respawn resolves a binary that an npm upgrade replaced.
 
+- 2026-12-07 · dependency-logjam-prevention · new-page · dependency-update-policy.md · the December 2026 advisory log-jam, the bans-only required deny check, the non-blocking advisories job, the re-check issue, the Renovate security and lockfile settings, and Dependabot limited to security updates.
+- 2026-12-07 · dependency-logjam-prevention · merged · index.md · listed dependency-update-policy.
