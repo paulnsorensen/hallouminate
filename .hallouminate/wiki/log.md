@@ -107,3 +107,8 @@
 - 2026-11-30 · windows-stack-landing · new-page · windows-support.md · the Windows port after PRs #621 to #624: named-pipe transport, busy-pipe rule, file system rules found by Windows CI, the required Windows job, fixture rules, and release packaging.
 - 2026-11-30 · windows-stack-landing · merged · index.md · listed windows-support.
 
+
+
+- 2026-12-07 · 028525276df34fda · merged · mcp-surface.md · Record landed PRs #878, #879, #881, and #882: the 1,500-character cap on the `ground` description, the consumer loop in the server instructions, the 5-file and 2-chunk `ground` defaults with the old-baseline config gotcha (#893), and the `paths` output mode.
+- 2026-12-07 · 028525276df34fda · merged · daemon-and-cli.md · Record landed PR #880: the order in which a daemon respawn resolves a binary that an npm upgrade replaced.
+
