@@ -341,11 +341,14 @@ mod tests {
     #[test]
     fn recorded_observation_reaches_the_maintenance_loops_level_read() {
         // The activation seam: backpressure records into debt::OBSERVED and
-        // maintenance_loop's forced-run branch reads debt::level(). Uses
-        // Soft (not Hard) so a concurrently running mutating test that
-        // happens to read the shared observation is delayed, never blocked.
+        // maintenance_loop's forced-run branch reads debt::level(). An
+        // ambient Soft reading parks a paused-clock test's catch-up in the
+        // debt gate, so hold the exclusive slot and restore Ok.
+        let _coord = debt::OBSERVED_HARD_COORD.blocking_write();
         debt::OBSERVED.record(DebtLevel::Soft);
-        assert_eq!(debt::level(), DebtLevel::Soft);
+        let level = debt::level();
+        debt::OBSERVED.record(DebtLevel::Ok);
+        assert_eq!(level, DebtLevel::Soft);
     }
 
     // -- gate: graduated behavior under a paused clock --
@@ -477,6 +480,9 @@ mod tests {
     #[tokio::test]
     async fn acquire_charges_the_configured_soft_delay_when_debt_is_soft() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        // Exclusive OBSERVED slot: acquire's refresh records Soft into the
+        // process-wide cache (see debt::OBSERVED_HARD_COORD).
+        let _coord = debt::OBSERVED_HARD_COORD.write().await;
         // Soft threshold 0 makes even an empty store classify Soft; ttl 0
         // keeps the classification pinned to this store + config.
         let daemon = DaemonConfig {
@@ -491,6 +497,7 @@ mod tests {
             .acquire_mutation_guard(&[wiki_key()])
             .await
             .expect("Soft debt admits after the delay");
+        debt::OBSERVED.record(DebtLevel::Ok);
         assert!(
             started.elapsed() >= Duration::from_millis(250),
             "Soft debt must charge debt_soft_delay_ms per mutation",
