@@ -22,7 +22,7 @@ for each release window.
 
 ### Fixed
 
-- Daemon: after an upgrade replaces the binary, a respawn starts the upgraded binary. Before, an npm upgrade made each running MCP server fail with `No such file or directory (os error 2)`
+- Daemon: after an upgrade replaces the binary, a respawn starts the upgraded binary when it can find it. Before, an npm upgrade made each running MCP server fail with `No such file or directory (os error 2)`. When the upgraded binary cannot be found, a respawn on Linux starts the old binary image and logs a warning; restart the MCP server to load the upgrade
 
 ### Security
 
@@ -30,7 +30,8 @@ for each release window.
 
 ### Upgrade notes
 
-- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines to get the new defaults. While they stay, a repo config that sets a different value for either key fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`)
+- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines to get the new defaults. While they stay, a repo config that sets either key to another value fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`). A repo value of 5 or 2 equals the built-in default, so it counts as unset and the old 10 or 3 stays
+
 ## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
 
 ### Added
