@@ -102,3 +102,8 @@
 
 - 2026-11-22 · wiki-harvest · merged · multi-format-ingestion.md · added the shipped `Json` and `Jsonl` formats (#543).
 - 2026-11-22 · wiki-harvest · merged · index.md · listed daemon-version-skew; corrected the PDF and multi-format glosses.
+
+
+- 2026-11-30 · windows-stack-landing · new-page · windows-support.md · the Windows port after PRs #621 to #624: named-pipe transport, busy-pipe rule, file system rules found by Windows CI, the required Windows job, fixture rules, and release packaging.
+- 2026-11-30 · windows-stack-landing · merged · index.md · listed windows-support.
+
