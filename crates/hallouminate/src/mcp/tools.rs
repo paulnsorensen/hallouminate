@@ -429,7 +429,8 @@ pub struct GroundParams {
     /// lists at most 2,000 files and adds a `counts-truncated` warning when
     /// more match.
     /// `paths` is a compact file locator for both match modes. It returns
-    /// an empty `docs` and a `files` array in rank order. Each entry holds
+    /// an empty `docs` and a `files` array in rank order; the response has
+    /// no `files` field when no file matches. Each entry holds
     /// `rank` (1-based), corpus-relative `path` (absolute when two entries
     /// share a corpus and relative path), `corpus`, file `score`,
     /// `stale`, and the best chunk's `heading_path` and `line_range`. It

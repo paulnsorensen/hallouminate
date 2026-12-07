@@ -80,9 +80,9 @@ and `provenance.corpus` names the source corpus of the chunk.
   `<path> [<corpus>]`. That key is a label, not a filesystem path.
 - `path` is the corpus-relative path that `read_markdown` and `add_markdown`
   accept. It is `null` when no corpus root matches. When two roots of one
-  corpus hold the same relative path, `read_markdown` and `add_markdown` use
-  the first root that holds it, so a hit from a later root can read or write
-  the wrong file.
+  corpus hold the same relative path, `read_markdown` uses the first root that
+  holds it, so a hit from a later root can read the wrong file. `add_markdown`
+  and `delete_markdown` reject a corpus that has more than one root.
 - `stale: true` means the file changed on disk after its last index, so the
   index can be stale.
 - `z_score` is `null` unless the cross-encoder ran and the query has at least
@@ -181,7 +181,8 @@ original `cwd` and the selected `corpus` fixed during recovery.
 
 Set `output: "paths"` to use `ground` as a file locator. It works with both
 `match` modes. The response has an empty `docs` object and a `files` array in
-rank order. Each entry holds only `rank` (1-based), the corpus-relative `path`,
+rank order. When no file matches, the response has no `files` field. Each entry
+holds only `rank` (1-based), the corpus-relative `path`,
 `corpus`, the file `score`, `stale`, and the `heading_path` and `line_range`
 of the best chunk. When two entries of one response share a corpus and a
 relative path, as two roots of one corpus can, those entries carry the absolute
