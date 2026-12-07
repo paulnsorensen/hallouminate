@@ -5,17 +5,25 @@
 # version stay with a human. A new push to the PR checks the policy again and
 # disables auto-merge when the bump no longer fits it.
 #
-# pull_request_target runs this file from main, not from the PR. A Dependabot
-# PR that bumps dependabot/fetch-metadata thus cannot run the new action with
-# the write token before a human reviews it. The job never checks out or runs
-# PR code.
+# The trigger is pull_request, not pull_request_target. Since 2026-12-02
+# GitHub blocks pull_request_target on public repositories unless an Actions
+# policy allows it, and every run of this workflow failed at startup. GitHub
+# gives a Dependabot pull_request run a read-only GITHUB_TOKEN, and the
+# permissions block below raises it for this job.
+#
+# A pull_request run uses this file from the PR head. Dependabot changes only
+# the version refs in workflow files, so the guard step stays as written here.
+# The guard keeps a PR that changes this file with a human: such a PR could
+# bump dependabot/fetch-metadata, and the new action would then run with the
+# write token before a human reviews it. The job never checks out or runs PR
+# code.
 #
 # A merge that auto-merge does with GITHUB_TOKEN does not start push
 # workflows on the base branch. The next human merge starts them.
 name: dependabot auto-merge
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout; reads PR metadata only
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
 
@@ -37,13 +45,29 @@ jobs:
       contents: write # auto-merge squashes the PR into the base branch
       pull-requests: write # enable auto-merge on the PR
     steps:
+      - id: guard
+        name: Keep a change to this workflow with a human
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          files=$(gh pr diff --name-only "$PR_URL")
+          if grep -qxF .github/workflows/dependabot-automerge.yml <<<"$files"; then
+            echo "The PR changes .github/workflows/dependabot-automerge.yml; a human must review it."
+            echo "safe=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "safe=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - id: meta
+        if: steps.guard.outputs.safe == 'true'
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - id: policy
         name: Check bump policy
+        if: steps.guard.outputs.safe == 'true'
         env:
           DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -80,7 +104,7 @@ jobs:
         run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
 
       - name: Disable auto-merge
-        # always(): a failed metadata or policy step must also turn auto-merge off.
+        # always(): a failed or skipped guard, metadata, or policy step must also turn auto-merge off.
         if: always() && steps.policy.outputs.arm != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
