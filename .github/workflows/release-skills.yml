@@ -42,6 +42,11 @@ on:
       - ".cursor-plugin/**"
       - ".github/workflows/release-skills.yml"
 
+# A new push to a PR cancels the older run. Tag and manual runs never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: write # create the GitHub Release + tag
 

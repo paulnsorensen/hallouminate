@@ -39,7 +39,10 @@ Each rule below caused a compile error or a test failure when `main`'s Unix-only
 
 ## Windows CI: what proves a change
 
-The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just verify` on `windows-2022`: fmt, clippy with warnings denied, build, and tests. The required check `build & test` needs the jobs `build-test-matrix`, `windows`, `verification-lease`, and `npm-installer`, and fails when one of them fails, is cancelled, or is skipped.
+The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just verify` on `windows-2022`: fmt, clippy with warnings denied, build, and tests. The required check `build & test` needs the jobs `setup`, `build-test-matrix`, `windows`, `verification-lease`, and `npm-installer`. It fails when one of them fails or is cancelled. A skip passes only when `setup` succeeded and chose to skip that job.
+
+- On a pull request, `setup` runs the Windows job only when the diff (`git diff HEAD^1 HEAD` on the PR merge commit) touches a path that is not in its safe list (`windows_safe` in `ci.yml`). The safe list holds docs, `site/`, the wiki, skill text, other workflow files, and the Python BDD tooling. Every other path, `ci.yml` itself, and any error run Windows. The account runs at most 20 jobs at once, and this job took 14 of them on 2026-12-07.
+- A push to `main`, the daily schedule (05:23 UTC), and `workflow_dispatch` always run Windows. A Windows-only break from a safe-listed path therefore shows first on `main` or in the daily run.
 
 - The job limit is 90 minutes. A run with no build cache takes about 60 minutes, because `just verify` builds with one Cargo job. A job cancelled at the limit saves no cache, so each later run is cold too.
 - `protoc` comes from `arduino/setup-protoc`. On 2026-11-29 the Chocolatey feed returned 504 and `choco install` exited 0 with nothing installed.

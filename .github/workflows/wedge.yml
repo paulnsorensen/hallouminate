@@ -18,6 +18,11 @@ on:
       - ".github/workflows/wedge.yml"
   workflow_dispatch:
 
+# A new push to a PR cancels the older run. Runs on main never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
