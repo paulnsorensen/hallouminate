@@ -34,178 +34,52 @@ use hallouminate_domain::footnotes::{FootnoteMode, apply_footnote_mode};
 use hallouminate_domain::ground::{GroundGroupBy, GroundMatch, GroundOutput};
 
 const SERVER_INSTRUCTIONS: &str = "\
-Hallouminate stores per-repository markdown wikis on disk and exposes them \
-for semantic search. Each `[[repository]]` entry derives a `repo:{name}:wiki` \
-corpus rooted at `<repo>/.hallouminate/wiki/`. The wiki is the canonical \
-place for cross-session knowledge: architecture, conventions, gotchas, \
-\"why this design not that one\" notes.
-
-Two audiences use this server:
-- CONSUMERS (grounding agents) read the wiki via `ground` / `read_markdown` \
-  / `list_files` / `list_tree`.
-- AUTHORS (curator agents) write entries via `add_markdown` / overwrite via \
-  `read_markdown` + `add_markdown { overwrite: true }`.
+Hallouminate serves per-repository markdown wikis for semantic search. Each \
+`[[repository]]` entry derives a `repo:{name}:wiki` corpus at \
+`<repo>/.hallouminate/wiki/`. The wiki holds cross-session knowledge: \
+architecture, conventions, gotchas, and the reasons for a design.
 
 Every tool call requires `cwd`: the absolute path of your ACTIVE CHECKOUT \
-directory (the worktree or workspace you are currently operating in), not \
-the directory the harness started your process in. Configuration resolves \
-fresh from `cwd` on every request. There is no default, no MCP-roots-derived \
-value, and no server-startup fallback — a missing, relative, or nonexistent \
-`cwd` fails the call before any corpus operation.
+(the worktree or workspace you work in), not the directory where the harness \
+started. A missing, relative, or nonexistent `cwd` fails the call.
 
-Corpus scoping: `ground` with no `corpus` searches EVERY effective corpus \
-and fuses the results into one ranked set; the wiki for the repository \
-containing `cwd` is the priority corpus, so its pages win score ties and \
-keep reserved slots in the `top_files` cut, and each hit names its own \
-source corpus. The other READ \
-tools (`read_markdown`, `list_files`, `list_tree`, `corpus_stats`, \
-`backlinks`) that omit `corpus` default to the wiki for the repository \
-containing `cwd`. WRITE tools (`add_markdown`, `delete_markdown`) require \
-`corpus` explicitly. Pass `corpus` explicitly to pin `ground` to one corpus, \
-or to target another wiki, the repo's source corpus (`repo:{name}:corpus`), \
-or a user-declared `[[corpus]]` entry; `list_corpora` enumerates everything \
-available.
+# Consumer loop
 
-Tools:
-- `list_corpora` — every configured corpus name.
-- `list_files` — flat list of relative paths in a corpus.
-- `list_tree` — same files grouped into a directory tree with subdirs; use \
-  this to navigate progressively-disclosed wikis instead of reading every \
-  index.md in sequence.
-- `read_markdown` — verbatim file contents (UTF-8). Call before overwriting.
-- `add_markdown` — write a file (atomic, no-symlink-follow). Reindexes that \
-  file AND walks ancestor `index.md`s to refresh the link tree.
-- `delete_markdown` — unlink file + prune index rows + refresh ancestor \
-  indexes.
-- `ground` — semantic search; returns ranked chunks with snippet, \
-  heading_path, line_range, score.
-- `index` — bulk (re)index a corpus or all corpora.
-- `corpus_stats` — index health for one corpus: indexed file count, total \
-  chunk rows, newest index timestamp, and count of not-yet-indexed files.
-- `backlinks` — corpus-relative paths of pages that `[[wikilink]]` to a given \
-  page. After landing on a page (usually via `ground`) and before editing it, \
-  call `backlinks` to find the pages that assume or build on it.
+1. Call `ground` before you edit an unfamiliar area, before a design \
+decision, and when you need the reason for an existing design.
+2. Write the query as topic terms in the wiki's vocabulary, one question per \
+call. Do not use a document title or a long research question.
+3. Send independent queries as parallel calls in one turn.
+4. Rank hits by file-level `score`. `structuredContent.docs` is a map keyed \
+by absolute path, not in rank order. A key that ends with ` [<corpus>]` \
+names a file that another corpus also returned; remove the label to get the path.
+5. Before you rely on a hit, read the top hit in full with a file reader on \
+its absolute path. For a text hit with a `path`, `read_markdown` with that \
+`path` and `corpus` also works; in a multi-root corpus, confirm that its \
+`absolute_path` names the same file as the hit.
+6. Do not repeat a query that already has an answer.
+7. An error that contains `hallouminate: not configured for this repo` is \
+terminal. Do not retry it; skip grounding.
+8. After you land on a page and before editing it, call `backlinks` to find \
+the pages that build on it.
 
-Filesystem is the source of truth; LanceDB rows are derived and refreshed \
-after `add_markdown` / `delete_markdown`. `index` is the only way to pick \
-up edits made outside hallouminate.
+# Corpora
 
-# Authoring conventions (REQUIRED for `add_markdown`)
+`ground` without `corpus` searches every corpus and fuses one ranking. The \
+wiki of the repository that contains `cwd` wins score ties, and each hit \
+names its corpus. The other read tools default to that wiki. Write tools \
+(`add_markdown`, `delete_markdown`) require `corpus`. `list_corpora` names \
+every corpus; `list_tree` shows the layout of a wiki. The filesystem is the \
+source of truth; run `index` after edits made outside hallouminate.
 
-ONE TOPIC PER FILE. A wiki entry is a slice of knowledge with a clear \
-scope. The chunker splits on headings — two unrelated topics in one file \
-make `ground` rank both sections together, which is rarely what you want.
+# Authoring (REQUIRED for `add_markdown`)
 
-FIRST NON-BLANK LINE IS H1. Every file's first non-blank line — or, when \
-an optional frontmatter block is present, the first non-blank line after \
-its closing `---` fence — must be `# Topic Name`. The chunker uses the H1 \
-as the breadcrumb root; without it, search results lose navigability. The \
-H1 is also what the auto-index quotes as each entry's gloss.
-
-FILE STEM MATCHES THE SLUG. \"Corpus walker\" → `corpus-walker.md`. \
-Lowercase, kebab case. No spaces, no capitals, no extensions other than \
-`.md`.
-
-LEAD WITH THE CONCLUSION. Don't bury what the file is about under \
-preamble. Cite files and line ranges by path: \
-`src/domain/corpus/walker.rs:42`. Prefer concrete examples to abstract \
-description. ~50-150 lines per entry is the right band.
-
-OPTIONAL FRONTMATTER. A page MAY open with a YAML frontmatter block — a \
-`---` fence on line 1, key/value lines, then a closing `---`. Recognized \
-keys (all optional): `status` (draft|reviewed|trusted|deprecated, \
-case-insensitive), `owner`, `last_verified`, `confidence`, `sources`. \
-Unknown keys are ignored. The block is stripped before indexing, so it \
-never pollutes chunks, summaries, or `ground` hits, and citations still \
-point at the real on-disk lines. A malformed block is left in the body \
-and returns one advisory warning.
-
-# Tree layout & linking
-
-Subdirectories work — write `architecture/dataflow.md` and the daemon \
-creates `architecture/` for you. Use them to give a wiki shape:
-
-- Top-level files for foundational topics (`architecture.md`, \
-  `mcp-surface.md`).
-- Subdirectories for related entries (`adapters/lance.md`, \
-  `adapters/mcp.md`, `adapters/index.md`).
-
-Each directory carries an `index.md`. The daemon scaffolds and maintains \
-the LINK LIST inside it between markers, but you OWN the prose outside.
-
-After `add_markdown` / `delete_markdown`, the daemon walks from the corpus \
-root down to the changed file's parent and refreshes the link list inside \
-`<!-- HALLOUMINATE:INDEX-START -->` / `<!-- HALLOUMINATE:INDEX-END -->` \
-in each ancestor `index.md`. A missing `index.md` is scaffolded; prose \
-outside the markers is preserved verbatim. To opt OUT, remove the markers \
-— the daemon will then leave the file alone.
-
-Link convention: `[stem](./stem.md)` for files, \
-`[subdir/](./subdir/index.md)` for directories. Use relative paths so the \
-links survive moves of the whole wiki.
-
-# Authoring loop
-
-```
-1. list_tree                          (see what's already there)
-2. ground \"<topic-adjacent search>\"   (find related entries to cross-link)
-3. read_markdown index.md             (confirm naming + style)
-4. draft (H1 first line, kebab slug, link adjacent entries)
-5. add_markdown { corpus, path, content, overwrite: false }
-6. (the daemon updates ancestor index.md link lists for you)
-```
-
-# Examples
-
-Add a top-level entry:
-```
-add_markdown {
-  cwd: \"/abs/path/to/checkout\",
-  corpus: \"repo:myrepo:wiki\",
-  path: \"corpus-walker.md\",
-  content: \"# Corpus walker\\n\\nGitignore-aware...\\n\",
-  overwrite: false,
-}
-```
-
-Add a nested entry — daemon creates `adapters/index.md` if missing:
-```
-add_markdown {
-  cwd: \"/abs/path/to/checkout\",
-  corpus: \"repo:myrepo:wiki\",
-  path: \"adapters/lance.md\",
-  content: \"# LanceDB adapter\\n\\n...\\n\",
-  overwrite: false,
-}
-```
-
-Update with rollback safety:
-```
-read_markdown { cwd: \"/abs/path/to/checkout\", corpus: \"repo:myrepo:wiki\", path: \"corpus-walker.md\" }
-// edit content
-add_markdown { ..., overwrite: true }
-```
-
-Multi-root corpora write all `add_markdown` / `delete_markdown` to the \
-FIRST configured root only — keep one root if you can.
-
-# Cite in footnote format
-
-For any non-obvious claim — a file path, a line reference, an external URL, \
-a version number, or a fact you derived from another document — include an \
-inline `[^N]` marker immediately after the claim and a matching definition \
-block at the end of the file:
-
-```
-The daemon opens one socket.[^1]
-
-[^1]: src/app/daemon/server.rs:42
-```
-
-Authoring agents SHOULD add footnotes for any claim that a future reader \
-could not easily verify without re-reading the cited source. Provenance that \
-travels with the page lets grounding agents call `read_markdown` with \
-`footnotes: \"only\"` to resolve citations without wading through the body.
+The `add_markdown` description holds the full rules. In short: ONE TOPIC PER \
+FILE. FIRST NON-BLANK LINE IS H1 (after optional frontmatter). FILE STEM \
+MATCHES THE SLUG (kebab case). LEAD WITH THE CONCLUSION. Cite non-obvious \
+claims with `[^N]` footnotes. Call `read_markdown` before `overwrite: true`. \
+The daemon keeps the link list of each ancestor `index.md` between \
+`<!-- HALLOUMINATE:INDEX-START -->` and `<!-- HALLOUMINATE:INDEX-END -->`.
 ";
 
 /// Build a `CallToolResult` with both a human-readable text content block
@@ -1075,7 +949,7 @@ impl HallouminateTools {
     }
 
     #[tool(
-        description = "Write a markdown file under the corpus' single configured root, creating parent directories as needed, then refresh just that file's LanceDB rows. Alternatively pass items (1–20), sharing cwd and corpus, with each item's path, content, overwrite and edit fields. Never mix items with single-file fields. Batch results are ordered {results:[{index,path,result}|{index,path,error:{code,message,data?}}]}. Writes run sequentially; item errors do not undo successes or stop later items. Duplicate paths observe earlier writes. Other clients can interleave. Transport failures leave completion uncertain: inspect files before retrying; no automatic retry or rollback. Serialized batches must fit the 4 MiB IPC frame. Requires a single-root corpus — multi-root corpora are read- and search-only and reject writes. Atomic write, no-symlink-follow. Stores content verbatim — no markdown schema imposed. Returns advisory lint `warnings` (empty-destination links, empty mermaid blocks, heading-level jumps) without blocking or altering the write. For updates, call `read_markdown` first, then re-call with `overwrite=true`. For a targeted edit instead of a whole-file write, set exactly ONE of: `under_heading` (splice `content` into an existing heading's section; `position` = `append` (default, before the next same-or-higher heading) or `prepend` (right after the heading line)); `replace_lines` ({start, end}, 1-based inclusive, replace that line range with `content`); or `replace_match` (replace the unique literal occurrence of the given substring with `content`). All three require the file to already exist and ignore `overwrite`. Setting more than one is rejected. A missing/duplicate heading, an out-of-range line range, or a substring with zero or multiple matches is rejected with InvalidParams.",
+        description = "Write a markdown file under the corpus' single configured root, creating parent directories as needed, then refresh just that file's LanceDB rows. Alternatively pass items (1–20), sharing cwd and corpus, with each item's path, content, overwrite and edit fields. Never mix items with single-file fields. Batch results are ordered {results:[{index,path,result}|{index,path,error:{code,message,data?}}]}. Writes run sequentially; item errors do not undo successes or stop later items. Duplicate paths observe earlier writes. Other clients can interleave. Transport failures leave completion uncertain: inspect files before retrying; no automatic retry or rollback. Serialized batches must fit the 4 MiB IPC frame. Requires a single-root corpus — multi-root corpora are read- and search-only and reject writes. Atomic write, no-symlink-follow. Stores content verbatim — no markdown schema imposed. Returns advisory lint `warnings` (empty-destination links, empty mermaid blocks, heading-level jumps) without blocking or altering the write. For updates, call `read_markdown` first, then re-call with `overwrite=true`. For a targeted edit instead of a whole-file write, set exactly ONE of: `under_heading` (splice `content` into an existing heading's section; `position` = `append` (default, before the next same-or-higher heading) or `prepend` (right after the heading line)); `replace_lines` ({start, end}, 1-based inclusive, replace that line range with `content`); or `replace_match` (replace the unique literal occurrence of the given substring with `content`). All three require the file to already exist and ignore `overwrite`. Setting more than one is rejected. A missing/duplicate heading, an out-of-range line range, or a substring with zero or multiple matches is rejected with InvalidParams. Authoring rules (REQUIRED). ONE TOPIC PER FILE: the chunker splits on headings, so unrelated topics in one file rank together. FIRST NON-BLANK LINE IS H1: `# Topic Name`, after the closing `---` of optional frontmatter; the H1 is the breadcrumb root and the index gloss. FILE STEM MATCHES THE SLUG: \"Corpus walker\" → `corpus-walker.md`, lowercase kebab case, `.md` only. LEAD WITH THE CONCLUSION: cite code as `path:line` (`src/domain/corpus/walker.rs:42`), prefer concrete examples, and aim for 50-150 lines. OPTIONAL FRONTMATTER: a `---` fence on line 1, key/value lines, then a closing `---`. Keys: `status` (draft|reviewed|trusted|deprecated, case-insensitive), `owner`, `last_verified`, `confidence`, `sources`. Unknown keys are ignored. Indexing strips the block, and citations keep the on-disk lines. A malformed block stays in the body with one advisory warning. INDEX LINKS: after each write or delete, the daemon refreshes the link list between `<!-- HALLOUMINATE:INDEX-START -->` and `<!-- HALLOUMINATE:INDEX-END -->` in each ancestor `index.md`, scaffolds a missing `index.md`, and keeps prose outside the markers; remove the markers to opt out. Link files as `[stem](./stem.md)` and directories as `[subdir/](./subdir/index.md)`. FOOTNOTES: put `[^N]` after each non-obvious claim (path, line, URL, version, or derived fact) and a matching `[^N]: src/app/daemon/server.rs:42` definition at the end of the file; `read_markdown` with `footnotes: \"only\"` returns only the citations in its text block; `structuredContent.content` keeps the full body.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1777,6 +1651,114 @@ mod tests {
             .description
             .expect("index tool has a description");
         assert!(description.contains(&cap), "{description}");
+    }
+
+    const INSTRUCTIONS_MAX_CHARS: usize = 4_000;
+    const CONSUMER_LOOP_MAX_END_CHARS: usize = 2_000;
+    const CONSUMER_LOOP_HEADING: &str = "# Consumer loop";
+    const AUTHORING_HEADING: &str = "# Authoring";
+
+    #[test]
+    fn server_instructions_fit_the_length_budget() {
+        let length = SERVER_INSTRUCTIONS.chars().count();
+        assert!(
+            length <= INSTRUCTIONS_MAX_CHARS,
+            "SERVER_INSTRUCTIONS is {length} chars; the budget is {INSTRUCTIONS_MAX_CHARS}"
+        );
+    }
+
+    #[test]
+    fn consumer_loop_leads_server_instructions() {
+        let Some(loop_start) = SERVER_INSTRUCTIONS.find(CONSUMER_LOOP_HEADING) else {
+            panic!("SERVER_INSTRUCTIONS has no `{CONSUMER_LOOP_HEADING}` section");
+        };
+        let body_start = loop_start + CONSUMER_LOOP_HEADING.len();
+        let Some(body_len) = SERVER_INSTRUCTIONS[body_start..].find("\n# ") else {
+            panic!("the consumer loop must end before a later section");
+        };
+        let loop_end = body_start + body_len;
+        let loop_end_chars = SERVER_INSTRUCTIONS[..loop_end].chars().count();
+        assert!(
+            loop_end_chars <= CONSUMER_LOOP_MAX_END_CHARS,
+            "the consumer loop ends at char {loop_end_chars}; the limit is {CONSUMER_LOOP_MAX_END_CHARS}"
+        );
+        let Some(authoring_start) = SERVER_INSTRUCTIONS.find(AUTHORING_HEADING) else {
+            panic!("SERVER_INSTRUCTIONS has no `{AUTHORING_HEADING}` section");
+        };
+        assert!(
+            loop_end <= authoring_start,
+            "the consumer loop must come before the authoring section"
+        );
+        let body = &SERVER_INSTRUCTIONS[body_start..loop_end];
+        let directives = [
+            "one question per call",
+            "one turn",
+            "`score`",
+            "`read_markdown`",
+            "` [<corpus>]`",
+            "`absolute_path`",
+            "Do not repeat a query",
+        ];
+        for directive in directives {
+            assert!(
+                body.contains(directive),
+                "the consumer loop must state `{directive}`: {body}"
+            );
+        }
+        let prefix = hallouminate_config::REPO_NOT_CONFIGURED_PREFIX;
+        let contains_rule = format!("contains `{prefix}`");
+        assert!(
+            body.contains(&contains_rule),
+            "the consumer loop must state `{contains_rule}`: {body}"
+        );
+        let prefix_rule = format!("starts with `{prefix}`");
+        assert!(
+            !body.contains(&prefix_rule),
+            "the not-configured error carries a `config: ` prefix, so match a contained marker: {body}"
+        );
+    }
+
+    #[test]
+    fn required_authoring_rules_reach_authors() {
+        let description = HallouminateTools::add_markdown_tool_attr()
+            .description
+            .expect("add_markdown tool has a description")
+            .to_lowercase();
+        let rules = [
+            "one topic per file",
+            "first non-blank line is h1",
+            "file stem matches the slug",
+            "lead with the conclusion",
+            "`status`",
+            "`owner`",
+            "`last_verified`",
+            "`confidence`",
+            "`sources`",
+            "<!-- hallouminate:index-start -->",
+            "<!-- hallouminate:index-end -->",
+            "remove the markers",
+            "[^n]",
+        ];
+        for rule in rules {
+            assert!(
+                description.contains(rule),
+                "the add_markdown description must state `{rule}`"
+            );
+        }
+        let instructions = SERVER_INSTRUCTIONS.to_lowercase();
+        let headline_rules = [
+            "one topic per file",
+            "first non-blank line is h1",
+            "file stem matches the slug",
+            "lead with the conclusion",
+            "[^n]",
+        ];
+        for rule in headline_rules {
+            assert!(
+                instructions.contains(rule),
+                "the SERVER_INSTRUCTIONS authoring summary must state `{rule}`"
+            );
+        }
     }
 
     /// Backticked kebab-case tokens (`two-or-more-words`) in `text`.
