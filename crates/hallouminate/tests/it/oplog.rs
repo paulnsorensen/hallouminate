@@ -22,7 +22,10 @@ use hallouminate_daemon::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::common::daemon::{DaemonHarness, read_segment_rows, segment_paths};
+use crate::common::daemon::{
+    DaemonHarness, LOCK_VIOLATION, read_segment, read_segment_rows, retry_locked_read,
+    segment_paths,
+};
 use crate::common::oplog_support::{Fixture, docs_config, fixture_for, fixture_with, toml_path};
 
 const CHILD_DIR_ENV: &str = "HALLOUMINATE_OPLOG_TEST_DIR";
@@ -627,9 +630,47 @@ fn segment_values(dir: &Path) -> Vec<serde_json::Value> {
 fn segment_text(dir: &Path) -> String {
     let mut text = String::new();
     for path in segment_paths(dir) {
-        text.push_str(&std::fs::read_to_string(path).expect("read segment"));
+        text.push_str(&read_segment(&path));
     }
     text
+}
+
+#[test]
+fn segment_read_retries_while_a_writer_holds_the_windows_lock() {
+    let mut attempts = 0;
+    let text = retry_locked_read(IN_FLIGHT_WAIT, || {
+        attempts += 1;
+        if attempts <= 3 {
+            return Err(std::io::Error::from_raw_os_error(LOCK_VIOLATION));
+        }
+        Ok(String::from("row\n"))
+    });
+    assert_eq!(text.expect("read after the lock ends"), "row\n");
+    assert_eq!(attempts, 4);
+}
+
+#[test]
+fn segment_read_returns_other_errors_without_retry() {
+    let mut attempts = 0;
+    let result = retry_locked_read(IN_FLIGHT_WAIT, || -> std::io::Result<String> {
+        attempts += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    });
+    let error = result.expect_err("a non-lock error must surface");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn segment_read_gives_up_when_the_lock_outlasts_the_wait() {
+    let wait = Duration::from_millis(50);
+    let started = Instant::now();
+    let result = retry_locked_read(wait, || -> std::io::Result<String> {
+        Err(std::io::Error::from_raw_os_error(LOCK_VIOLATION))
+    });
+    let error = result.expect_err("a lock that never ends must surface");
+    assert_eq!(error.raw_os_error(), Some(LOCK_VIOLATION));
+    assert!(started.elapsed() >= wait, "gave up before the wait passed");
 }
 
 fn value_for<'a>(values: &'a [serde_json::Value], request_id: &str) -> &'a serde_json::Value {
