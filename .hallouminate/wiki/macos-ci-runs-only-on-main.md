@@ -8,7 +8,8 @@ Add the `ci:macos` label to a PR that touches paths, file systems, sockets, temp
 
 - The `setup` job picks the OS list (`.github/workflows/ci.yml:26-46`).
 - A push event, or a PR label `ci:macos`, gives `["ubuntu-latest","macos-latest"]` (`ci.yml:42-43`). Every other event gives `["ubuntu-latest"]` (`ci.yml:45`).
-- The workflow runs on `pull_request` types `opened`, `synchronize`, `reopened`, and `labeled` (`ci.yml:3-7`). Adding the label starts a new run with macOS.
+- The workflow has no `labeled` trigger since 2026-12-07. Dependabot adds its labels one by one after it opens a PR, and each label started one more full run on the same commit (five runs on PR #892). Adding `ci:macos` takes effect on the next push, or on a close and reopen.
+- A push to `main`, the daily schedule, and `workflow_dispatch` also run macOS.
 - Why: the comment at `ci.yml:28-31` says this keeps PR wall-clock time and macOS runner minutes down.
 
 ## Why the required check stays green
