@@ -11,12 +11,14 @@
 # gives a Dependabot pull_request run a read-only GITHUB_TOKEN, and the
 # permissions block below raises it for this job.
 #
-# A pull_request run uses this file from the PR head. Dependabot changes only
-# the version refs in workflow files, so the guard step stays as written here.
-# The guard keeps a PR that changes this file with a human: such a PR could
-# bump dependabot/fetch-metadata, and the new action would then run with the
-# write token before a human reviews it. The job never checks out or runs PR
-# code.
+# A pull_request run loads this file from the event's merge commit
+# (github.sha), so a Dependabot bump of dependabot/fetch-metadata would run
+# the new action with the write token before a human reviews it. The guard
+# job stops that. It holds only a read token and runs no action. It compares
+# this file at github.sha with this file at the PR base. Only when the two
+# match does the arm job, the only job with an action, start. A JavaScript
+# action's pre script runs at job start whatever the step's if says, so the
+# guard must be a separate job, not a step. No job checks out or runs PR code.
 #
 # A merge that auto-merge does with GITHUB_TOKEN does not start push
 # workflows on the base branch. The next human merge starts them.
@@ -34,40 +36,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  arm:
-    name: arm auto-merge
+  guard:
+    name: check this workflow is the reviewed one
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # read this file at two commits
+    outputs:
+      safe: ${{ steps.compare.outputs.safe }}
+    steps:
+      - id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FILE: .github/workflows/dependabot-automerge.yml
+        # A failed lookup ends the step before it writes safe, so the arm job does not start.
+        run: |
+          set -euo pipefail
+          blob() { gh api "repos/$REPO/contents/$FILE?ref=$1" --jq .sha; }
+          run_blob=$(blob "$RUN_SHA")
+          base_blob=$(blob "$BASE_SHA")
+          if [[ -n $run_blob && $run_blob == "$base_blob" ]]; then
+            echo "safe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The PR changes $FILE ($base_blob -> $run_blob); a human must review it."
+            echo "safe=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  arm:
+    name: arm auto-merge
+    needs: guard
+    if: needs.guard.outputs.safe == 'true'
+    runs-on: ubuntu-latest
     permissions:
       contents: write # auto-merge squashes the PR into the base branch
       pull-requests: write # enable auto-merge on the PR
     steps:
-      - id: guard
-        name: Keep a change to this workflow with a human
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: |
-          files=$(gh pr diff --name-only "$PR_URL")
-          if grep -qxF .github/workflows/dependabot-automerge.yml <<<"$files"; then
-            echo "The PR changes .github/workflows/dependabot-automerge.yml; a human must review it."
-            echo "safe=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "safe=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - id: meta
-        if: steps.guard.outputs.safe == 'true'
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - id: policy
         name: Check bump policy
-        if: steps.guard.outputs.safe == 'true'
         env:
           DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,8 +121,34 @@ jobs:
         run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
 
       - name: Disable auto-merge
-        # always(): a failed or skipped guard, metadata, or policy step must also turn auto-merge off.
+        # always(): a failed metadata or policy step must also turn auto-merge off.
         if: always() && steps.policy.outputs.arm != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |-
+          armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [[ $armed == true ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+
+  disarm:
+    name: keep auto-merge off
+    needs: guard
+    # always(): a failed guard must also turn auto-merge off. This job runs no action.
+    if: >-
+      always()
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main'
+      && needs.guard.outputs.safe != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # gh pr merge --disable-auto
+      pull-requests: write # turn auto-merge off on the PR
+    steps:
+      - name: Disable auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}

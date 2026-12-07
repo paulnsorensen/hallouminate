@@ -11,8 +11,11 @@ Allowing the trigger is a repository setting. The workflow change avoids that se
 ## How pull_request stays safe
 
 - GitHub gives a Dependabot `pull_request` run a read-only `GITHUB_TOKEN`. The job's `permissions` block raises it to `contents: write` and `pull-requests: write`.
-- The run uses the workflow file from the PR head. Dependabot changes only version refs, so the step bodies stay as written on `main`.
-- A guard step runs first. When the PR changes `dependabot-automerge.yml`, the job skips `dependabot/fetch-metadata` and the policy, and the disable step turns auto-merge off. A Dependabot bump of `fetch-metadata` thus never runs the new action with the write token before a human reviews it.
+- The run loads the workflow file from the event's merge commit (`github.sha`), not from `main`.
+- A separate `guard` job runs first with only `contents: read` and no action. It compares the blob SHA of `dependabot-automerge.yml` at `github.sha` with the one at `github.event.pull_request.base.sha` through the contents API. A failed lookup writes no output.
+- Only when the blobs match does the `arm` job start. It is the only job with an action (`dependabot/fetch-metadata`) and the write token. Otherwise the `disarm` job, which runs no action, turns auto-merge off.
+- The guard must be its own job. A JavaScript action's `pre:` script runs at job start whatever the step's `if:` says, so a guard step in the same job cannot stop a bumped action.
+- The guard pins to event SHAs, not `gh pr diff`. The live PR diff can change after the run loaded its workflow.
 - The job never checks out or runs PR code.
 
 ## Gotcha
