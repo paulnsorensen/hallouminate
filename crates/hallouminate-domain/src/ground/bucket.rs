@@ -212,12 +212,13 @@ impl FileBucket {
             }
         });
         let coverage = match output {
-            GroundOutput::Hits => None,
+            GroundOutput::Hits | GroundOutput::Paths => None,
             GroundOutput::Counts => Some(coverage_of(&self.chunks)),
         };
         let mut entries = match (output, group_by) {
             (GroundOutput::Counts, GroundGroupBy::Chunk | GroundGroupBy::Page) => Vec::new(),
-            (GroundOutput::Hits, GroundGroupBy::Chunk) => {
+            (GroundOutput::Hits, GroundGroupBy::Chunk)
+            | (GroundOutput::Paths, GroundGroupBy::Chunk | GroundGroupBy::Page) => {
                 let mut entries = Vec::with_capacity(self.chunks.len());
                 for hit in self.chunks {
                     entries.push((hit, None));
@@ -260,7 +261,7 @@ impl FileBucket {
             .unwrap_or_default();
         let (summary, keywords) = match output {
             GroundOutput::Hits => (self.summary, self.keywords),
-            GroundOutput::Counts => (None, Vec::new()),
+            GroundOutput::Counts | GroundOutput::Paths => (None, Vec::new()),
         };
         (
             self.file_ref,

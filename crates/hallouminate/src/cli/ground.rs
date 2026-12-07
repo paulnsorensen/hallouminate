@@ -244,6 +244,7 @@ mod tests {
                 },
             )]
             .into(),
+            files: Vec::new(),
             code: Default::default(),
             warnings: Vec::new(),
         };

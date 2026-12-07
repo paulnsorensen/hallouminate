@@ -4967,6 +4967,275 @@ async fn ground_phrase_mode_matches_the_literal_phrase_and_rejects_invalid_queri
     }
 }
 
+fn caps_ground_request(
+    match_mode: hallouminate_domain::ground::GroundMatch,
+    output: hallouminate_domain::ground::GroundOutput,
+    chunks_per_file: Option<usize>,
+    snippet_chars: Option<usize>,
+) -> DaemonRequestPayload {
+    DaemonRequestPayload::Ground(GroundRequest {
+        query: "harbor lantern".into(),
+        corpus: Some("docs".into()),
+        top_files: Some(5),
+        chunks_per_file,
+        limit: None,
+        snippet_chars,
+        footnote_mode: Default::default(),
+        match_mode,
+        group_by: Default::default(),
+        output,
+    })
+}
+
+fn object_keys(value: &serde_json::Value) -> Vec<String> {
+    let Some(object) = value.as_object() else {
+        panic!("expected a JSON object, got {value}");
+    };
+    let mut keys = Vec::new();
+    for key in object.keys() {
+        keys.push(key.clone());
+    }
+    keys.sort();
+    keys
+}
+
+/// `output: "paths"` returns a ranked file list that is at most half the
+/// size of the smallest `hits` locator request, and the default `hits`
+/// shape does not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ground_paths_output_returns_compact_ranked_files() {
+    use hallouminate_domain::ground::{GroundMatch, GroundOutput};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ground = tmp.path().join("ground");
+    let corpus_root = tmp.path().join("corpus");
+    std::fs::create_dir_all(corpus_root.join("guides")).expect("mkdir corpus");
+    for index in 0..7 {
+        let mentions = "harbor lantern ".repeat(index + 1);
+        let body = format!(
+            "# Lantern guide {index}\n\nThis guide explains how the harbor crew keeps each lantern lit through the night, which tools they carry, and how they log every repair in the shared ledger for the next shift.\n\n## Procedure\n\n{mentions}and the crew checks the wick.\n"
+        );
+        std::fs::write(
+            corpus_root.join("guides").join(format!("guide-{index}.md")),
+            body,
+        )
+        .expect("write guide");
+    }
+
+    let harness = DaemonHarness::spawn(cfg_stale_corpus(&ground, &corpus_root)).await;
+    let client = connect_at(harness.socket()).await.expect("connect");
+    let resp = client
+        .call_raw(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Index(IndexRequest {
+                corpus: Some("docs".into()),
+                paths_from: None,
+                strict: false,
+                background: false,
+            }),
+        ))
+        .await
+        .expect("index transport ok");
+    match resp {
+        DaemonResponse::Ok { .. } => {}
+        DaemonResponse::Err { kind, message } => panic!("index failed ({kind:?}): {message}"),
+    }
+
+    for match_mode in [GroundMatch::Ranked, GroundMatch::Phrase] {
+        let client = connect_at(harness.socket()).await.expect("reconnect");
+        let hits: GroundResult = client
+            .call(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                caps_ground_request(match_mode, GroundOutput::Hits, Some(1), Some(1)),
+            ))
+            .await
+            .expect("hits ground ok");
+        let client = connect_at(harness.socket()).await.expect("reconnect");
+        let paths: GroundResult = client
+            .call(DaemonRequest::new(
+                harness.cwd().to_path_buf(),
+                caps_ground_request(match_mode, GroundOutput::Paths, None, None),
+            ))
+            .await
+            .expect("paths ground ok");
+
+        let hits_bytes = serde_json::to_vec(&hits.response).expect("hits json").len();
+        let paths_bytes = serde_json::to_vec(&paths.response)
+            .expect("paths json")
+            .len();
+        eprintln!("{match_mode:?}: hits {hits_bytes} bytes, paths {paths_bytes} bytes");
+        assert!(
+            paths_bytes * 2 <= hits_bytes,
+            "{match_mode:?}: paths {paths_bytes} bytes must be at most half of hits {hits_bytes} bytes"
+        );
+        assert_eq!(
+            hits.response.docs.len(),
+            5,
+            "{match_mode:?}: hits honors top_files"
+        );
+
+        let value = serde_json::to_value(&paths.response).expect("paths value");
+        assert_eq!(value["docs"], serde_json::json!({}), "{match_mode:?}");
+        let Some(files) = value["files"].as_array() else {
+            panic!("{match_mode:?}: paths output must carry a files array: {value}");
+        };
+        assert_eq!(files.len(), 5, "{match_mode:?}: paths honors top_files");
+
+        let allowed = [
+            "corpus",
+            "heading_path",
+            "line_range",
+            "path",
+            "rank",
+            "score",
+            "stale",
+        ];
+        let mut ranked = Vec::new();
+        for (position, file) in files.iter().enumerate() {
+            for key in object_keys(file) {
+                assert!(
+                    allowed.contains(&key.as_str()),
+                    "{match_mode:?}: unexpected key {key} in {file}"
+                );
+            }
+            for forbidden in ["summary", "keywords", "snippet", "chunk_id", "provenance"] {
+                assert!(file.get(forbidden).is_none(), "{match_mode:?}: {file}");
+            }
+            assert_eq!(file["rank"], serde_json::json!(position + 1), "{file}");
+            assert_eq!(file["corpus"], serde_json::json!("docs"), "{file}");
+            assert_eq!(file["stale"], serde_json::json!(false), "{file}");
+            assert!(file["line_range"].is_array(), "{file}");
+            let Some(path) = file["path"].as_str() else {
+                panic!("{match_mode:?}: path must be a string: {file}");
+            };
+            assert!(path.starts_with("guides/"), "corpus-relative path: {path}");
+            let Some(score) = file["score"].as_f64() else {
+                panic!("{match_mode:?}: score must be a number: {file}");
+            };
+            ranked.push((path.to_string(), score));
+        }
+        let mut by_score = ranked.clone();
+        by_score.sort_by(|(a_path, a_score), (b_path, b_score)| {
+            b_score
+                .partial_cmp(a_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a_path.cmp(b_path))
+        });
+        assert_eq!(
+            ranked, by_score,
+            "{match_mode:?}: rank order is score order"
+        );
+
+        let mut paths_set = Vec::new();
+        for (path, _) in &ranked {
+            paths_set.push(path.clone());
+        }
+        paths_set.sort();
+        let mut hits_set = Vec::new();
+        for doc in hits.response.docs.values() {
+            let Some(path) = &doc.path else {
+                panic!("{match_mode:?}: hits doc must carry a relative path");
+            };
+            hits_set.push(path.clone());
+        }
+        hits_set.sort();
+        assert_eq!(paths_set, hits_set, "{match_mode:?}: same files as hits");
+    }
+
+    let client = connect_at(harness.socket()).await.expect("reconnect");
+    let default: GroundResult = client
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ground(GroundRequest {
+                query: "harbor lantern".into(),
+                corpus: Some("docs".into()),
+                top_files: None,
+                chunks_per_file: None,
+                limit: None,
+                snippet_chars: None,
+                footnote_mode: Default::default(),
+                match_mode: Default::default(),
+                group_by: Default::default(),
+                output: Default::default(),
+            }),
+        ))
+        .await
+        .expect("default ground ok");
+    let value = serde_json::to_value(&default.response).expect("default value");
+    assert_eq!(
+        object_keys(&value),
+        ["code", "docs", "query", "stats", "took_ms", "warnings"],
+        "default hits response must keep its top-level shape"
+    );
+    let Some(docs) = value["docs"].as_object() else {
+        panic!("docs must be an object: {value}");
+    };
+    assert_eq!(
+        docs.len(),
+        5,
+        "default top_files caps the seven matching files at five"
+    );
+    for doc in docs.values() {
+        assert_eq!(
+            object_keys(doc),
+            [
+                "chunks", "corpus", "keywords", "mtime", "path", "score", "stale", "summary",
+                "z_score"
+            ],
+            "{doc}"
+        );
+        let Some(chunks) = doc["chunks"].as_array() else {
+            panic!("chunks must be an array: {doc}");
+        };
+        assert!(!chunks.is_empty(), "{doc}");
+        for chunk in chunks {
+            assert_eq!(
+                object_keys(chunk),
+                [
+                    "chunk_id",
+                    "heading_path",
+                    "line_range",
+                    "provenance",
+                    "score",
+                    "snippet",
+                    "z_score"
+                ],
+                "{chunk}"
+            );
+        }
+    }
+
+    let client = connect_at(harness.socket()).await.expect("reconnect");
+    let limited: GroundResult = client
+        .call(DaemonRequest::new(
+            harness.cwd().to_path_buf(),
+            DaemonRequestPayload::Ground(GroundRequest {
+                query: "harbor lantern".into(),
+                corpus: Some("docs".into()),
+                top_files: None,
+                chunks_per_file: None,
+                limit: Some(1),
+                snippet_chars: None,
+                footnote_mode: Default::default(),
+                match_mode: GroundMatch::Phrase,
+                group_by: Default::default(),
+                output: GroundOutput::Paths,
+            }),
+        ))
+        .await
+        .expect("limited paths ground ok");
+    assert_eq!(limited.response.files.len(), 1, "limit caps the scan");
+    let mut codes = Vec::new();
+    for warning in &limited.response.warnings {
+        codes.push(warning.code.as_str());
+    }
+    assert_eq!(
+        codes,
+        ["phrase-truncated"],
+        "paths keeps the scan-level truncation warning"
+    );
+}
+
 // ─── Issue #134: add_markdown section / range / match-scoped writes ──────────
 
 /// T20 — mode exclusivity: under_heading + replace_lines both set → InvalidParams

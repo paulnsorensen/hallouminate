@@ -80,9 +80,9 @@ and `provenance.corpus` names the source corpus of the chunk.
   `<path> [<corpus>]`. That key is a label, not a filesystem path.
 - `path` is the corpus-relative path that `read_markdown` and `add_markdown`
   accept. It is `null` when no corpus root matches. When two roots of one
-  corpus hold the same relative path, `read_markdown` and `add_markdown` use
-  the first root that holds it, so a hit from a later root can read or write
-  the wrong file.
+  corpus hold the same relative path, `read_markdown` uses the first root that
+  holds it, so a hit from a later root can read the wrong file. `add_markdown`
+  and `delete_markdown` reject a corpus that has more than one root.
 - `stale: true` means the file changed on disk after its last index, so the
   index can be stale.
 - `z_score` is `null` unless the cross-encoder ran and the query has at least
@@ -178,6 +178,32 @@ absence. Incomplete retrieval does not show that knowledge is missing. Hits
 from another corpus do not show coverage of the selected corpus. Complete file
 coverage does not prove freshness or a complete reconciliation. Keep the
 original `cwd` and the selected `corpus` fixed during recovery.
+
+Set `output: "paths"` to use `ground` as a file locator. It works with both
+`match` modes. The response has an empty `docs` object and a `files` array in
+rank order. When no file matches, the response has no `files` field. Each entry
+holds only `rank` (1-based), the corpus-relative `path`,
+`corpus`, the file `score`, `stale`, and the `heading_path` and `line_range`
+of the best chunk. When two entries of one response share a corpus and a
+relative path, as two roots of one corpus can, those entries carry the absolute
+path instead. Empty or absent fields are left out of the JSON. Rank follows file
+score descending, then the wiki for `cwd` first, then path. Paths mode honors
+`top_files` and `limit`. It ignores `chunks_per_file`, `snippet_chars`,
+`footnotes`, and `group_by`. It skips the phrase rollup `phrase-truncated`
+warning. The scan-level `phrase-truncated` warning from `limit` or the
+10,000-match scan cap stays, because files can then be missing from the list.
+Other warnings stay in the response. Read a relative `path` with
+`read_markdown`. In a multi-root corpus, `read_markdown` reads the first root
+that holds that path. `read_markdown` rejects an absolute `path`, so read those
+files with a host file tool.
+
+```json
+{"query": "lantern", "took_ms": 12, "stats": {"hits": 14}, "docs": {},
+ "files": [{"rank": 1, "path": "guides/lantern.md", "corpus": "docs",
+            "score": 0.032, "stale": false,
+            "heading_path": ["Lantern guide", "Procedure"], "line_range": [5, 7]}],
+ "code": {}, "warnings": []}
+```
 
 ### `add_markdown`
 

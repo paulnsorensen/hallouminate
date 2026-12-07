@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ground::types::{DocFile, FileCoverage, GroundResponse};
+use crate::ground::types::{DocFile, FileCoverage, GroundResponse, RankedFile};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Format {
@@ -88,7 +88,8 @@ fn render_outline(response: &GroundResponse, strip_prefix: Option<&str>) -> Stri
     // body content — docs OR warnings. Warnings on a zero-doc response
     // (e.g. `code-repos-empty`) must still surface; the previous
     // early-return on empty docs dropped them silently.
-    let has_body = !response.docs.is_empty() || !response.warnings.is_empty();
+    let has_body =
+        !response.docs.is_empty() || !response.files.is_empty() || !response.warnings.is_empty();
     if !has_body {
         return buf;
     }
@@ -111,12 +112,15 @@ fn render_outline(response: &GroundResponse, strip_prefix: Option<&str>) -> Stri
     for (path, doc) in ranked {
         write_doc_block(&mut buf, path, doc, strip_prefix);
     }
+    for file in &response.files {
+        write_ranked_file_line(&mut buf, file, strip_prefix);
+    }
 
     buf
 }
 
-fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Option<&str>) {
-    let display_path = match strip_prefix {
+fn display_path(path: &str, strip_prefix: Option<&str>) -> String {
+    match strip_prefix {
         Some(prefix) => match std::path::Path::new(path).strip_prefix(prefix) {
             // A corpus root that is one file equals the document path.
             Ok(relative) if relative.as_os_str().is_empty() => path.to_string(),
@@ -124,7 +128,35 @@ fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Op
             Err(_error) => path.to_string(),
         },
         None => path.to_string(),
-    };
+    }
+}
+
+fn write_ranked_file_line(buf: &mut String, file: &RankedFile, strip_prefix: Option<&str>) {
+    let RankedFile {
+        rank,
+        path,
+        corpus,
+        score,
+        stale,
+        heading_path,
+        line_range,
+    } = file;
+    let path = display_path(path, strip_prefix);
+    write!(buf, "{rank}. [{corpus}] {path}  ({score:.3})").expect("paths line");
+    if let Some([start, end]) = line_range {
+        write!(buf, "  L{start}-{end}").expect("paths line range");
+    }
+    if !heading_path.is_empty() {
+        write!(buf, "  {}", heading_path.join(" > ")).expect("paths heading");
+    }
+    if *stale {
+        write!(buf, "  [stale]").expect("paths stale");
+    }
+    writeln!(buf).expect("paths line end");
+}
+
+fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Option<&str>) {
+    let display_path = display_path(path, strip_prefix);
     if let Some(FileCoverage { chunks, pages }) = doc.coverage {
         write!(
             buf,
@@ -225,6 +257,7 @@ mod tests {
             took_ms: 48,
             stats: Stats { hits: 50 },
             docs,
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![],
         }
@@ -362,6 +395,7 @@ mod tests {
             took_ms: 5,
             stats: Stats { hits: 0 },
             docs: BTreeMap::new(),
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![],
         };
@@ -369,6 +403,51 @@ mod tests {
         assert_eq!(
             out, "no hits  5ms  0 hits\n",
             "header only, no body: {out:?}"
+        );
+    }
+
+    #[test]
+    fn outline_renders_one_line_per_ranked_file() {
+        let response = GroundResponse {
+            query: "lantern".into(),
+            took_ms: 3,
+            stats: Stats { hits: 4 },
+            docs: BTreeMap::new(),
+            files: vec![
+                RankedFile {
+                    rank: 1,
+                    path: "guides/a.md".into(),
+                    corpus: "docs".into(),
+                    score: 0.5,
+                    stale: false,
+                    heading_path: vec!["Guide".into(), "Steps".into()],
+                    line_range: Some([3, 9]),
+                },
+                RankedFile {
+                    rank: 2,
+                    path: "guides/b.md".into(),
+                    corpus: "docs".into(),
+                    score: 0.25,
+                    stale: true,
+                    heading_path: Vec::new(),
+                    line_range: None,
+                },
+            ],
+            code: BTreeMap::new(),
+            warnings: vec![Warning {
+                code: "rerank-timeout".into(),
+                message: "slow".into(),
+            }],
+        };
+        let out = render(&response, Format::Outline, &RenderOpts::default());
+        assert_eq!(
+            out,
+            concat!(
+                "lantern  3ms  4 hits\n\n",
+                "warning [rerank-timeout]: slow\n",
+                "1. [docs] guides/a.md  (0.500)  L3-9  Guide > Steps\n",
+                "2. [docs] guides/b.md  (0.250)  [stale]\n",
+            )
         );
     }
 
@@ -480,6 +559,7 @@ mod tests {
             took_ms: 5,
             stats: Stats { hits: 0 },
             docs: BTreeMap::new(),
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![Warning {
                 code: "code-repos-empty".into(),
@@ -634,6 +714,7 @@ mod tests {
             took_ms: 5,
             stats: Stats { hits: 2 },
             docs,
+            files: Vec::new(),
             code: BTreeMap::new(),
             warnings: vec![],
         };

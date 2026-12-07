@@ -19,7 +19,8 @@ use super::inventory::{
     IndexedFiles, Inventory, RootInventory, assemble_inventory, list_root_indexes,
 };
 use super::types::{
-    DocFile, GroundGroupBy, GroundMatch, GroundOutput, GroundResponse, Stats, Warning,
+    DocChunk, DocFile, GroundGroupBy, GroundMatch, GroundOutput, GroundResponse, RankedFile, Stats,
+    Warning,
 };
 use super::warning_codes;
 
@@ -121,7 +122,10 @@ pub struct GroundOpts {
     /// Response shape. [`GroundOutput::Counts`] ignores `top_files`,
     /// `chunks_per_file`, and `limit`, lists at most [`MAX_COUNTS_FILES`]
     /// files with a `counts-truncated` warning, and needs
-    /// [`GroundMatch::Phrase`].
+    /// [`GroundMatch::Phrase`]. [`GroundOutput::Paths`] ignores
+    /// `chunks_per_file` and `group_by` and keeps only the best chunk of
+    /// each file in `docs`; the caller then calls [`into_paths`] (after any
+    /// stale marking) to build the ranked `files` list.
     pub output: GroundOutput,
 }
 
@@ -181,7 +185,7 @@ pub fn validate_shape(
 ) -> std::result::Result<(), GroundShapeError> {
     match (match_mode, output) {
         (GroundMatch::Ranked, GroundOutput::Counts) => Err(GroundShapeError::CountsNeedPhrase),
-        (GroundMatch::Ranked | GroundMatch::Phrase, GroundOutput::Hits)
+        (GroundMatch::Ranked | GroundMatch::Phrase, GroundOutput::Hits | GroundOutput::Paths)
         | (GroundMatch::Phrase, GroundOutput::Counts) => Ok(()),
     }
 }
@@ -422,7 +426,7 @@ pub async fn ground_union_inventoried(
         .map_err(|error| HallouminateError::Search(error.to_string()))?;
     let started = Instant::now();
     let limit = match opts.output {
-        GroundOutput::Hits => opts.limit,
+        GroundOutput::Hits | GroundOutput::Paths => opts.limit,
         GroundOutput::Counts => MAX_PHRASE_SCAN_ROWS,
     };
     let mut corpus_keys: Vec<(CorpusKey, &CorpusConfig)> = Vec::new();
@@ -533,8 +537,12 @@ pub async fn ground_union_inventoried(
         by_key.entry(hit.corpus_key.clone()).or_default().push(hit);
     }
 
+    let chunks_per_file = match opts.output {
+        GroundOutput::Hits | GroundOutput::Counts => opts.chunks_per_file,
+        GroundOutput::Paths => 1,
+    };
     let rollup = Rollup {
-        chunks_per_file: opts.chunks_per_file,
+        chunks_per_file,
         footnote_mode: opts.footnote_mode,
         match_mode: opts.match_mode,
         group_by: opts.group_by,
@@ -567,7 +575,7 @@ pub async fn ground_union_inventoried(
     }
 
     match opts.output {
-        GroundOutput::Hits => {
+        GroundOutput::Hits | GroundOutput::Paths => {
             if docs.len() > opts.top_files {
                 docs = cut_with_local_reserve(
                     docs,
@@ -616,8 +624,9 @@ pub async fn ground_union_inventoried(
                 });
             }
         }
-        (GroundMatch::Phrase, GroundOutput::Counts)
-        | (GroundMatch::Ranked, GroundOutput::Hits | GroundOutput::Counts) => {}
+        (GroundMatch::Phrase, GroundOutput::Counts | GroundOutput::Paths)
+        | (GroundMatch::Ranked, GroundOutput::Hits | GroundOutput::Counts | GroundOutput::Paths) => {
+        }
     }
 
     Ok(GroundResponse {
@@ -625,9 +634,152 @@ pub async fn ground_union_inventoried(
         took_ms: started.elapsed().as_millis() as u64,
         stats,
         docs,
+        files: Vec::new(),
         code: BTreeMap::new(),
         warnings,
     })
+}
+
+/// Moves the matched files of `response` from `docs` into the ranked
+/// [`GroundResponse::files`] list that [`GroundOutput::Paths`] returns.
+///
+/// The rank order is file score descending, then files of
+/// `priority_corpus` first, then absolute path ascending: the same order
+/// that the `top_files` cut uses. Each entry keeps the heading path and
+/// line range of the first chunk of its file, which is the best chunk.
+/// When two roots of one corpus hold the same relative path, those entries
+/// use the absolute path so that each entry stays distinct. A ` [<corpus>]`
+/// key suffix is removed only when the file name itself does not end with it.
+/// Warnings, stats, and the query stay unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use hallouminate_domain::ground::{DocFile, GroundResponse, Stats, into_paths};
+/// let doc = |score: f64| DocFile {
+///     summary: Some("gloss".into()),
+///     keywords: vec![],
+///     score,
+///     z_score: None,
+///     mtime: String::new(),
+///     corpus: "docs".into(),
+///     path: None,
+///     stale: false,
+///     chunks: vec![],
+///     coverage: None,
+/// };
+/// let mut docs = BTreeMap::new();
+/// docs.insert("/a.md".to_string(), doc(0.1));
+/// docs.insert("/b.md".to_string(), doc(0.9));
+/// let response = GroundResponse {
+///     query: "q".into(),
+///     took_ms: 0,
+///     stats: Stats::default(),
+///     docs,
+///     files: vec![],
+///     code: BTreeMap::new(),
+///     warnings: vec![],
+/// };
+/// let response = into_paths(response, None);
+/// assert!(response.docs.is_empty());
+/// assert_eq!(response.files[0].path, "/b.md");
+/// assert_eq!(response.files[1].rank, 2);
+/// ```
+pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> GroundResponse {
+    let GroundResponse {
+        query,
+        took_ms,
+        stats,
+        docs,
+        files: _,
+        code,
+        warnings,
+    } = response;
+    let mut ranked: Vec<(String, DocFile)> = Vec::with_capacity(docs.len());
+    for entry in docs {
+        ranked.push(entry);
+    }
+    ranked.sort_by(|a, b| rollup_order(priority_corpus, a, b));
+    let mut path_uses: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (_absolute_path, doc) in &ranked {
+        let Some(path) = &doc.path else {
+            continue;
+        };
+        *path_uses
+            .entry((doc.corpus.as_str(), path.as_str()))
+            .or_default() += 1;
+    }
+    let mut shared: Vec<bool> = Vec::with_capacity(ranked.len());
+    for (_absolute_path, doc) in &ranked {
+        let uses = match &doc.path {
+            Some(path) => path_uses
+                .get(&(doc.corpus.as_str(), path.as_str()))
+                .copied()
+                .unwrap_or_default(),
+            None => 0,
+        };
+        shared.push(uses > 1);
+    }
+    let mut files = Vec::with_capacity(ranked.len());
+    for (index, ((absolute_path, doc), shared)) in ranked.into_iter().zip(shared).enumerate() {
+        let DocFile {
+            summary: _,
+            keywords: _,
+            score,
+            z_score: _,
+            mtime: _,
+            corpus,
+            path,
+            stale,
+            chunks,
+            coverage: _,
+        } = doc;
+        let (heading_path, line_range) = match chunks.into_iter().next() {
+            Some(DocChunk {
+                chunk_id: _,
+                heading_path,
+                line_range,
+                score: _,
+                z_score: _,
+                snippet: _,
+                provenance: _,
+                chunk_count: _,
+            }) => (heading_path, Some(line_range)),
+            None => (Vec::new(), None),
+        };
+        let path = match (path, shared) {
+            (Some(path), false) => path,
+            (Some(path), true) if std::path::Path::new(&absolute_path).ends_with(&path) => {
+                absolute_path
+            }
+            (Some(_), true) | (None, false | true) => {
+                let suffix = format!(" [{corpus}]");
+                match absolute_path.strip_suffix(&suffix) {
+                    Some(real) => real.to_string(),
+                    None => absolute_path,
+                }
+            }
+        };
+        files.push(RankedFile {
+            rank: index + 1,
+            path,
+            corpus,
+            score,
+            stale,
+            heading_path,
+            line_range,
+        });
+    }
+    GroundResponse {
+        query,
+        took_ms,
+        stats,
+        docs: BTreeMap::new(),
+        files,
+        code,
+        warnings,
+    }
 }
 
 /// Keeps up to `RESERVED_LOCAL_SLOTS` docs of `priority_corpus` in the final
@@ -2295,5 +2447,108 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!((with, without), (1, 0), "{match_mode:?} reuses the handle");
         }
+    }
+
+    fn paths_doc(corpus: &str, relative: &str, score: f64) -> DocFile {
+        DocFile {
+            summary: None,
+            keywords: Vec::new(),
+            score,
+            z_score: None,
+            mtime: String::new(),
+            corpus: corpus.into(),
+            path: Some(relative.into()),
+            stale: false,
+            chunks: Vec::new(),
+            coverage: None,
+        }
+    }
+
+    #[test]
+    fn into_paths_keeps_absolute_paths_when_roots_share_a_relative_path() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "/a/guide.md".to_string(),
+            paths_doc("docs", "guide.md", 0.9),
+        );
+        docs.insert(
+            "/b/guide.md [docs]".to_string(),
+            paths_doc("docs", "guide.md", 0.5),
+        );
+        docs.insert(
+            "/a/other.md".to_string(),
+            paths_doc("docs", "other.md", 0.4),
+        );
+        docs.insert(
+            "/w/guide.md".to_string(),
+            paths_doc("wiki", "guide.md", 0.3),
+        );
+        let response = GroundResponse {
+            query: "q".into(),
+            took_ms: 0,
+            stats: Stats::default(),
+            docs,
+            files: Vec::new(),
+            code: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let response = into_paths(response, None);
+        let mut got = Vec::new();
+        for file in &response.files {
+            got.push((file.corpus.as_str(), file.path.as_str()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                ("docs", "/a/guide.md"),
+                ("docs", "/b/guide.md"),
+                ("docs", "other.md"),
+                ("wiki", "guide.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn into_paths_keeps_a_literal_corpus_suffix_in_a_file_name() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "/a/Release notes [docs]".to_string(),
+            paths_doc("docs", "Release notes [docs]", 0.9),
+        );
+        docs.insert(
+            "/b/Release notes [docs]".to_string(),
+            paths_doc("docs", "Release notes [docs]", 0.8),
+        );
+        docs.insert(
+            "/a/guide.md".to_string(),
+            paths_doc("docs", "guide.md", 0.7),
+        );
+        docs.insert(
+            "/b/guide.md [docs]".to_string(),
+            paths_doc("docs", "guide.md", 0.6),
+        );
+        let response = GroundResponse {
+            query: "q".into(),
+            took_ms: 0,
+            stats: Stats::default(),
+            docs,
+            files: Vec::new(),
+            code: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let response = into_paths(response, None);
+        let mut got = Vec::new();
+        for file in &response.files {
+            got.push(file.path.as_str());
+        }
+        assert_eq!(
+            got,
+            vec![
+                "/a/Release notes [docs]",
+                "/b/Release notes [docs]",
+                "/a/guide.md",
+                "/b/guide.md",
+            ]
+        );
     }
 }
