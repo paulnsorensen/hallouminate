@@ -20,8 +20,8 @@ PR #889 bumped calamine and pin-project-lite and unblocked the queue. The resear
 - `.github/workflows/security-recheck.yml`: the scheduled `cargo-deny advisories` job opens an issue with the `security-recheck` label, assigned to the repository owner, or comments on the open one.
 - `renovate.json`:
   - `osvVulnerabilityAlerts: true` reads OSV, which includes RustSec. A security PR skips `minimumReleaseAge`, the schedule, and the PR limits. OSV alerts cover direct dependencies only, and the option is experimental.
-  - `vulnerabilityAlerts` adds the `security` label and auto-merges.
-  - `lockFileMaintenance` regenerates `Cargo.lock` every Monday and auto-merges. This is expected to move transitive yanked crates forward. It is not yet verified on this repo.
+  - `vulnerabilityAlerts` adds only the `security` label. Do not put `automerge` there. Renovate copies `vulnerabilityAlerts` into a `force` block on each security rule, and `force` overrides every package rule, including the `ort` hold that needs a human (Copilot review on #908). A security PR auto-merges only when the normal patch or minor rules allow it.
+  - `lockFileMaintenance` regenerates `Cargo.lock` every Monday and auto-merges. A package rule sets `minimumReleaseAge: null` for it, because lockfile maintenance has no release timestamp and the global 7-day age would keep it pending. This is expected to move transitive yanked crates forward. It is not yet verified on this repo.
   - `prConcurrentLimit: 20`, so PRs that wait for a human do not hold every slot.
   - The Dependabot groups (text-splitter with tokenizers, lancedb with arrow) and the arrow-major ignore are now Renovate `packageRules`.
 - `.github/dependabot.yml`: `open-pull-requests-limit: 0` for both ecosystems. This turns off version-update PRs and keeps Dependabot security updates for GitHub Advisory Database alerts.

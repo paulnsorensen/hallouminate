@@ -9,8 +9,7 @@
   "prConcurrentLimit": 20,
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
-    "labels": ["security"],
-    "automerge": true
+    "labels": ["security"]
   },
   "lockFileMaintenance": {
     "enabled": true,
@@ -18,6 +17,11 @@
     "schedule": ["before 6am on monday"]
   },
   "packageRules": [
+    {
+      "description": "Lockfile maintenance has no release timestamp, so the global minimumReleaseAge would hold it pending forever",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "minimumReleaseAge": null
+    },
     {
       "description": "Automerge patch updates after the required checks pass",
       "matchUpdateTypes": ["patch"],
