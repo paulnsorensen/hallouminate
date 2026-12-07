@@ -194,8 +194,13 @@ jobs:
                   .github/workflows/ci.yml | justfile | scripts/verify.py | scripts/test_verify.py) lease=true ;;
                 esac
               done <"$list"
+              # A PR controls these names. Pause workflow commands so a name
+              # such as `::error::x` prints as text.
+              token="$(openssl rand -hex 16)"
+              echo "::stop-commands::$token"
               echo "changed files:"
               tr '\0' '\n' <"$list"
+              echo "::$token::"
             else
               echo "::warning::could not list the changed files; running every job"
             fi
