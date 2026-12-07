@@ -1,6 +1,6 @@
 # Windows support
 
-Hallouminate builds, tests, and ships on `x86_64-pc-windows-msvc` since PRs #621, #622, #623, and #624 (merged 2026-11-29 and 2026-11-30 as `39eff41`, `35cbeb8`, `83e890e`, `66d33e3`). The daemon uses an account-restricted named pipe on Windows and a Unix socket elsewhere. A required CI job runs the full gate on `windows-2022`. There is no Windows ARM64 build.
+Hallouminate builds, tests, and ships on `x86_64-pc-windows-msvc` since PRs #621, #622, #623, and #624 (merged 2026-11-29 and 2026-11-30 as `39eff41`, `35cbeb8`, `83e890e`, `66d33e3`). The daemon uses an account-restricted named pipe on Windows and a Unix socket elsewhere. A required CI job runs the full gate on `windows-2025`. There is no Windows ARM64 build.
 
 Unix code paths did not change. Each platform difference is a small helper with a `#[cfg(unix)]` body and a `#[cfg(windows)]` body.
 
@@ -39,7 +39,7 @@ Each rule below caused a compile error or a test failure when `main`'s Unix-only
 
 ## Windows CI: what proves a change
 
-The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just verify` on `windows-2022`: fmt, clippy with warnings denied, build, and tests. The required check `build & test` needs the jobs `setup`, `build-test-matrix`, `windows`, `verification-lease`, and `npm-installer`. It fails when one of them fails or is cancelled. A skip passes only when `setup` succeeded and chose to skip that job.
+The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just verify` on `windows-2025`: fmt, clippy with warnings denied, build, and tests. The required check `build & test` needs the jobs `setup`, `build-test-matrix`, `windows`, `verification-lease`, and `npm-installer`. It fails when one of them fails or is cancelled. A skip passes only when `setup` succeeded and chose to skip that job.
 
 - On a pull request, `setup` runs the Windows job only when the diff (`git diff HEAD^1 HEAD` on the PR merge commit) touches a path that is not in its safe list (`windows_safe` in `ci.yml`). The safe list holds docs, `site/`, the wiki, skill text, other workflow files, and the Python BDD tooling. Every other path, `ci.yml` itself, and any error run Windows. The account runs at most 20 jobs at once, and this job took 14 of them on 2026-12-07.
 - A push to `main`, the daily schedule (05:23 UTC), and `workflow_dispatch` always run Windows. A Windows-only break from a safe-listed path therefore shows first on `main` or in the daily run.
@@ -59,7 +59,7 @@ The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just ver
 
 ## Windows release packaging
 
-`dist-workspace.toml` lists the target `x86_64-pc-windows-msvc` on the `windows-2022` runner and adds the PowerShell installer. The archive is a ZIP with `hallouminate.exe` at the root.
+`dist-workspace.toml` lists the target `x86_64-pc-windows-msvc` on the `windows-2025` runner and adds the PowerShell installer. The archive is a ZIP with `hallouminate.exe` at the root.
 
 - `release.yml` checks the Windows ZIP in its own step: it starts the binary and requires the `(stable)` channel. The bash channel guard reads only `.tar.xz` archives.
 - `npm/extract.js` extracts the ZIP with the .NET `ZipFile` API, and `npm/run.js` does not forward console signals on Windows. A console event already reaches the child, and `child.kill` there terminates it at once.

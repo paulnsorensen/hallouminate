@@ -187,10 +187,10 @@ importers:
     devDependencies:
       '@astrojs/starlight':
         specifier: ^0.43.0
-        version: 0.43.1(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)
+        version: 0.43.2(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)
       '@cheeselord/design':
         specifier: ^0.6.0
-        version: 0.6.0(@astrojs/starlight@0.43.1(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2))(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))
+        version: 0.6.0(@astrojs/starlight@0.43.2(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2))(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))
       astro:
         specifier: ^7.1.0
         version: 7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1)
@@ -301,8 +301,8 @@ packages:
   '@astrojs/sitemap@3.7.4':
     resolution: {integrity: sha512-LbKNC24bdUWcQf/pThB6qLlSqHojxGjZDURIzFocY8rlWnAn2t74nnhnK6S5x0NHriHoAduLEpVjRykmeGiVvA==}
 
-  '@astrojs/starlight@0.43.1':
-    resolution: {integrity: sha512-GhTK+93UNejoQThnYbEkJAlRJiOtctxOCnFtLcUMSTraT75vzS1E89xdMtKOdKcUDD2wx+taJxsfrA3UBs0QgQ==}
+  '@astrojs/starlight@0.43.2':
+    resolution: {integrity: sha512-ZKNLpDdlExdVD3EugTUtJx4bUPcIBIZwgpm9sR4bDgHOn9u42x5GVgMQPlyPpXdechjadb0URJLQE6oPm0F3vw==}
     peerDependencies:
       '@astrojs/markdown-remark': ^7.3.0
       astro: ^7.2.10
@@ -2320,7 +2320,7 @@ snapshots:
       sitemap: 9.0.1
       zod: 4.6.7
 
-  '@astrojs/starlight@0.43.1(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)':
+  '@astrojs/starlight@0.43.2(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)':
     dependencies:
       '@astrojs/markdown-satteri': 0.4.10
       '@astrojs/mdx': 8.1.4(@astrojs/markdown-satteri@0.4.10)(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))
@@ -2459,9 +2459,9 @@ snapshots:
     dependencies:
       fontkitten: 1.0.3
 
-  '@cheeselord/design@0.6.0(@astrojs/starlight@0.43.1(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2))(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))':
+  '@cheeselord/design@0.6.0(@astrojs/starlight@0.43.2(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2))(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))':
     dependencies:
-      '@astrojs/starlight': 0.43.1(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)
+      '@astrojs/starlight': 0.43.2(astro@7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1))(supports-color@7.2.0)(typescript@7.0.2)
       astro: 7.4.13(@types/node@24.13.3)(esbuild@0.28.2)(yaml@2.9.1)
 
   '@clack/core@1.6.0':

@@ -507,7 +507,10 @@ pub struct GroundParams {
     pub cwd: String,
     /// Free-text query to embed and search against the index.
     pub query: String,
-    /// Optional corpus name; required when more than one is configured.
+    /// Corpus to search. Omit it to search every effective corpus and fuse
+    /// the results into one ranking. Set it to pin the search to one corpus,
+    /// for example another repository's wiki or a `repo:{name}:corpus` source
+    /// corpus.
     #[serde(default)]
     pub corpus: Option<String>,
     /// Max number of files in the rolled-up result.
@@ -530,15 +533,11 @@ pub struct GroundParams {
     pub footnotes: FootnoteMode,
     /// Retrieval mode. `ranked` (default) is hybrid BM25, vector, and
     /// literal retrieval. `phrase` returns every chunk whose body text
-    /// contains the whole query as a case-insensitive literal substring.
-    /// In `phrase` mode, stopwords, punctuation, `%`, `_`, and quotes count
-    /// literally. Each run of whitespace (line breaks, tabs, repeated or
-    /// non-breaking spaces) counts as one space on both sides, so a phrase
-    /// that wraps across a hard line break matches. The match ignores the
-    /// heading breadcrumb and the file summary, so inline markup in a
-    /// heading, such as `## Tax **Abatement**`, does not match. The query
-    /// must hold 1 to 512 characters and must not be only whitespace. Hits
-    /// rank by occurrence count; a `phrase-truncated` warning means more
+    /// contains the whole query as a case-insensitive literal substring,
+    /// ranked by occurrence count; use it for an exact URL or title.
+    /// Punctuation and stopwords count literally, and each whitespace run
+    /// counts as one space. The query must hold 1 to 512 characters and
+    /// must not be only whitespace. A `phrase-truncated` warning means more
     /// chunks matched than the response holds.
     #[serde(default)]
     pub r#match: GroundMatch,
@@ -910,7 +909,7 @@ impl HallouminateTools {
     }
 
     #[tool(
-        description = "Semantic search over a markdown corpus. `content` is a ripgrep-style outline (path, summary, line_range, score, snippet). `structuredContent.docs` maps absolute_path → { corpus, score, summary, keywords, mtime, path, stale, chunks: [{chunk_id, heading_path, line_range, score, snippet, provenance: {corpus}}] }, where `path` is the corpus-relative path accepted directly by `read_markdown`/`add_markdown` (null when no corpus root matches), `stale: true` means the file was modified on disk since it was last indexed (index may be stale), and each chunk's `provenance.corpus` names its source wiki. Score note: the default `score` is rank-fusion RRF (rank-derived, not a similarity value; top hits cluster ~0.02–0.07; not comparable across queries — do not threshold on it for dedup or routing). To get a calibrated semantic score, enable the opt-in cross-encoder reranker via `search.crossencoder` in config. With no `corpus`, the search unions every effective corpus (the repo's own wiki plus every config-declared corpus — user `[[corpus]]` entries, `[[repository]]` wikis, and `repo:<name>:corpus` source corpora when configured), fused as one ranking so that a corpus's best page outranks another corpus's pages only on its evidence; repo-local pages win score ties and keep reserved `top_files` slots; each hit carries its source corpus. Passing an explicit `corpus` still pins the search to that one corpus. A cold or never-indexed corpus makes the first `ground` wait for the first reconciliation, up to `search.cold_wait_ms` (default 10000 ms, maximum 60000 ms; first reconciliation only). Every ranked `ground` (not `match: \"phrase\"`) also runs a lexical line-window scan of the files that the indexer selects but that have no indexed rows, whether the wait ended before the index was ready or the index lacks those files. A fallback hit has a `chunk_id` that starts with `lexical-fallback:`, an empty `heading_path`, and `score` 0; its `stale` flag does not report index freshness because the hit reads the live file. Fallback warning codes: `lexical-fallback` (fallback results returned), `lexical-fallback-truncated` (more than 1000 unindexed files; some were not searched), `lexical-fallback-timeout` and `lexical-fallback-scan-timeout` (scan ran out of time), `lexical-fallback-failed` (scan failed). Other warning codes: `config-path-outside-repo` (a configured path outside the repository root was skipped), `index-coverage` (fewer files are indexed than the corpus selects), `index-reconciliation` (reconciliation is pending, failed, degraded, or not watched), `cross-repo-union` (a union search resolved a name collision between repositories), `crossencoder-unavailable` and `rerank-timeout` (the reranker was unavailable or timed out; ranking fell back to fusion order), `ripgrep-failed` and `ripgrep-timeout` (the ripgrep pass failed or timed out; ranking continued without its signal), `ripgrep-unresolved` (ripgrep hits resolved to no indexed chunk), and `ripgrep-unparseable` (ripgrep output could not be parsed). Inspect `index-coverage`, `index-reconciliation`, and every `lexical-fallback*` warning for the selected corpus before treating zero or fallback hits as absence. Incomplete retrieval does not establish missing knowledge; foreign-corpus hits do not establish selected-corpus coverage. Complete file coverage does not prove freshness or reconciliation completion. Keep the original `cwd` and selected `corpus` fixed during recovery. Defaults from config: top_files=10, chunks_per_file=3, limit=50. Snippets are full chunk text unless `snippet_chars` is set. Set `match: \"phrase\"` to return every chunk whose body text contains the whole query as a case-insensitive literal substring, ranked by occurrence count; a `phrase-truncated` warning means that more chunks matched than the response holds. Set `group_by: \"page\"` to return one entry per PDF page with its `chunk_count`. Set `output: \"counts\"` with `match: \"phrase\"` to get each matched file's `coverage: {chunks, pages}` without snippets, summaries, or the file cap of `top_files`; at most 2000 files are listed, and a `counts-truncated` warning means more files matched.",
+        description = "Semantic search over markdown corpora. `content` is a ripgrep-style outline. `structuredContent.docs` maps absolute path to file hits with ranked chunks; each hit's `path` and `corpus` feed `read_markdown`, and `docs` is ordered by path, so rank by `score`. The default `score` is a reciprocal-rank-fusion (RRF) rank score, not a similarity; do not threshold on it. With no `corpus`, ground searches every effective corpus and fuses the results, and the wiki of the repository that holds `cwd` wins ties; pass `corpus` to pin one corpus. Inspect `warnings` before you treat zero hits as absence: `index-coverage`, `index-reconciliation`, and `lexical-fallback*` mean retrieval was incomplete. Defaults: top_files=10, chunks_per_file=3, limit=50; snippets cap at 240 chars, and `snippet_chars` trims them further. For exact lookups, PDF pages, or match counts, see the `match`, `group_by`, and `output` parameters.",
         annotations(
             // A queued catch-up refreshes only the server's own index, so the
             // tool stays read-only for hosts (Codex skips its approval prompt
@@ -1796,19 +1795,77 @@ mod tests {
         found
     }
 
+    const GROUND_DESCRIPTION_MAX_CHARS: usize = 1_500;
+
     #[test]
-    fn ground_description_documents_every_warning_code() {
+    fn ground_description_stays_short_and_names_the_key_fields() {
         let description = HallouminateTools::ground_tool_attr()
             .description
             .expect("ground tool has a description");
-        let documented = backticked_kebab_tokens(&description);
+        let length = description.chars().count();
+        assert!(
+            length <= GROUND_DESCRIPTION_MAX_CHARS,
+            "ground description has {length} chars; the cap is {GROUND_DESCRIPTION_MAX_CHARS}"
+        );
+        for term in [
+            "`warnings`",
+            "`score`",
+            "`read_markdown`",
+            "`index-coverage`",
+            "`index-reconciliation`",
+        ] {
+            assert!(description.contains(term), "missing {term}: {description}");
+        }
+        for code in backticked_kebab_tokens(&description) {
+            assert!(
+                warning_codes::ALL.contains(&code.as_str()),
+                "ground description names unknown warning code `{code}`"
+            );
+        }
+        for (index, span) in description.split('`').enumerate() {
+            let is_code_span = index % 2 == 1;
+            let Some(prefix) = span.strip_suffix('*') else {
+                continue;
+            };
+            if !is_code_span {
+                continue;
+            }
+            assert!(
+                warning_codes::ALL
+                    .iter()
+                    .any(|code| code.starts_with(prefix)),
+                "ground description names unknown warning code family `{span}`"
+            );
+        }
+    }
+
+    /// Lines of the `#### Warning codes` section in the MCP site page.
+    fn site_warning_code_section() -> String {
+        let page = include_str!("../../../../site/src/content/docs/mcp.md");
+        let mut section = Vec::new();
+        let mut inside = false;
+        for line in page.lines() {
+            if line.starts_with('#') {
+                inside = line == "#### Warning codes";
+                continue;
+            }
+            if inside {
+                section.push(line);
+            }
+        }
+        section.join("\n")
+    }
+
+    #[test]
+    fn site_doc_documents_every_ground_warning_code() {
+        let documented = backticked_kebab_tokens(&site_warning_code_section());
         let known: BTreeSet<String> = warning_codes::ALL
             .iter()
             .map(|code| (*code).to_string())
             .collect();
         assert_eq!(
             documented, known,
-            "ground description drifted from warning_codes::ALL"
+            "site/src/content/docs/mcp.md drifted from warning_codes::ALL"
         );
     }
 
