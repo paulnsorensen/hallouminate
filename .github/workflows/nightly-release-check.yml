@@ -54,7 +54,7 @@ jobs:
           - runner: ubuntu-latest # linux-x64
           - runner: ubuntu-24.04-arm # linux-arm64
           - runner: macos-latest # darwin-arm64
-          - runner: windows-2022 # win32-x64
+          - runner: windows-2025 # win32-x64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

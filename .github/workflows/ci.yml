@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-2022]
+        os: [ubuntu-latest, macos-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -32,7 +32,7 @@ jobs:
 
   windows:
     name: Windows MSVC verification
-    runs-on: windows-2022
+    runs-on: windows-2025
     # A run with no build cache takes about 60 minutes: `just verify` builds
     # with one Cargo job. A job that is cancelled at the limit saves no cache,
     # so each later run would be cold too.
@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-2022]
+        os: [ubuntu-latest, macos-latest, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
