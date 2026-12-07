@@ -37,6 +37,26 @@ When you brief a sub-agent, repeat the Cargo and file-reading rules in the brief
 <target> <seconds>` fuzzes one target. See `fuzz/README.md` for crash
 reproduction and nightly bumps.
 
+## Changelog entry on each user-facing PR
+
+A release needs a filled `## [Unreleased]` section in `CHANGELOG.md`. Write
+the entry in the PR that makes the change, not at release time.
+
+- A PR whose title type is `feat`, `fix`, or `perf`, or that has a breaking
+  `!`, adds at least one bullet under `## [Unreleased]`.
+- Put the bullet in the matching subsection: `Added`, `Changed`, `Fixed`,
+  `Security`, or `Upgrade notes`. Create the subsection when it is missing.
+- Write one short line in the form `Area: what changed for the user`, like
+  the released sections below it.
+- A breaking change also adds an `Upgrade notes` bullet.
+- Other types (`chore`, `docs`, `ci`, `test`, `refactor`, `build`) need no
+  entry. For a `feat`, `fix`, or `perf` PR with no user-facing effect, add
+  the `no-changelog` label.
+
+The `changelog` workflow (`.github/workflows/changelog.yml`) enforces this
+rule with `scripts/check_changelog.py`. Bot PRs skip it; the release condenses
+dependency bumps into `Changed`.
+
 ## Keep the wiki current after each land
 
 This repo dogfoods its own wiki at `.hallouminate/wiki/` (corpus
