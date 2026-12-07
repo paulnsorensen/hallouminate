@@ -8,6 +8,8 @@
 //! spawn / shutdown shape stays uniform and the per-test socket lifetime
 //! is impossible to leak.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -294,7 +296,7 @@ pub fn segment_paths(dir: &Path) -> Vec<PathBuf> {
 pub fn read_segment_rows(dir: &Path) -> Vec<OperationRecord> {
     let mut rows = Vec::new();
     for segment in segment_paths(dir) {
-        let text = std::fs::read_to_string(&segment).expect("read segment");
+        let text = read_segment(&segment);
         for line in text.lines() {
             let row: OperationRecord = serde_json::from_str(line)
                 .unwrap_or_else(|error| panic!("segment line is not a row ({error}): {line}"));
@@ -302,6 +304,28 @@ pub fn read_segment_rows(dir: &Path) -> Vec<OperationRecord> {
         }
     }
     rows
+}
+
+/// Reads one segment that a daemon or client can append to while the test
+/// reads it.
+///
+/// The writer locks the segment for each append. On Windows that lock is
+/// mandatory, so a read through a handle without the lock fails during an
+/// append. This reader takes the same lock in shared mode, so the read waits
+/// for the append to end.
+///
+/// # Panics
+///
+/// Panics when the segment cannot be opened, locked, or read.
+pub fn read_segment(path: &Path) -> String {
+    let mut file =
+        File::open(path).unwrap_or_else(|error| panic!("open segment {}: {error}", path.display()));
+    file.lock_shared()
+        .unwrap_or_else(|error| panic!("lock segment {}: {error}", path.display()));
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .unwrap_or_else(|error| panic!("read segment {}: {error}", path.display()));
+    text
 }
 
 impl Drop for DaemonHarness {
