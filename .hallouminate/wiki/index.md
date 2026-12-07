@@ -62,6 +62,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [tracing-callsite-interest-test-gotcha](tracing-callsite-interest-test-gotcha.md) — why a `tracing` capture test misses events under parallel `cargo test` but passes under nextest; fixed by PR #838.
 - [watcher-batched-reconcile-adr](watcher-batched-reconcile-adr.md) — why watcher reconciliation batches native path changes and retains registrations after stream failure.
 - [wiki-conventions](wiki-conventions.md) — how to author entries in *this* wiki without contradicting the indexer's expectations.
+- [windows-support](windows-support.md) — the Windows port (#621 to #624): the named-pipe transport behind a marker file, the busy-pipe rule, the Windows file system rules that broke Unix-shaped code, the required Windows CI job, test fixture rules, and release packaging.
 - [worktree-corpus-identity](worktree-corpus-identity.md) — #215's root-scoped delete fix, the #290 root-aware identity that closed the sibling-worktree search leak, and #304's retired-root garbage collection.
 - [worktree-dev-gotchas](worktree-dev-gotchas.md) — environment traps for agents in isolated worktrees: tilth edits leaking to the parent repo, and `/tmp` scratch builds (disk quota, cargo wrapper exit 134).
 - [worktree-index-provisioning-adr](worktree-index-provisioning-adr.md) — four decisions for index-on-discovery: the retired provisioner task, file-level vector reuse by `content_hash`, the root-GC non-goal, and the durable `WatchRegistry` with bounded reconciliation (#427, #461).
