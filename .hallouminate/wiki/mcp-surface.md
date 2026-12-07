@@ -153,9 +153,10 @@ A `ground` snippet holds at most 240 characters even without
 
 `output: "paths"` makes `ground` a compact file locator. The CLI exposes it
 as `hallouminate ground --output paths`. It works with both
-`match` modes. The response has an empty `docs` object and a `files` array in
-rank order. The response has no `files` field when no file
-matches.[^paths-output]
+`match` modes. The response always has an empty `docs` object. When one or
+more files match, it also has a `files` array in rank order. When no file
+matches, the response omits the `files` field; it does not send an empty
+array.[^paths-output]
 
 Each entry holds `rank` (1-based), `path`, `corpus`, the file `score`,
 `stale`, and the `heading_path` and `line_range` of the best chunk. It has
