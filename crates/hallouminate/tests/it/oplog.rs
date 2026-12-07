@@ -22,10 +22,7 @@ use hallouminate_daemon::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::common::daemon::{
-    DaemonHarness, LOCK_VIOLATION, read_segment, read_segment_rows, retry_locked_read,
-    segment_paths,
-};
+use crate::common::daemon::{DaemonHarness, read_segment, read_segment_rows, segment_paths};
 use crate::common::oplog_support::{Fixture, docs_config, fixture_for, fixture_with, toml_path};
 
 const CHILD_DIR_ENV: &str = "HALLOUMINATE_OPLOG_TEST_DIR";
@@ -636,41 +633,26 @@ fn segment_text(dir: &Path) -> String {
 }
 
 #[test]
-fn segment_read_retries_while_a_writer_holds_the_windows_lock() {
-    let mut attempts = 0;
-    let text = retry_locked_read(IN_FLIGHT_WAIT, || {
-        attempts += 1;
-        if attempts <= 3 {
-            return Err(std::io::Error::from_raw_os_error(LOCK_VIOLATION));
-        }
-        Ok(String::from("row\n"))
-    });
-    assert_eq!(text.expect("read after the lock ends"), "row\n");
-    assert_eq!(attempts, 4);
-}
+fn segment_read_waits_for_the_writer_lock() {
+    use std::io::Write as _;
 
-#[test]
-fn segment_read_returns_other_errors_without_retry() {
-    let mut attempts = 0;
-    let result = retry_locked_read(IN_FLIGHT_WAIT, || -> std::io::Result<String> {
-        attempts += 1;
-        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("segment.jsonl");
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .expect("open segment");
+    writer.lock().expect("lock segment");
+    let reader = std::thread::spawn({
+        let path = path.clone();
+        move || read_segment(&path)
     });
-    let error = result.expect_err("a non-lock error must surface");
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(attempts, 1);
-}
-
-#[test]
-fn segment_read_gives_up_when_the_lock_outlasts_the_wait() {
-    let wait = Duration::from_millis(50);
-    let started = Instant::now();
-    let result = retry_locked_read(wait, || -> std::io::Result<String> {
-        Err(std::io::Error::from_raw_os_error(LOCK_VIOLATION))
-    });
-    let error = result.expect_err("a lock that never ends must surface");
-    assert_eq!(error.raw_os_error(), Some(LOCK_VIOLATION));
-    assert!(started.elapsed() >= wait, "gave up before the wait passed");
+    std::thread::sleep(Duration::from_millis(200));
+    writer.write_all(b"row\n").expect("append row");
+    drop(writer);
+    assert_eq!(reader.join().expect("reader thread"), "row\n");
 }
 
 fn value_for<'a>(values: &'a [serde_json::Value], request_id: &str) -> &'a serde_json::Value {

@@ -8,9 +8,10 @@
 //! spawn / shutdown shape stays uniform and the per-test socket lifetime
 //! is impossible to leak.
 
-use std::io;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hallouminate_config::{Config, LoggingConfig};
 use hallouminate_daemon::oplog::{self, OpLog, OperationRecord};
@@ -291,12 +292,6 @@ pub fn segment_paths(dir: &Path) -> Vec<PathBuf> {
     segments
 }
 
-/// Raw OS error of a Windows read that hits a byte range another handle
-/// holds with `LockFileEx` (`ERROR_LOCK_VIOLATION`).
-pub const LOCK_VIOLATION: i32 = 33;
-/// Longest time that [`read_segment`] waits for a writer to drop its lock.
-const LOCKED_READ_WAIT: Duration = Duration::from_secs(5);
-
 /// Returns the operations-log rows in segment order, oldest segment first.
 pub fn read_segment_rows(dir: &Path) -> Vec<OperationRecord> {
     let mut rows = Vec::new();
@@ -315,34 +310,22 @@ pub fn read_segment_rows(dir: &Path) -> Vec<OperationRecord> {
 /// reads it.
 ///
 /// The writer locks the segment for each append. On Windows that lock is
-/// mandatory, so a read through another handle fails until the append ends.
+/// mandatory, so a read through a handle without the lock fails during an
+/// append. This reader takes the same lock in shared mode, so the read waits
+/// for the append to end.
 ///
 /// # Panics
 ///
-/// Panics on any other read error, or when the lock outlasts
-/// [`LOCKED_READ_WAIT`].
+/// Panics when the segment cannot be opened, locked, or read.
 pub fn read_segment(path: &Path) -> String {
-    retry_locked_read(LOCKED_READ_WAIT, || std::fs::read_to_string(path))
-        .unwrap_or_else(|error| panic!("read segment {}: {error}", path.display()))
-}
-
-/// Calls `read` again while it fails with [`LOCK_VIOLATION`] and `wait` has
-/// not passed, then returns its result.
-pub fn retry_locked_read<T>(
-    wait: Duration,
-    mut read: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match read() {
-            Err(error)
-                if error.raw_os_error() == Some(LOCK_VIOLATION) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
+    let mut file =
+        File::open(path).unwrap_or_else(|error| panic!("open segment {}: {error}", path.display()));
+    file.lock_shared()
+        .unwrap_or_else(|error| panic!("lock segment {}: {error}", path.display()));
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .unwrap_or_else(|error| panic!("read segment {}: {error}", path.display()));
+    text
 }
 
 impl Drop for DaemonHarness {
