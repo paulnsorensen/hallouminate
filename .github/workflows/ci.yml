@@ -179,9 +179,12 @@ jobs:
           windows=true npm=true lease=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             # HEAD^1 is the base branch tip, so this lists what the PR changes.
-            if files="$(git diff --no-renames --name-only HEAD^1 HEAD)" && [ -n "$files" ]; then
+            # -z: raw NUL-separated names. Without it, Git C-quotes a name with
+            # non-ASCII characters or quotes, and the patterns below miss it.
+            list="$(mktemp)"
+            if git diff -z --no-renames --name-only HEAD^1 HEAD >"$list" && [ -s "$list" ]; then
               windows=false npm=false lease=false
-              while IFS= read -r file; do
+              while IFS= read -r -d '' file; do
                 windows_safe "$file" || windows=true
                 case "$file" in
                   # npm/test reads ci.yml, Cargo.toml, and dist-workspace.toml.
@@ -190,8 +193,9 @@ jobs:
                 case "$file" in
                   .github/workflows/ci.yml | justfile | scripts/verify.py | scripts/test_verify.py) lease=true ;;
                 esac
-              done <<<"$files"
-              printf 'changed files:\n%s\n' "$files"
+              done <"$list"
+              echo "changed files:"
+              tr '\0' '\n' <"$list"
             else
               echo "::warning::could not list the changed files; running every job"
             fi
