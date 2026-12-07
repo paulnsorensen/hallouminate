@@ -328,13 +328,35 @@ test("AC-20 Windows CI runners and timeout", () => {
   assert.equal(ci.includes("windows-latest"), false);
 });
 
-test("AC-20 required build gate depends on every gated job", () => {
+function buildGate() {
   const ci = fs.readFileSync(path.join(__dirname, "../../.github/workflows/ci.yml"), "utf8").replace(/\r\n/g, "\n");
-  const gate = ci.match(/^  build-test:\n((?:    .*\n|\n)+)/m)[1];
+  return ci.match(/^  build-test:\n((?:    .*\n|\n)+)/m)[1];
+}
+
+test("AC-20 required build gate depends on every gated job", () => {
+  const gate = buildGate();
   const needs = gate.match(/^    needs: \[([^\]]*)\]$/m)[1].split(",").map((name) => name.trim()).sort();
-  assert.deepEqual(needs, ["build-test-matrix", "npm-installer", "verification-lease", "windows"]);
+  assert.deepEqual(needs, ["build-test-matrix", "npm-installer", "setup", "verification-lease", "windows"]);
+  // always(), not !cancelled(): a cancelled run must report a failure, never a skip.
   assert.match(gate, /^    if: always\(\)$/m);
-  assert.match(gate, /contains\(needs\.\*\.result, 'failure'\)/);
-  assert.match(gate, /contains\(needs\.\*\.result, 'cancelled'\)/);
-  assert.match(gate, /contains\(needs\.\*\.result, 'skipped'\)/);
+});
+
+// Runs the gate's real shell script. A skip passes only when `setup` succeeded
+// and chose it; every other non-success result fails the required check.
+test("AC-20 required build gate passes only success or a chosen skip", { skip: process.platform === "win32" }, () => {
+  const block = buildGate().match(/^        run: \|\n((?:          .*\n|\n)+)/m)[1];
+  const script = block.replace(/^ {10}/gm, "");
+  const ok = { SETUP: "success", BUILD_TEST: "success", WINDOWS: "success", WANT_WINDOWS: "true", LEASE: "success", WANT_LEASE: "true", NPM: "success", WANT_NPM: "true" };
+  const passes = (overrides) => spawnSync("bash", ["-c", script], { env: { ...process.env, ...ok, ...overrides } }).status === 0;
+  const skipped = { WINDOWS: "skipped", LEASE: "skipped", NPM: "skipped" };
+  assert.equal(passes({}), true);
+  assert.equal(passes({ ...skipped, WANT_WINDOWS: "false", WANT_LEASE: "false", WANT_NPM: "false" }), true);
+  assert.equal(passes({ WINDOWS: "failure" }), false);
+  assert.equal(passes({ WINDOWS: "cancelled" }), false);
+  assert.equal(passes({ WINDOWS: "skipped", WANT_WINDOWS: "true" }), false);
+  assert.equal(passes({ NPM: "failure" }), false);
+  assert.equal(passes({ LEASE: "cancelled" }), false);
+  assert.equal(passes({ BUILD_TEST: "skipped" }), false);
+  assert.equal(passes({ SETUP: "failure", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "", WANT_LEASE: "", WANT_NPM: "" }), false);
+  assert.equal(passes({ SETUP: "cancelled", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "false", WANT_LEASE: "false", WANT_NPM: "false" }), false);
 });

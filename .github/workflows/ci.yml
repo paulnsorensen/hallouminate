@@ -184,7 +184,8 @@ jobs:
               while IFS= read -r file; do
                 windows_safe "$file" || windows=true
                 case "$file" in
-                  .github/workflows/ci.yml | npm/* | dist-workspace.toml) npm=true ;;
+                  # npm/test reads ci.yml, Cargo.toml, and dist-workspace.toml.
+                  .github/workflows/ci.yml | npm/* | Cargo.toml | dist-workspace.toml) npm=true ;;
                 esac
                 case "$file" in
                   .github/workflows/ci.yml | justfile | scripts/verify.py | scripts/test_verify.py) lease=true ;;
