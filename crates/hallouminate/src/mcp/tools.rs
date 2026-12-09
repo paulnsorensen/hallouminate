@@ -45,10 +45,11 @@ started. A missing, relative, or nonexistent `cwd` fails the call.
 
 # Consumer loop
 
-1. Call `ground` before you edit an unfamiliar area, before a design \
-decision, and when you need the reason for an existing design.
-2. Write the query as topic terms in the wiki's vocabulary, one question per \
-call. Do not use a document title or a long research question.
+1. In a repository with a wiki, call `ground` for the area you will change \
+before the first edit. Also ground before a design decision or to learn why \
+an existing design was chosen.
+2. Make one `ground` call per question. Use topic \
+terms in the wiki's vocabulary, not a document title or a long research question.
 3. Send independent queries as parallel calls in one turn.
 4. Rank hits by file-level `score`. `structuredContent.docs` is a map keyed \
 by absolute path, not in rank order. A key that ends with ` [<corpus>]` \
@@ -57,7 +58,9 @@ names a file that another corpus also returned; remove the label to get the path
 its absolute path. For a text hit with a `path`, `read_markdown` with that \
 `path` and `corpus` also works; in a multi-root corpus, confirm that its \
 `absolute_path` names the same file as the hit.
-6. Do not repeat a query that already has an answer.
+6. Do not repeat a query with different wording; read the best hit instead. \
+Leave `snippet_chars` unset unless a workflow specifies a snippet budget. \
+If a snippet cuts off a claim, read the full hit.
 7. An error that contains `hallouminate: not configured for this repo` is \
 terminal. Do not retry it; skip grounding.
 8. After you land on a page and before editing it, call `backlinks` to find \
@@ -1702,7 +1705,9 @@ mod tests {
         );
         let body = &SERVER_INSTRUCTIONS[body_start..loop_end];
         let directives = [
-            "one question per call",
+            "one `ground` call per question",
+            "before the first edit",
+            "Leave `snippet_chars` unset",
             "one turn",
             "`score`",
             "`read_markdown`",
