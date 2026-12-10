@@ -31,6 +31,7 @@ for each release window.
 ### Upgrade notes
 
 - Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines and restart the daemon to get the new defaults; a running daemon keeps the baseline config it read at startup. While they stay, a repo config that sets either key to another value fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`). A repo value of 5 or 2 equals the built-in default, so it counts as unset and the old 10 or 3 stays
+- Source builds: use Rust 1.95 or later for LanceDB 0.42
 
 ## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
 
