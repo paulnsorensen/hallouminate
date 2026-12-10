@@ -49,7 +49,7 @@ started. A missing, relative, or nonexistent `cwd` fails the call.
 before the first edit. Also ground before a design decision or to learn why \
 an existing design was chosen.
 2. Make one `ground` call per question by default. Retry once with backoff \
-after a retryable error, or once missing index coverage has been restored. \
+if `error.data.retryable` is `true`, or once missing index coverage has been restored. \
 Use topic terms in the wiki's vocabulary, not a document title or a long research question.
 3. Send independent queries as parallel calls in one turn.
 4. Rank hits by file-level `score`. `structuredContent.docs` is a map keyed \
@@ -1707,7 +1707,7 @@ mod tests {
         let body = &SERVER_INSTRUCTIONS[body_start..loop_end];
         let directives = [
             "one `ground` call per question by default",
-            "Retry once with backoff after a retryable error",
+            "Retry once with backoff if `error.data.retryable` is `true`",
             "once missing index coverage has been restored",
             "before the first edit",
             "Leave `snippet_chars` unset",
