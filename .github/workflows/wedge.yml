@@ -41,7 +41,7 @@ jobs:
       - name: ingest-ledger CLI tests
         working-directory: plugins/hallouminate/skills/wiki-ingest
         run: uv run --locked --project . python -m unittest discover -s tests -v
-      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@dc30037b79e78437e24a6fb1d189a386a51379d1 # main
+      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@b8138c97c404fc9950065da0fbed7df993730496 # main
         with:
           command: check
           roots: plugins/hallouminate/skills
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       # `branch: main` refuses a commit that main does not contain, so a
       # workflow_dispatch from another ref cannot publish.
-      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@dc30037b79e78437e24a6fb1d189a386a51379d1 # main
+      - uses: paulnsorensen/skillz-that-grillz/actions/wedge@b8138c97c404fc9950065da0fbed7df993730496 # main
         with:
           command: publish
           roots: plugins/hallouminate/skills
