@@ -48,8 +48,9 @@ started. A missing, relative, or nonexistent `cwd` fails the call.
 1. In a repository with a wiki, call `ground` for the area you will change \
 before the first edit. Also ground before a design decision or to learn why \
 an existing design was chosen.
-2. Make one `ground` call per question. Use topic \
-terms in the wiki's vocabulary, not a document title or a long research question.
+2. Make one `ground` call per question by default. Retry once with backoff \
+after a retryable error, or once missing index coverage has been restored. \
+Use topic terms in the wiki's vocabulary, not a document title or a long research question.
 3. Send independent queries as parallel calls in one turn.
 4. Rank hits by file-level `score`. `structuredContent.docs` is a map keyed \
 by absolute path, not in rank order. A key that ends with ` [<corpus>]` \
@@ -1705,7 +1706,9 @@ mod tests {
         );
         let body = &SERVER_INSTRUCTIONS[body_start..loop_end];
         let directives = [
-            "one `ground` call per question",
+            "one `ground` call per question by default",
+            "Retry once with backoff after a retryable error",
+            "once missing index coverage has been restored",
             "before the first edit",
             "Leave `snippet_chars` unset",
             "one turn",
