@@ -26,6 +26,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [daemon-canonical-identity-004](daemon-canonical-identity-004.md) — why the default daemon socket is one per build channel, so a dev build never adopts or restarts the installed daemon (#790).
 - [daemon-failure-logging](daemon-failure-logging.md) — the failure logging contract: one daemon event per error response, the level per error kind, control-character escaping, and the client-side failure events (#789).
 - [debt-observed-test-isolation](debt-observed-test-isolation.md) — why the process-wide `debt::OBSERVED` static makes any Hard-recording test break concurrent maintenance-defer tests.
+- [dependency-update-policy](dependency-update-policy.md) — why the required `deny` check runs only bans: the December 2026 advisory log-jam, the non-blocking advisories job, the re-check issue, Renovate's security path and lockfile maintenance, and Dependabot limited to security updates.
 - [design-rationale](design-rationale.md) — what hallouminate deliberately *is* and *isn't*, and why — the "why this design not that one" page.
 - [domain-model](domain-model.md) — the `search_text`, root-aware `CorpusKey`, and schema-v4 model that shipped in #290 (issue #288's design).
 - [eval-baseline-rg-provenance-adrs](eval-baseline-rg-provenance-adrs.md) — why the eval was re-baselined with the divergence unexplained, and why ripgrep's version is recorded but never enforced.
