@@ -22,7 +22,7 @@ use hallouminate_daemon::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::common::daemon::{DaemonHarness, read_segment_rows, segment_paths};
+use crate::common::daemon::{DaemonHarness, read_segment, read_segment_rows, segment_paths};
 use crate::common::oplog_support::{Fixture, docs_config, fixture_for, fixture_with, toml_path};
 
 const CHILD_DIR_ENV: &str = "HALLOUMINATE_OPLOG_TEST_DIR";
@@ -627,9 +627,32 @@ fn segment_values(dir: &Path) -> Vec<serde_json::Value> {
 fn segment_text(dir: &Path) -> String {
     let mut text = String::new();
     for path in segment_paths(dir) {
-        text.push_str(&std::fs::read_to_string(path).expect("read segment"));
+        text.push_str(&read_segment(&path));
     }
     text
+}
+
+#[test]
+fn segment_read_waits_for_the_writer_lock() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("segment.jsonl");
+    let mut writer = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .expect("open segment");
+    writer.lock().expect("lock segment");
+    let reader = std::thread::spawn({
+        let path = path.clone();
+        move || read_segment(&path)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    writer.write_all(b"row\n").expect("append row");
+    drop(writer);
+    assert_eq!(reader.join().expect("reader thread"), "row\n");
 }
 
 fn value_for<'a>(values: &'a [serde_json::Value], request_id: &str) -> &'a serde_json::Value {

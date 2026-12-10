@@ -88,12 +88,14 @@ impl DebtCache {
 /// and the maintenance loop's forced-run branch.
 pub(super) static OBSERVED: DebtCache = DebtCache::new();
 
-/// Test-only coordination for [`OBSERVED`]: a test that records `Hard`
-/// into the shared cache holds `write` for its whole body; loop-spawning
-/// tests whose defer assertions break under an ambient `Hard` reading hold
-/// `read`. Async-aware (tokio) so holding a guard across the test body's
-/// await points is sound. Proper isolation is the deferred move of the
-/// cache into `DaemonState`.
+/// Test-only coordination for [`OBSERVED`]: a test that records `Soft` or
+/// `Hard` into the shared cache holds `write` for its whole body and restores
+/// `Ok` before it releases the slot; tests whose assertions break under an
+/// ambient non-`Ok` reading hold `read`. A paused-clock test that spins with
+/// `yield_now` is one such test: the debt-gate sleep never ends there.
+/// Async-aware (tokio) so holding a guard across the test body's await points
+/// is sound. Proper isolation is the deferred move of the cache into
+/// `DaemonState`.
 #[cfg(test)]
 pub(super) static OBSERVED_HARD_COORD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 

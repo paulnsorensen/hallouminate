@@ -1,5 +1,8 @@
 # Crate-boundary enforcement and RustSec advisory checks. Licenses and sources
-# checks are not adopted. CI runs `cargo deny check bans advisories`.
+# checks are not adopted. The required CI check `deny` runs `cargo deny check
+# bans`. The `advisories` CI job and the daily security re-check run `cargo deny
+# check advisories` and do not block a merge. To accept an advisory for a time,
+# add an `ignore` entry with a `reason` and an `expiry` date.
 
 [graph]
 targets = []

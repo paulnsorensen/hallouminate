@@ -53,6 +53,26 @@ lands in PR #493. To search one corpus, pass `corpus` explicitly.
 To skip inherited global corpora, set `inherit_global_corpora = false`
 (see [config-layering](config-layering.md) and PR #492).
 
+## Server instructions lead with a consumer loop
+
+`SERVER_INSTRUCTIONS` in `crates/hallouminate/src/mcp/tools.rs` opens with a
+numbered "Consumer loop" for agents that read the wiki. One test holds the
+text to a 4,000-character budget. A second test requires the loop to end
+within the first 2,000 characters. PR #879 cut the text from 7,545 to 2,557
+characters.[^consumer-loop]
+
+Why: Claude Code truncates server instructions after about 4.8K characters,
+so the later sections never reached agents. Session logs also showed that
+agents queried by page title, and that most editing sessions never called
+`ground`. The loop tells an agent when to call `ground` and how to write the
+query. It tells the agent to rank hits by file `score`, because
+`structuredContent.docs` is a map and not a ranked list. It tells the agent
+to read the top hit in full before it relies on the hit.[^consumer-loop]
+
+The full authoring rules moved to the `add_markdown` tool description. Add
+new agent guidance to the loop only when it fits the budget; put tool detail
+in the tool description.[^consumer-loop]
+
 ## Tools
 
 Every tool requires `cwd`, in addition to the arguments listed below.
@@ -85,9 +105,12 @@ Semantic search. Embeds the query with the configured embeddings model
 (default `snowflake/snowflake-arctic-embed-s`), retrieves top chunks from LanceDB,
 rolls up per-file with breadcrumb context. Params: `query` (required),
 `corpus` (omit to search the union; see Default corpus), `top_files`,
-`chunks_per_file`, `limit`, `snippet_chars`, `footnotes`. Returns a
-ripgrep-style outline in
+`chunks_per_file`, `limit`, `snippet_chars`, `footnotes`, `match`,
+`group_by`, `output`. Returns a ripgrep-style outline in
 `content` and the full structured response in `structuredContent.docs`.
+A test caps the `ground` tool description at 1,500 characters. The response
+shape, score, cold-start, and warning-code details live in
+`site/src/content/docs/mcp.md`, not in the description.[^ground-description]
 
 `footnotes` (`include` default / `exclude` / `only`, defined at
 `crates/hallouminate-domain/src/footnotes.rs`) controls footnote visibility in
@@ -95,6 +118,57 @@ snippets only — it is a display filter, not a retrieval one. First-stage
 retrieval already runs on footnote-stripped `search_text`, so `exclude` does
 not change which chunks come back, only what you are shown; `only` is the
 cheap way to pull a page's citation targets without reading the page.
+
+#### `ground` defaults are 5 files and 2 chunks per file
+
+A `ground` request without `top_files` or `chunks_per_file` returns at most
+5 files and 2 chunks per file. `limit` stays 50. The values were 10 and 3
+before PR #881. A request value overrides a `[search]` config value
+(`top_files_default`, `chunks_per_file_default`), and that config value
+overrides the built-in default.[^ground-defaults]
+
+Why: session logs from 2026-10-18 to 2026-12-02 show that agents set
+smaller values on almost every call. Of 623 Claude calls that set
+`top_files`, 91% asked for 5 or fewer. Of 492 that set `chunks_per_file`,
+91% asked for 2 or fewer.[^ground-defaults]
+
+Gotcha: a baseline config from an older `hallouminate config init` pins
+`top_files_default = 10` and `chunks_per_file_default = 3`. `merge_scalar`
+in `crates/hallouminate-config/src/lib.rs` treats a layer value equal to
+the built-in default as unset (see [[config-layering]] § Merge semantics).
+After the default change, the two old lines count as user overrides, and
+they keep the old caps. A repo value of 5 or 2 equals the new built-in
+default, so it counts as unset and the old baseline value still applies.
+Any other different repo value for either key fails as a scalar conflict.
+Delete the two lines to get the new defaults. Issue #893 tracks
+this.[^ground-defaults]
+
+A new `config init` template leaves both keys out, and a test guards that.
+Only a baseline from before PR #881 pins the old values.[^ground-defaults]
+
+A `ground` snippet holds at most 240 characters even without
+`snippet_chars`; `snippet_chars` trims it further.[^ground-description]
+
+#### `ground` paths output locates files
+
+`output: "paths"` makes `ground` a compact file locator. The CLI exposes it
+as `hallouminate ground --output paths`. It works with both
+`match` modes. The response always has an empty `docs` object. When one or
+more files match, it also has a `files` array in rank order. When no file
+matches, the response omits the `files` field; it does not send an empty
+array.[^paths-output]
+
+Each entry holds `rank` (1-based), `path`, `corpus`, the file `score`,
+`stale`, and the `heading_path` and `line_range` of the best chunk. It has
+no summary, keywords, snippets, chunk ids, or provenance. Paths mode honors
+`top_files` and `limit`. It ignores `chunks_per_file`, `snippet_chars`,
+`footnotes`, and `group_by`.[^paths-output]
+
+`path` is corpus-relative, so `read_markdown` accepts it. When two entries
+of one response share a corpus and a relative path, as two roots of one
+corpus can, those entries carry the absolute path instead. `read_markdown`
+rejects an absolute path; read those files with a host file
+tool.[^paths-output]
 
 #### Phrase mode matches the chunk body only
 
@@ -339,4 +413,9 @@ that's exactly the multi-process race the daemon exists to prevent.
 [^union-selection]: crates/hallouminate-domain/src/ground/orchestrate.rs:352-365,566-575,630-697; crates/hallouminate-domain/src/ground/format.rs:100-113
 [^phrase-body]: crates/hallouminate-domain/src/search/phrase.rs::search_phrase_in and ::body_occurrence_count; crates/hallouminate-adapters/src/lance.rs::retrieve_phrase_with and test retrieve_phrase_scans_body_text_not_summary_only_rows; PR #586
 
-_Source: PR #561, issue #453, and PR #586 · Updated: 2026-10-16 · Supersedes: singular-only markdown call documentation, first-root write wording, and phrase matching on breadcrumb or summary text_
+[^ground-description]: crates/hallouminate/src/mcp/tools.rs (`ground` tool description and test `ground_description_stays_short_and_names_the_key_fields`); site/src/content/docs/mcp.md; PR #878
+[^ground-defaults]: crates/hallouminate-config/src/lib.rs (`DEFAULT_TOP_FILES`, `DEFAULT_CHUNKS_PER_FILE`, `merge_scalar`); crates/hallouminate/src/cli/config.rs test `default_template_leaves_file_and_chunk_caps_to_built_in_defaults`; PR #881; https://github.com/paulnsorensen/hallouminate/issues/893
+[^paths-output]: crates/hallouminate/src/mcp/tools.rs::GroundParams (`output`); crates/hallouminate-domain/src/ground/orchestrate.rs::into_paths; PR #882
+[^consumer-loop]: crates/hallouminate/src/mcp/tools.rs::SERVER_INSTRUCTIONS and tests `server_instructions_fit_the_length_budget` and `consumer_loop_leads_server_instructions`; PR #879
+
+_Source: PR #561, issue #453, PR #586, and PRs #878, #879, #881, #882 · Updated: 2026-12-07 · Supersedes: singular-only markdown call documentation, first-root write wording, phrase matching on breadcrumb or summary text, and the 10-file, 3-chunk `ground` defaults_
