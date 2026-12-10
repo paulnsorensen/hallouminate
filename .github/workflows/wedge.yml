@@ -18,6 +18,11 @@ on:
       - ".github/workflows/wedge.yml"
   workflow_dispatch:
 
+# A new push to a PR cancels the older run. Runs on main never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -29,9 +34,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version: "0.13.9"
+          version: "0.13.12"
           enable-cache: false
       - name: ingest-ledger CLI tests
         working-directory: plugins/hallouminate/skills/wiki-ingest

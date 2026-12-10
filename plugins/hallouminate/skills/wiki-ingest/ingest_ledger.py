@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -22,8 +23,8 @@ ENCODING = "utf-8-sig"
 COMPLETION_ACTIONS = frozenset({"ingested", "skipped-duplicate-hash"})
 CANONICAL_PREFIX = "canonical source:"
 LINE_DECORATION = " \t>-*_"
-FENCE = re.compile(r"^\s*(```|~~~)")
-MARKDOWN_LINK_TARGET = re.compile(r"\]\(\s*(<[^>]*>|[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)")
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+MARKDOWN_LINK_TARGET = re.compile(r"\]\(\s*")
 BARE_URL = re.compile(r"<?([A-Za-z][A-Za-z0-9+.-]*://[^\s<>]+)")
 URL_TRAILING_PUNCTUATION = ".,;:!?"
 TOP_RANKED = 3
@@ -130,12 +131,30 @@ def url_on(rest: str) -> str | None:
     """Return the URL of a Markdown link target, or the first bare URL, in REST."""
     link = MARKDOWN_LINK_TARGET.search(rest)
     if link is not None:
-        target = link.group(1).strip("<>").strip()
+        start = link.end()
+        if rest[start:start + 1] == "<":
+            end = rest.find(">", start + 1)
+            target = rest[start + 1:end].strip() if end != -1 else ""
+        else:
+            depth = 0
+            end = start
+            for char in rest[start:]:
+                if char.isspace() or (char == ")" and depth == 0):
+                    break
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                end += 1
+            target = rest[start:end]
         return target if "://" in target else None
     bare = BARE_URL.search(rest)
     if bare is None:
         return None
-    return bare.group(1).rstrip(URL_TRAILING_PUNCTUATION) or None
+    url = bare.group(1)
+    if bare.group(0).startswith("<") and rest[bare.end():].startswith(">"):
+        return url
+    return url.rstrip(URL_TRAILING_PUNCTUATION) or None
 
 
 def canonical_url(lines: list[str]) -> str | None:
@@ -144,12 +163,16 @@ def canonical_url(lines: list[str]) -> str | None:
     A URL anywhere else in the page does not count. A canonical line that names
     no URL (for example a local file), or a URL that cannot be parsed, gives None.
     """
-    fenced = False
+    fence: str | None = None
     for line in lines:
-        if FENCE.match(line):
-            fenced = not fenced
+        match = FENCE.match(line)
+        if fence is None and match:
+            fence = match.group(1)
             continue
-        if fenced:
+        if fence is not None:
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
+                if not line[match.end() :].strip():
+                    fence = None
             continue
         text = line.lstrip(LINE_DECORATION)
         if not text.casefold().startswith(CANONICAL_PREFIX):
@@ -177,10 +200,19 @@ def normalize_url(url: str) -> str:
     return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, ""))
 
 
+def validate_sources_root(sources_dir: Path) -> None:
+    if sources_dir.is_symlink():
+        raise fromargs.CliError(f"cannot read linked sources directory {sources_dir}", exit_code=3)
+
+
 def source_page(page: Path, sources_dir: Path) -> dict[str, str | None]:
-    lines = body_lines(read_text(page, "source page"))
+    root = sources_dir.resolve()
+    resolved = page.resolve()
+    if not resolved.is_relative_to(root):
+        raise fromargs.CliError(f"source page {page} is outside sources directory {sources_dir}", exit_code=3)
+    lines = body_lines(read_text(resolved, "source page"))
     return {
-        "path": (Path(sources_dir.resolve().name) / page.relative_to(sources_dir)).as_posix(),
+        "path": (Path(root.name) / page.relative_to(sources_dir)).as_posix(),
         "h1": first_h1(lines),
         "canonical_url": canonical_url(lines),
     }
@@ -188,14 +220,26 @@ def source_page(page: Path, sources_dir: Path) -> dict[str, str | None]:
 
 def source_pages(sources_dir: Path) -> list[Path]:
     """Return every source page path in sorted order; an absent directory has none."""
+    validate_sources_root(sources_dir)
     if not sources_dir.exists():
         return []
     if not sources_dir.is_dir():
         raise fromargs.CliError(f"cannot read sources directory {sources_dir}: not a directory", exit_code=3)
-    try:
-        return sorted(page for page in sources_dir.rglob("*.md") if page.name != "index.md" and page.is_file())
-    except OSError as exc:
+
+    def scan_error(exc: OSError) -> None:
         raise unreadable(exc, sources_dir, "sources directory") from exc
+
+    pages: list[Path] = []
+    for directory, dirs, files in os.walk(sources_dir, onerror=scan_error, followlinks=False):
+        for name in dirs:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise fromargs.CliError(f"cannot scan linked sources directory {path}", exit_code=3)
+        for name in files:
+            path = Path(directory) / name
+            if path.suffix == ".md" and path.name != "index.md" and path.is_file():
+                pages.append(path)
+    return sorted(pages)
 
 
 def identity(pages: list[dict[str, str | None]]) -> dict[str, object]:
@@ -223,6 +267,7 @@ def source_key(
     if slug is not None:
         if not slug or "/" in slug or "\\" in slug or slug.startswith(".") or slug.endswith(".md"):
             raise fromargs.CliError(f"--slug must be a bare file stem such as pricing, got {slug!r}")
+        validate_sources_root(sources_dir)
         page = sources_dir / f"{slug}.md"
         if page.name == "index.md" or not sources_dir.is_dir() or not page.is_file():
             return identity([])

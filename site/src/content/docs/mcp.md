@@ -59,7 +59,61 @@ LanceDB, and rolls up per-file with breadcrumb context. Params: `query`
 (required), `corpus`, `top_files`, `chunks_per_file`, `limit`, `snippet_chars`,
 `footnotes`, `match`, `group_by`, `output`.
 Returns a ripgrep-style outline in `content` and the full structured response
-in `structuredContent.docs`.
+in `structuredContent.docs`. Defaults come from config: `top_files=5`,
+`chunks_per_file=2`, `limit=50`. A snippet holds at most 240 characters of the
+chunk, with each whitespace run collapsed to one space. `snippet_chars` trims
+it further. Call `read_markdown` for the full text.
+
+With no `corpus`, the union covers the wiki of the repository that holds
+`cwd` and every corpus that the configuration declares: user `[[corpus]]`
+entries, `[[repository]]` wikis, and `repo:<name>:corpus` source corpora when
+configured. See [Corpus scoping](#corpus-scoping) for the ranking rules.
+
+#### Response shape
+
+`structuredContent.docs` maps each absolute path to `{ corpus, score, z_score,
+summary, keywords, mtime, path, stale, chunks }`. Each chunk is `{ chunk_id,
+heading_path, line_range, score, z_score, snippet, provenance: { corpus } }`,
+and `provenance.corpus` names the source corpus of the chunk.
+
+- When two corpora return the same absolute file, the second key is
+  `<path> [<corpus>]`. That key is a label, not a filesystem path.
+- `path` is the corpus-relative path that `read_markdown` and `add_markdown`
+  accept. It is `null` when no corpus root matches. When two roots of one
+  corpus hold the same relative path, `read_markdown` uses the first root that
+  holds it, so a hit from a later root can read the wrong file. `add_markdown`
+  and `delete_markdown` reject a corpus that has more than one root.
+- `stale: true` means the file changed on disk after its last index, so the
+  index can be stale.
+- `z_score` is `null` unless the cross-encoder ran and the query has at least
+  five candidates with different scores. See [Score](#score).
+- `docs` is a map ordered by path, not by rank. Sort by `score` to rank files.
+
+#### Score
+
+The default `score` is a reciprocal-rank-fusion (RRF) score. It derives from
+rank and is not a similarity value. Top hits cluster near 0.02 to 0.07, and
+scores are not comparable across queries. Do not threshold on it for dedup or
+routing. The opt-in cross-encoder reranker (`search.crossencoder` in config)
+replaces `score` with a raw model score, and `z_score` normalizes scores
+within one query. Neither is a calibrated probability, so do not apply a
+fixed threshold to either.
+
+#### Cold start and lexical fallback
+
+A cold or never-indexed corpus makes the first `ground` wait for the first
+reconciliation, up to `search.cold_wait_ms`. The default is 10000 ms and the
+maximum is 60000 ms. The wait applies to the first reconciliation only.
+
+Every ranked `ground` (not `match: "phrase"`) also runs a lexical line-window
+scan of the files that the indexer selects but that have no indexed rows. The
+scan runs when the wait ended before the index was ready and when the index
+lacks those files. A fallback hit has a `chunk_id` that starts with
+`lexical-fallback:` and an empty `heading_path`. Fallback hits score below
+every indexed hit. Their `stale` flag does not report index freshness,
+because the hit reads the live file.
+
+#### Phrase mode, pages, and counts
 
 Set `match: "phrase"` for an exact lookup, such as a canonical URL or a
 source title. Phrase mode uses bounded case-insensitive literal matching of
@@ -93,6 +147,63 @@ Counts ignore `top_files`, `chunks_per_file`, and `limit`. The 10,000-match scan
 cap applies. A counts response lists at most 2,000 files and adds a
 `counts-truncated` warning when more files match. A response over the IPC frame
 limit returns an error. `output: "counts"` with `match: "ranked"` is rejected.
+
+#### Warning codes
+
+Each warning in a `ground` response carries a `code` and a `message`.
+
+| Code | Meaning |
+|---|---|
+| `lexical-fallback` | The response holds fallback results for files with no indexed rows. |
+| `lexical-fallback-truncated` | More than 1000 files have no indexed rows; the fallback did not search some of them. |
+| `lexical-fallback-timeout` | The fallback ripgrep pass ran out of time. |
+| `lexical-fallback-scan-timeout` | The indexable-file scan for the fallback ran out of time. |
+| `lexical-fallback-failed` | The fallback could not list or search the files with no indexed rows. |
+| `index-coverage` | Fewer files are indexed than the corpus selects. |
+| `index-reconciliation` | Reconciliation is pending, failed, degraded, or not watched. |
+| `config-path-outside-repo` | The server skipped a configured path outside the repository root. |
+| `cross-repo-union` | A union search resolved a name collision between repositories. |
+| `crossencoder-unavailable` | The reranker was unavailable; ranking fell back to fusion order. |
+| `rerank-timeout` | The reranker timed out; ranking fell back to fusion order. |
+| `ripgrep-failed` | The ripgrep pass failed; ranking continued without its signal. |
+| `ripgrep-timeout` | The ripgrep pass timed out; ranking continued without its signal. |
+| `ripgrep-unresolved` | Ripgrep hits resolved to no indexed chunk. |
+| `ripgrep-unparseable` | The parser could not read the ripgrep output. |
+| `phrase-truncated` | Phrase matching hit a scan cap or the result limit. |
+| `counts-truncated` | A counts response lists fewer files than matched. |
+
+Inspect `index-coverage`, `index-reconciliation`, and every `lexical-fallback*`
+warning for the selected corpus before you treat zero or fallback hits as
+absence. Incomplete retrieval does not show that knowledge is missing. Hits
+from another corpus do not show coverage of the selected corpus. Complete file
+coverage does not prove freshness or a complete reconciliation. Keep the
+original `cwd` and the selected `corpus` fixed during recovery.
+
+Set `output: "paths"` to use `ground` as a file locator. It works with both
+`match` modes. The response has an empty `docs` object and a `files` array in
+rank order. When no file matches, the response has no `files` field. Each entry
+holds only `rank` (1-based), the corpus-relative `path`,
+`corpus`, the file `score`, `stale`, and the `heading_path` and `line_range`
+of the best chunk. When two entries of one response share a corpus and a
+relative path, as two roots of one corpus can, those entries carry the absolute
+path instead. Empty or absent fields are left out of the JSON. Rank follows file
+score descending, then the wiki for `cwd` first, then path. Paths mode honors
+`top_files` and `limit`. It ignores `chunks_per_file`, `snippet_chars`,
+`footnotes`, and `group_by`. It skips the phrase rollup `phrase-truncated`
+warning. The scan-level `phrase-truncated` warning from `limit` or the
+10,000-match scan cap stays, because files can then be missing from the list.
+Other warnings stay in the response. Read a relative `path` with
+`read_markdown`. In a multi-root corpus, `read_markdown` reads the first root
+that holds that path. `read_markdown` rejects an absolute `path`, so read those
+files with a host file tool.
+
+```json
+{"query": "lantern", "took_ms": 12, "stats": {"hits": 14}, "docs": {},
+ "files": [{"rank": 1, "path": "guides/lantern.md", "corpus": "docs",
+            "score": 0.032, "stale": false,
+            "heading_path": ["Lantern guide", "Procedure"], "line_range": [5, 7]}],
+ "code": {}, "warnings": []}
+```
 
 ### `add_markdown`
 

@@ -6,21 +6,31 @@
 
 use std::path::PathBuf;
 
+#[path = "src/release_marker.rs"]
+mod release_marker;
+
+use release_marker::{SourceOrigin, crates_io_marker};
+
 const MARKER: &str = "HALLOUMINATE_RELEASE_CHANNEL";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/release_marker.rs");
     println!("cargo:rerun-if-env-changed={MARKER}");
-    if std::env::var_os(MARKER).is_some_and(|value| !value.is_empty()) {
-        return;
-    }
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
         return;
     };
-    if PathBuf::from(manifest_dir)
+    let origin = if PathBuf::from(manifest_dir)
         .join(".cargo_vcs_info.json")
         .is_file()
     {
-        println!("cargo:rustc-env={MARKER}=crates-io");
-    }
+        SourceOrigin::Packaged
+    } else {
+        SourceOrigin::Checkout
+    };
+    let explicit = std::env::var_os(MARKER);
+    let Some(marker) = crates_io_marker(explicit.as_deref(), origin) else {
+        return;
+    };
+    println!("cargo:rustc-env={MARKER}={marker}");
 }

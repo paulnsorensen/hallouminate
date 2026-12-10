@@ -1,4 +1,6 @@
 pub mod channel;
+#[cfg(test)]
+mod release_marker;
 pub mod xdg;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +16,8 @@ use hallouminate_domain::repository::{
     union_discovered_repositories, wiki_directory,
 };
 
-const DEFAULT_TOP_FILES: usize = 10;
-const DEFAULT_CHUNKS_PER_FILE: usize = 3;
+const DEFAULT_TOP_FILES: usize = 5;
+const DEFAULT_CHUNKS_PER_FILE: usize = 2;
 // Candidate pool retrieved per signal before fusion. 50 is a fixed count, so
 // it is a large share of a small corpus and a small share of a large one —
 // which is why it is configurable per corpus rather than hardcoded.
@@ -42,10 +44,10 @@ const MAX_CATCH_UP_CONCURRENCY: usize = 16;
 /// Search and ranking defaults applied when a query does not override them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
-    /// Number of files returned per query by default (default `10`).
+    /// Number of files returned per query by default (default `5`).
     #[serde(default = "default_top_files")]
     pub top_files_default: usize,
-    /// Number of chunks shown per file by default (default `3`).
+    /// Number of chunks shown per file by default (default `2`).
     #[serde(default = "default_chunks_per_file")]
     pub chunks_per_file_default: usize,
     /// Candidate pool size retrieved per signal before fusion, used when a
@@ -571,6 +573,45 @@ fn not_configured_error(cwd: &Path, root: &Path) -> HallouminateError {
     ))
 }
 
+const REPO_CONFIG_DIR: &str = ".hallouminate";
+const REPO_CONFIG_FILE: &str = "config.toml";
+
+/// Returns the repo-layer config path of the checkout at `repo_root`.
+fn repo_config_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(REPO_CONFIG_DIR).join(REPO_CONFIG_FILE)
+}
+
+/// Returns the checkout root of a repo-layer config path.
+///
+/// This inverts the layout that [`discover_repo_config`] searches for. It
+/// returns `None` when `config_path` is not `<root>/.hallouminate/config.toml`.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+///
+/// let config = Path::new("/work/repo/.hallouminate/config.toml");
+/// assert_eq!(
+///     hallouminate_config::repo_root_of_config_path(config),
+///     Some(Path::new("/work/repo")),
+/// );
+/// assert_eq!(
+///     hallouminate_config::repo_root_of_config_path(Path::new("/work/repo/config.toml")),
+///     None,
+/// );
+/// ```
+pub fn repo_root_of_config_path(config_path: &Path) -> Option<&Path> {
+    if config_path.file_name()? != REPO_CONFIG_FILE {
+        return None;
+    }
+    let config_dir = config_path.parent()?;
+    if config_dir.file_name()? != REPO_CONFIG_DIR {
+        return None;
+    }
+    config_dir.parent()
+}
+
 /// Walk from `cwd` up looking for `.hallouminate/config.toml`.
 ///
 /// First-match-wins; never composes multiple repo configs. Three outcomes:
@@ -597,7 +638,7 @@ pub fn discover_repo_config(cwd: &Path) -> Result<Option<PathBuf>> {
     };
     let mut current: Option<&Path> = Some(&absolute_cwd);
     while let Some(level) = current {
-        let candidate = level.join(".hallouminate").join("config.toml");
+        let candidate = repo_config_path(level);
         // `is_file` returns false on io errors (permission denied, broken
         // symlink), which is the right call here — we want to continue
         // walking instead of erroring out partway up the tree.
@@ -690,7 +731,7 @@ fn worktree_main_root(git_file: &Path) -> Option<PathBuf> {
 fn discover_repo_config_from(cwd: &Path, start: &Path) -> Result<Option<PathBuf>> {
     let mut current: Option<&Path> = Some(start);
     while let Some(level) = current {
-        let candidate = level.join(".hallouminate").join("config.toml");
+        let candidate = repo_config_path(level);
         if candidate.is_file() {
             return Ok(Some(candidate));
         }
@@ -1459,13 +1500,16 @@ fn parse(text: &str, source: Option<&Path>) -> Result<Config> {
 }
 
 fn normalize(cfg: &mut Config) -> Result<()> {
+    static REMAP_NOTICE: std::sync::Once = std::sync::Once::new();
     let configured = std::mem::take(&mut cfg.storage.ground_dir);
     cfg.storage.ground_dir = isolate_dev_ground_dir(channel::BUILD_CHANNEL, configured.clone());
     if cfg.storage.ground_dir != configured {
-        eprintln!(
-            "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
-            cfg.storage.ground_dir
-        );
+        REMAP_NOTICE.call_once(|| {
+            eprintln!(
+                "hallouminate: dev build remapped storage.ground_dir {configured:?} to {:?} to keep the release store untouched",
+                cfg.storage.ground_dir
+            );
+        });
     }
     cfg.embeddings.model = canonical_model_name(&cfg.embeddings.model)?.to_string();
     Ok(())
@@ -1744,6 +1788,27 @@ fn default_boot_backoff_cap_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_root_of_config_path_inverts_repo_config_path() {
+        let root = Path::new("/work/repo");
+        assert_eq!(
+            repo_root_of_config_path(&repo_config_path(root)),
+            Some(root)
+        );
+    }
+
+    #[test]
+    fn repo_root_of_config_path_rejects_other_layouts() {
+        for path in [
+            "/work/repo/config.toml",
+            "/work/repo/.hallouminate/other.toml",
+            "/work/repo/wiki/config.toml",
+            "config.toml",
+        ] {
+            assert_eq!(repo_root_of_config_path(Path::new(path)), None, "{path}");
+        }
+    }
 
     #[test]
     fn parse_rejects_two_global_corpora() {
@@ -2256,8 +2321,8 @@ boot_backoff_cap_secs = 600
 
     #[test]
     fn parse_partial_search_section_uses_defaults_for_missing_fields() {
-        let cfg = parse("[search]\ntop_files_default = 5\n", None).expect("partial search parses");
-        assert_eq!(cfg.search.top_files_default, 5);
+        let cfg = parse("[search]\ntop_files_default = 10\n", None).expect("partial search parses");
+        assert_eq!(cfg.search.top_files_default, 10);
         assert_eq!(cfg.search.chunks_per_file_default, DEFAULT_CHUNKS_PER_FILE);
         assert_eq!(
             cfg.search.rerank_timeout_ms, DEFAULT_RERANK_TIMEOUT_MS,
@@ -2267,6 +2332,25 @@ boot_backoff_cap_secs = 600
             cfg.search.limit_default, DEFAULT_LIMIT,
             "omitted limit_default must keep the historical 50-candidate pool"
         );
+    }
+
+    #[test]
+    fn omitted_search_section_returns_five_files_and_two_chunks_per_file() {
+        let cfg = parse("", None).expect("empty config parses");
+        assert_eq!(cfg.search.top_files_default, 5);
+        assert_eq!(cfg.search.chunks_per_file_default, 2);
+        assert_eq!(cfg.search.limit_default, 50);
+    }
+
+    #[test]
+    fn search_section_overrides_the_file_and_chunk_defaults() {
+        let cfg = parse(
+            "[search]\ntop_files_default = 10\nchunks_per_file_default = 3\n",
+            None,
+        )
+        .expect("search overrides parse");
+        assert_eq!(cfg.search.top_files_default, 10);
+        assert_eq!(cfg.search.chunks_per_file_default, 3);
     }
 
     #[test]
@@ -2372,7 +2456,15 @@ corpus_paths = ["docs"]
         let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["repo:tern:wiki", "repo:tern:corpus"]);
         let source = &all[1];
-        assert_eq!(source.paths, vec!["/repos/tern/docs".to_string()]);
+        assert_eq!(
+            source.paths,
+            vec![
+                PathBuf::from("/repos/tern")
+                    .join("docs")
+                    .display()
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -2969,17 +3061,19 @@ name = "absrepo"
 path = "/abs/repo"
 corpus_paths = ["/abs/repo/docs"]
 "#;
-        let cfg_path = write_repo_config(&repo_root, cfg);
-        let allowed = vec!["/abs".to_string()];
+        let prefix = if cfg!(windows) { "C:" } else { "" };
+        let cfg = cfg.replace("/abs", &format!("{prefix}/abs"));
+        let cfg_path = write_repo_config(&repo_root, &cfg);
+        let allowed = vec![format!("{prefix}/abs")];
         let parsed = load_repo_layer(&cfg_path, &allowed)
             .expect("load_repo_layer")
             .0;
 
-        assert_eq!(parsed.corpora[0].paths, vec!["/abs/docs".to_string()]);
-        assert_eq!(parsed.repositories[0].path, "/abs/repo");
+        assert_eq!(parsed.corpora[0].paths, vec![format!("{prefix}/abs/docs")]);
+        assert_eq!(parsed.repositories[0].path, format!("{prefix}/abs/repo"));
         assert_eq!(
             parsed.repositories[0].corpus_paths,
-            vec!["/abs/repo/docs".to_string()],
+            vec![format!("{prefix}/abs/repo/docs")],
         );
     }
 
@@ -3754,7 +3848,7 @@ paths = ["/srv/cheese-global"]
                 assert!(msg.contains("/etc/hallouminate/config.toml"), "got: {msg}");
                 assert!(msg.contains(&cfg_path.display().to_string()), "got: {msg}");
                 assert!(msg.contains("/xdg-cache"), "got: {msg}");
-                assert!(msg.contains("/repo-cache"), "got: {msg}");
+                assert!(msg.contains("repo-cache"), "got: {msg}");
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -3896,10 +3990,13 @@ path = "."
         let dir = tempfile::tempdir().expect("tempdir");
         let outer = canon(dir.path());
         let repo_root = outer.join("repo");
+        let outside = toml::Value::String(outer.join("outside").display().to_string()).to_string();
         write_repo_config(
             &repo_root,
-            "[security]\nallow_repo_paths_outside_root = [\"/etc\"]\n\n\
-             [[corpus]]\nname = \"etc\"\npaths = [\"/etc\"]\n",
+            &format!(
+                "[security]\nallow_repo_paths_outside_root = [{outside}]\n\n\
+                 [[corpus]]\nname = \"etc\"\npaths = [{outside}]\n"
+            ),
         );
 
         let err = resolve_for_cwd(&Config::default(), &repo_root, None)
@@ -4024,8 +4121,10 @@ path = "."
                 other => panic!("unexpected error: {other:?}"),
             }
         }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absolute = toml::Value::String(canon(dir.path()).display().to_string()).to_string();
         parse(
-            "[security]\nallow_repo_paths_outside_root = [\"/abs\", \"~/docs\"]\n",
+            &format!("[security]\nallow_repo_paths_outside_root = [{absolute}, \"~/docs\"]\n"),
             None,
         )
         .expect("absolute and ~/ entries stay valid");
@@ -4280,7 +4379,8 @@ path = "."
             ground_dir_for(channel::BuildChannel::Release),
             expanded.into_owned(),
         ] {
-            let cfg = parse(&format!("[storage]\nground_dir = \"{written}\"\n"), None)
+            let value = toml::Value::String(written.clone());
+            let cfg = parse(&format!("[storage]\nground_dir = {value}\n"), None)
                 .expect("old template ground_dir");
             assert_eq!(
                 cfg.storage.ground_dir,

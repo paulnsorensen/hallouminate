@@ -9,14 +9,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::net::UnixStream;
+use anyhow::Context as _;
 
 use super::bootstrap::ensure_daemon_running;
-use super::client::connect_at;
+use super::client::{connect_at, daemon_busy};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, StatusReport};
 use super::oplog::{ClientCall, Outcome};
-use super::server::{InstanceLock, acquire_single_instance, lock_path_for};
+use super::server::{daemon_lock_released, lock_path_for};
 use super::socket::daemon_socket_path;
+use super::transport::LocalStream;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -36,7 +37,8 @@ pub enum DaemonStatus {
 /// failures (no socket, stale socket with no listener, silent or timed-out
 /// peer) map to `NotRunning`; a daemon that answers but returns an error or
 /// an unparseable payload is a real fault and surfaces as `Err` — it IS
-/// running, so reporting `NotRunning` would be a lie.
+/// running, so reporting `NotRunning` would be a lie. A busy Windows pipe
+/// also surfaces as `Err` for the same reason.
 pub async fn status() -> anyhow::Result<DaemonStatus> {
     let socket = daemon_socket_path()?;
     status_at(&socket).await
@@ -60,11 +62,20 @@ pub(super) async fn status_with(
     socket: &Path,
     call: Option<&mut ClientCall>,
 ) -> anyhow::Result<DaemonStatus> {
-    let Ok(client) = connect_at(socket).await else {
-        if let Some(call) = call {
-            call.unanswered(Outcome::Unavailable);
+    let client = match connect_at(socket).await {
+        Ok(client) => client,
+        Err(error) if daemon_busy(&error) => {
+            if let Some(call) = call {
+                call.unanswered(Outcome::Retryable);
+            }
+            return Err(error);
         }
-        return Ok(DaemonStatus::NotRunning);
+        Err(_error) => {
+            if let Some(call) = call {
+                call.unanswered(Outcome::Unavailable);
+            }
+            return Ok(DaemonStatus::NotRunning);
+        }
     };
     let req = DaemonRequest::new(
         std::env::current_dir().unwrap_or_default(),
@@ -92,16 +103,20 @@ pub(super) async fn status_with(
         Ok(DaemonResponse::Err { kind, message }) => {
             anyhow::bail!("daemon status request failed ({kind:?}): {message}")
         }
+        Err(error) if daemon_busy(&error) => Err(error),
         Err(_) => Ok(DaemonStatus::NotRunning),
     }
 }
 
-/// Ask the running daemon to shut down and wait until the socket is gone.
+/// Requests shutdown and waits for the daemon to release its endpoint.
 ///
-/// No-ops (returns `Ok`) when no daemon is reachable — stopping an
-/// already-stopped daemon is success, not an error. The `Shutdown` request
-/// is config-independent on the server side, so `cwd` does not need to
-/// resolve a repo config.
+/// Stopping an already-stopped daemon succeeds. Shutdown does not require a
+/// repository configuration.
+///
+/// # Errors
+///
+/// Returns an error if the daemon does not stop before the deadline, or if
+/// the Windows endpoint or single-instance lock cannot be checked.
 pub async fn stop() -> anyhow::Result<()> {
     let socket = daemon_socket_path()?;
     stop_at(&socket).await
@@ -123,12 +138,24 @@ pub(super) async fn stop_at(socket: &Path) -> anyhow::Result<()> {
 
 async fn stop_with(socket: &Path, call: Option<&mut ClientCall>) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+    #[cfg(unix)]
     let Ok(client) = connect_at(socket).await else {
         if let Some(call) = call {
             call.unanswered(Outcome::Unavailable);
         }
         return wait_for_lock_release(socket, deadline).await;
     };
+    #[cfg(windows)]
+    let Some(client) = connect_for_stop(socket, deadline).await? else {
+        if let Some(call) = call {
+            call.unanswered(Outcome::Unavailable);
+        }
+        return wait_for_lock_release(socket, deadline).await;
+    };
+    #[cfg(unix)]
+    let timeout = STOP_TIMEOUT;
+    #[cfg(windows)]
+    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
     let req = DaemonRequest::new(
         std::env::current_dir().unwrap_or_default(),
         DaemonRequestPayload::Shutdown,
@@ -137,25 +164,67 @@ async fn stop_with(socket: &Path, call: Option<&mut ClientCall>) -> anyhow::Resu
         Some(call) => {
             call.ready();
             client
-                .call_raw_with_timeout_quiet_logged(req, STOP_TIMEOUT, call)
+                .call_raw_with_timeout_quiet_logged(req, timeout, call)
                 .await
         }
-        None => client.call_raw_with_timeout_quiet(req, STOP_TIMEOUT).await,
+        None => client.call_raw_with_timeout_quiet(req, timeout).await,
     };
 
     loop {
-        if !socket.exists() || UnixStream::connect(socket).await.is_err() {
+        #[cfg(unix)]
+        let stopped = !socket.exists() || LocalStream::connect(socket).await.is_err();
+        #[cfg(windows)]
+        let stopped = {
+            let lock_path = lock_path_for(socket);
+            daemon_lock_released(&lock_path)
+                .with_context(|| format!("check daemon lock {}", lock_path.display()))?
+        };
+        if stopped {
             return wait_for_lock_release(socket, deadline).await;
         }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!(
-                "daemon did not stop within {}s (socket {} still reachable)",
+                "daemon did not stop within {}s (endpoint {})",
                 STOP_TIMEOUT.as_secs(),
                 socket.display(),
             );
         }
         tokio::time::sleep(STOP_POLL).await;
     }
+}
+
+/// Connects for `stop`, waiting out a busy pipe until `deadline`.
+///
+/// `Ok(None)` means the endpoint is gone. Access and account errors fail at once.
+#[cfg(windows)]
+async fn connect_for_stop(
+    socket: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Option<super::client::DaemonClient>> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let error = match super::client::connect_at_until(
+        socket,
+        tokio::time::Instant::now() + remaining,
+    )
+    .await
+    {
+        Ok(client) => return Ok(Some(client)),
+        Err(error) => error,
+    };
+    let Some(cause) = error.downcast_ref::<std::io::Error>() else {
+        return Err(error);
+    };
+    if cause.kind() == std::io::ErrorKind::NotFound {
+        return Ok(None);
+    }
+    if daemon_busy(&error) {
+        anyhow::bail!(
+            "daemon did not stop within {}s (endpoint {})",
+            STOP_TIMEOUT.as_secs(),
+            socket.display(),
+        );
+    }
+    Err(error)
 }
 
 /// Wait until the startup lock next to `socket` is free, or until a
@@ -165,19 +234,10 @@ async fn stop_with(socket: &Path, call: Option<&mut ClientCall>) -> anyhow::Resu
 async fn wait_for_lock_release(socket: &Path, deadline: std::time::Instant) -> anyhow::Result<()> {
     let lock_path = lock_path_for(socket);
     loop {
-        if !lock_path.exists() {
+        let released = daemon_lock_released(&lock_path)
+            .with_context(|| format!("check daemon lock {}", lock_path.display()))?;
+        if released || LocalStream::connect(socket).await.is_ok() {
             return Ok(());
-        }
-        match acquire_single_instance(&lock_path)? {
-            InstanceLock::Acquired(lock) => {
-                drop(lock);
-                return Ok(());
-            }
-            InstanceLock::HeldByAnother => {
-                if UnixStream::connect(socket).await.is_ok() {
-                    return Ok(());
-                }
-            }
         }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!(
@@ -251,6 +311,8 @@ where
 mod tests {
     use super::super::ipc::{DebtLevel, TripState, WatcherCounters};
     use super::super::oplog::{Client, OpLog, OperationRecord, RecordKind};
+    #[cfg(unix)]
+    use super::super::server::{InstanceLock, acquire_single_instance};
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -289,7 +351,7 @@ mod tests {
     async fn status_reports_running_for_live_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.expect("accept");
@@ -331,7 +393,7 @@ mod tests {
     async fn status_of_a_daemon_that_hangs_up_is_not_running_without_warnings() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             drop(stream);
@@ -370,11 +432,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stop_shuts_down_live_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let socket_for_server = socket.clone();
         let server = tokio::spawn(async move {
             loop {
@@ -412,6 +475,7 @@ mod tests {
         server.await.expect("server task");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stop_waits_for_the_startup_lock_to_release() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -421,7 +485,7 @@ mod tests {
         else {
             panic!("first daemon must acquire the lock");
         };
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let released_by_server = released.clone();
         let socket_for_server = socket.clone();
@@ -459,5 +523,66 @@ mod tests {
             "stop must not return while the old daemon holds the startup lock"
         );
         server.await.expect("server task");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stop_retries_busy_pipe_until_deadline() {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        std::fs::write(&socket, "ab".repeat(32)).expect("write endpoint marker");
+        let name = crate::transport::pipe_name(&socket).expect("pipe name");
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&name)
+            .expect("create single-instance pipe");
+        let held = ClientOptions::new().open(&name).expect("occupy pipe");
+        server.connect().await.expect("accept occupying client");
+
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), stop_at(&socket))
+            .await
+            .expect("stop_at must finish");
+        let elapsed = started.elapsed();
+
+        let error = outcome.expect_err("a permanently busy pipe must time out");
+        assert!(
+            error.to_string().contains("daemon did not stop within"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            elapsed >= STOP_TIMEOUT,
+            "stop_at gave up after {elapsed:?}, before the deadline"
+        );
+        drop(held);
+        drop(server);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn status_reports_busy_pipe_as_error_not_stopped() {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        std::fs::write(&socket, "ef".repeat(32)).expect("write endpoint marker");
+        let name = crate::transport::pipe_name(&socket).expect("pipe name");
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&name)
+            .expect("create single-instance pipe");
+        let held = ClientOptions::new().open(&name).expect("occupy pipe");
+        server.connect().await.expect("accept occupying client");
+
+        let error = status_at(&socket)
+            .await
+            .expect_err("a busy daemon is running, so status must not report NotRunning");
+        assert!(daemon_busy(&error), "unexpected error: {error:#}");
+        drop(held);
+        drop(server);
     }
 }

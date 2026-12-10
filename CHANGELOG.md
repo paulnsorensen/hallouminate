@@ -7,16 +7,62 @@ GitHub release notes for this project ship only install/download links, not
 change descriptions, so entries below are condensed from merged PR titles
 for each release window.
 
-## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.12.2...HEAD)
+## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.13.0...HEAD)
+
+### Added
+
+- Ground: `output: "paths"` (CLI `--output paths`) returns a ranked file list with path, score, and the best chunk's heading and line range, without snippets
 
 ### Changed
 
 - Skills: `wiki-ingest` identifies a source page by its canonical URL or slug through `ingest-ledger source-key`, and a source-title rank miss is a warning instead of a rollback
-- Dependencies: zip 9.6.0
+- Ground: the built-in defaults change to 5 files and 2 chunks per file (were 10 and 3). They apply when a request omits `top_files` or `chunks_per_file` and the config sets no `top_files_default` or `chunks_per_file_default`. `output: "counts"` ignores `top_files` and can list more files. `config init` no longer writes the two default keys
+- MCP: the server instructions open with a short consumer loop and fit in 4,000 chars. The authoring rules move to the `add_markdown` tool description
+- MCP: the `ground` tool description drops from 4,164 to 913 chars. The response shape, score, fallback, and warning-code details move to the MCP page of the docs site
+- Dependencies: calamine 0.39, zip 9.9.0, rmcp 3.12.0, rust_xlsxwriter 0.104, toml 1.2.3, clap 4.6.10, Starlight 0.43.2
+
+### Fixed
+
+- Daemon: after an upgrade replaces the binary, a respawn starts the upgraded binary when it can find it. Before, an npm upgrade made each running MCP server fail with `No such file or directory (os error 2)`. When the upgraded binary cannot be found, a respawn on Linux starts the old binary image and logs a warning; restart the MCP server to load the upgrade
+
+### Security
+
+- Dependencies: bump calamine to 0.39 for RUSTSEC-2026-0628 to stop panics and unbounded allocations on crafted .xls, .xlsb, and .ods files. Replace the yanked pin-project-lite 0.2.17 with 0.2.19
+
+### Upgrade notes
+
+- Breaking: `ground` defaults change to 5 files and 2 chunks per file. A config from an older `config init` keeps `top_files_default = 10` and `chunks_per_file_default = 3`, so it keeps the old caps. Delete the two lines and restart the daemon to get the new defaults; a running daemon keeps the baseline config it read at startup. While they stay, a repo config that sets either key to another value fails with `scalar conflict on search.top_files_default` (or `chunks_per_file_default`). A repo value of 5 or 2 equals the built-in default, so it counts as unset and the old 10 or 3 stays
+
+## [0.13.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.13.0) - 2026-11-30
+
+### Added
+
+- Windows: native `x86_64-pc-windows-msvc` support. The release ships a zip archive, and npm installs it. The daemon listens on an account-restricted named pipe. Filesystem validation and store locks work on Windows
+- Daemon: an operations log. The daemon and each client append one outcome row per operation to `operations-YYYY-MM-DD.jsonl` in the state directory. The `[logging] operations*` keys control it
+- CI: native Windows and distribution verification jobs
+
+### Changed
+
+- Logging: each process writes its own log file (`daemon.log`, `serve-<pid>.log`, `cli-<pid>.log`) instead of one shared `hallouminate.log`
+- Daemon: the server logs each failed request once, and clients log daemon failures on their side
+- Search: the expected ripgrep pool-gating warning moves to a lower level
+- CI: the CI token has read access only, and checkouts do not keep it
+- Dependencies: zip 9.8.1, fastembed 7.8.0, notify 9.0.0, notify-debouncer-full 0.8.0-rc.4, rmcp 3.11.0, text-splitter 0.33.6, clap 4.6.9, toml 1.2.2, rust_xlsxwriter 0.103.0, Starlight 0.43, Astro 7.4.13, pnpm 12.23.0
+
+### Fixed
+
+- Daemon: a dev build from a source checkout uses its own `hallouminate-dev` socket, ground dir, and state dir, so it never touches an installed release. A second daemon that loses the start race exits quietly
+- Daemon: the operations log directory and the log lock files are owner-only on Unix
+- Watch: retire the registrations of deleted roots
 
 ### Security
 
 - Dependencies: bump url to 2.5.9 and form_urlencoded to 1.2.3 for RUSTSEC-2026-0592 to stop a stack overflow in `Url::origin()` on nested `blob:` URLs
+
+### Upgrade notes
+
+- A build without a release marker is a dev build. It uses the `hallouminate-dev` directories and socket. The first dev build starts with an empty dev store, and later dev builds reuse it. `cargo install hallouminate`, the npm package, and the release archives are release builds and keep the existing paths. A build from `cargo install --git` or `--path` is a dev build
+- The shared `hallouminate.log` is no longer written. Read the per-process log files in the same state directory
 
 ## [0.12.2](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.12.2) - 2026-11-21
 

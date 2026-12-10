@@ -1,7 +1,8 @@
 //! Tracing subscriber wiring.
 //!
-//! Each process writes its own log file in
-//! `$XDG_STATE_HOME/hallouminate/` (fallback `~/.local/state/hallouminate/`).
+//! `$XDG_STATE_HOME/<app dir>/` (fallback `~/.local/state/<app dir>/`), where
+//! `<app dir>` is `hallouminate` for a release build and `hallouminate-dev`
+//! for a dev build.
 //! The [`LogRole`] selects the file name: `daemon.log` for the daemon,
 //! `serve-<pid>.log` for an MCP stdio server, and `cli-<pid>.log` for any other
 //! command. Exactly one process writes each file, so size rotation cannot race.
@@ -37,7 +38,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, Metadata, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -418,14 +419,26 @@ fn keep_first(slot: &mut Option<io::Error>, error: io::Error) {
 }
 
 #[cfg(unix)]
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
+fn path_names_file(path: &Path, file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
+    let locked = file.metadata()?;
+    let current = match std::fs::metadata(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(locked.dev() == current.dev() && locked.ino() == current.ino())
 }
 
-#[cfg(not(unix))]
-fn same_file(_a: &Metadata, _b: &Metadata) -> bool {
-    true
+#[cfg(windows)]
+fn path_names_file(path: &Path, file: &File) -> io::Result<bool> {
+    let locked = ::same_file::Handle::from_file(file.try_clone()?)?;
+    let current = match ::same_file::Handle::from_path(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(locked == current)
 }
 
 /// Exclusive advisory lock on a family's `<name>.log.lock` file. Dropping it
@@ -453,12 +466,7 @@ impl FamilyLock {
         if owned_locks().contains(&path) {
             return Ok(Claim::Held);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = open_lock_file(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(Claim::Held),
@@ -466,13 +474,7 @@ impl FamilyLock {
         }
         // A cleaner may unlink the lock file between our open and our lock.
         // The lock counts only when the path still names the locked file.
-        let locked = file.metadata()?;
-        let current = match std::fs::metadata(&path) {
-            Ok(current) => current,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Claim::Held),
-            Err(error) => return Err(error),
-        };
-        if !same_file(&locked, &current) {
+        if !path_names_file(&path, &file)? {
             return Ok(Claim::Held);
         }
         if !owned_locks().insert(path.clone()) {
@@ -555,12 +557,7 @@ fn prune(
     if scan.logs.is_empty() && scan.locks.is_empty() {
         return Ok(());
     }
-    let retention = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(RETENTION_LOCK))?;
+    let retention = open_lock_file(&dir.join(RETENTION_LOCK))?;
     if !lock_retention(&retention)? {
         return Ok(());
     }
@@ -1053,12 +1050,23 @@ impl ActiveLog {
             }
             Err(error) => {
                 report_once("rotate log file", &error);
-                self.file.set_len(0)?;
+                truncate_active(&self.file, &active)?;
             }
         }
         self.len = 0;
         Ok(())
     }
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -1070,6 +1078,18 @@ fn open_append(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+#[cfg(unix)]
+fn truncate_active(file: &File, _active: &Path) -> io::Result<()> {
+    file.set_len(0)
+}
+
+/// An append-only handle cannot truncate on Windows. A second handle with
+/// write access can, and the append handle then writes at the new end.
+#[cfg(windows)]
+fn truncate_active(_file: &File, active: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(active)?.set_len(0)
 }
 
 fn reap_legacy_dated_logs(dir: &Path) -> std::io::Result<()> {
@@ -1310,6 +1330,38 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o077, 0, "process log permits group or other access");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_lock_file_is_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let family = LogFamily("cli-1".to_owned());
+        let Claim::Acquired(_lock) = FamilyLock::try_claim(dir.path(), &family)? else {
+            panic!("a fresh family lock must be acquired");
+        };
+        let mode = std::fs::metadata(family.lock_path(dir.path()))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "family lock file is not owner-only");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_lock_file_is_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("cli-1.log"), b"x\n")?;
+        prune(dir.path(), None, &LoggingConfig::default())?;
+        let mode = std::fs::metadata(dir.path().join(RETENTION_LOCK))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "retention lock file is not owner-only");
         Ok(())
     }
 

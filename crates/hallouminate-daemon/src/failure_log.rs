@@ -30,8 +30,12 @@ pub(crate) fn log_item_error_response(
         DaemonResponse::Ok { .. } => return,
         DaemonResponse::Err { kind, message } => (kind, message),
     };
-    let item_index = item.as_ref().map(|item| item.index);
-    let item_path = item.map(|item| escape_controls(item.path).into_owned());
+    let mut item_index = None;
+    let mut item_path = None;
+    if let Some(BatchItem { index, path }) = item {
+        item_index = Some(index);
+        item_path = Some(escape_controls(path).into_owned());
+    }
     match kind {
         ErrorKind::Internal => tracing::error!(
             target: "hallouminate::daemon",

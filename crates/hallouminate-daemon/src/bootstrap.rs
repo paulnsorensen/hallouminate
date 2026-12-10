@@ -10,14 +10,19 @@
 //! `serve` launches: only one spawned daemon wins the lock; the others exit
 //! cleanly and every `serve` polls the same socket.
 
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use tokio::net::UnixStream;
+use anyhow::Context as _;
 
-use super::client::connect_at;
+use super::transport::LocalStream;
+
+use super::client::{connect_at, daemon_busy};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse};
 use super::socket::daemon_socket_path;
 
@@ -81,22 +86,10 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
     // config errors) and is the fallback diagnostic when the daemon
     // refuses to come up.
     let log_path = hallouminate_config::xdg::state_dir().join("daemon-bootstrap.log");
-    if let Some(dir) = log_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    truncate_log_if_oversized(&log_path, MAX_BOOTSTRAP_LOG_BYTES)?;
-    let log = open_bootstrap_capture(&log_path)?;
-    let log_err = log.try_clone()?;
-
-    let exe = std::env::current_exe()?;
-    Command::new(&exe)
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .process_group(0)
-        .spawn()?;
-
+    let exe =
+        std::env::current_exe().context("cannot resolve the running hallouminate executable")?;
+    let exe = respawn_executable(exe, OWN_IMAGE.map(Path::new));
+    spawn_detached_daemon(&exe, &log_path)?;
     let started = std::time::Instant::now();
     let socket_for_connect = socket.to_path_buf();
     wait_for_daemon_socket(
@@ -105,7 +98,7 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
         CONNECTION_BUDGET,
         move || {
             let socket = socket_for_connect.clone();
-            async move { UnixStream::connect(socket).await.is_ok() }
+            async move { LocalStream::connect(socket).await.is_ok() }
         },
         tokio::time::sleep,
         || started.elapsed(),
@@ -114,8 +107,186 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
 }
 
 async fn probe_running_daemon(socket: &Path) -> Option<(SkewVerdict, Option<String>)> {
-    connect_at(socket).await.ok()?;
-    Some(running_daemon_verdict(socket).await)
+    let Err(error) = connect_at(socket).await else {
+        return Some(running_daemon_verdict(socket).await);
+    };
+    // A saturated Windows daemon refuses with a busy pipe, not an absent one.
+    if daemon_busy(&error) {
+        return Some((SkewVerdict::Adopt, None));
+    }
+    drop(error);
+    None
+}
+
+/// Starts `exe daemon` as a detached process whose stdout and stderr append
+/// to `log_path`.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be prepared or the process cannot
+/// start.
+pub(super) fn spawn_detached_daemon(exe: &Path, log_path: &Path) -> anyhow::Result<()> {
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create bootstrap log directory {}", dir.display()))?;
+    }
+    truncate_log_if_oversized(log_path, MAX_BOOTSTRAP_LOG_BYTES)
+        .with_context(|| format!("cannot truncate bootstrap log {}", log_path.display()))?;
+    let log = open_bootstrap_capture(log_path)
+        .with_context(|| format!("cannot open bootstrap log {}", log_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .with_context(|| format!("cannot duplicate bootstrap log {}", log_path.display()))?;
+
+    let mut command = Command::new(exe);
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let Err(error) = command.spawn() else {
+        return Ok(());
+    };
+    let hint = if error.kind() == std::io::ErrorKind::NotFound {
+        "; an upgrade may have replaced this binary, so restart the process that runs it \
+         (for example the MCP server)"
+    } else {
+        ""
+    };
+    Err(anyhow::Error::new(error).context(format!(
+        "cannot spawn daemon from executable {}{hint}",
+        exe.display()
+    )))
+}
+
+/// Suffix that Linux appends to `current_exe` after an upgrade unlinks the
+/// running binary.
+const DELETED_EXE_SUFFIX: &str = " (deleted)";
+
+/// Directory that holds npm packages, directly or under an `@scope`.
+const NODE_MODULES: &str = "node_modules";
+
+/// Kernel link to the image of this process. It stays executable after an
+/// upgrade unlinks the binary file.
+#[cfg(target_os = "linux")]
+const OWN_IMAGE: Option<&str> = Some("/proc/self/exe");
+#[cfg(not(target_os = "linux"))]
+const OWN_IMAGE: Option<&str> = None;
+
+/// Returns the executable that respawns the daemon.
+///
+/// An upgrade can replace the binary of a long-lived `serve` process. Linux
+/// then reports `current` as `<path> (deleted)`. The upgraded binary at
+/// `<path>` takes precedence. An npm upgrade first renames the package
+/// directory to `.<name>-<suffix>`, so the upgraded binary under `<name>`
+/// comes next. `own_image` runs the replaced binary when no upgraded binary
+/// exists. Otherwise `current` returns unchanged, and the spawn reports the
+/// missing file.
+fn respawn_executable(current: PathBuf, own_image: Option<&Path>) -> PathBuf {
+    if current.exists() {
+        return current;
+    }
+    let replaced = strip_deleted_suffix(&current);
+    let upgraded = match replaced {
+        Some(replaced) if replaced.exists() => Some(replaced),
+        Some(replaced) => retired_npm_package(&replaced),
+        None => None,
+    };
+    if let Some(upgraded) = upgraded {
+        tracing::info!(
+            target: "hallouminate::daemon",
+            replaced = %current.display(),
+            upgraded = %upgraded.display(),
+            "running binary was replaced; spawning the daemon from the upgraded binary",
+        );
+        return upgraded;
+    }
+    let Some(own_image) = own_image else {
+        return current;
+    };
+    tracing::warn!(
+        target: "hallouminate::daemon",
+        replaced = %current.display(),
+        image = %own_image.display(),
+        "running binary was removed; spawning the daemon from this process image \
+         (restart the MCP server to pick up an upgrade)",
+    );
+    own_image.to_path_buf()
+}
+
+/// Returns `current` without the ` (deleted)` suffix, also for a path that
+/// is not UTF-8.
+#[cfg(unix)]
+fn strip_deleted_suffix(current: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let replaced = current
+        .as_os_str()
+        .as_bytes()
+        .strip_suffix(DELETED_EXE_SUFFIX.as_bytes())?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(replaced)))
+}
+
+/// Returns `current` without the ` (deleted)` suffix.
+#[cfg(not(unix))]
+fn strip_deleted_suffix(current: &Path) -> Option<PathBuf> {
+    let replaced = current.to_str()?.strip_suffix(DELETED_EXE_SUFFIX)?;
+    Some(PathBuf::from(replaced))
+}
+
+/// Maps each `.<name>-<suffix>` package directory of `path` to `<name>` and
+/// returns the first mapped path that exists.
+///
+/// npm renames a package directory this way before it deletes it during an
+/// upgrade, while the new package lands at `<name>`. Only a package
+/// directory in `node_modules` or in a `node_modules/@scope` qualifies, so a
+/// dotted ancestor such as `~/.npm-global` does not match.
+fn retired_npm_package(path: &Path) -> Option<PathBuf> {
+    let mut parent = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        if let Some(package) = name.to_str().and_then(npm_live_name)
+            && holds_npm_packages(&parent)
+        {
+            let mut live = parent.join(package);
+            live.extend(components.clone());
+            if live.exists() {
+                return Some(live);
+            }
+        }
+        parent.push(name);
+    }
+    None
+}
+
+/// Returns whether `dir` is a `node_modules` directory or an `@scope`
+/// directory in one.
+fn holds_npm_packages(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == NODE_MODULES {
+        return true;
+    }
+    if !name.starts_with('@') {
+        return false;
+    }
+    dir.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|scope_parent| scope_parent == NODE_MODULES)
+}
+
+/// Returns `<name>` from a retired npm package directory `.<name>-<suffix>`.
+fn npm_live_name(component: &str) -> Option<&str> {
+    let (name, _suffix) = component.strip_prefix('.')?.rsplit_once('-')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
 }
 
 async fn wait_for_daemon_socket<Connect, ConnectFuture, Sleep, SleepFuture, Elapsed>(
@@ -158,7 +329,7 @@ where
 
 /// Pure predicate split out so tests can exercise both branches without
 /// mutating process env (unsafe on edition 2024).
-fn has_explicit_socket_override(env_value: Option<&std::ffi::OsStr>) -> bool {
+pub(super) fn has_explicit_socket_override(env_value: Option<&std::ffi::OsStr>) -> bool {
     env_value.is_some_and(|v| !v.is_empty())
 }
 
@@ -217,11 +388,15 @@ fn truncate_existing(path: &Path) -> std::io::Result<()> {
 /// `"pong"` string — which has no `version` — and any transport or daemon-side
 /// error is likewise unverifiable. All of these resolve to [`SkewVerdict::Restart`]
 /// rather than erroring, so an unverifiable daemon is replaced, never adopted.
+/// A busy Windows pipe is the exception: the daemon is alive and saturated,
+/// so it is adopted.
 async fn running_daemon_verdict(socket: &Path) -> (SkewVerdict, Option<String>) {
     let client = match connect_at(socket).await {
         Ok(c) => c,
         Err(e) => {
-            // Don't swallow the probe failure silently on this non-interactive
+            if daemon_busy(&e) {
+                return (SkewVerdict::Adopt, None);
+            }
             // bootstrap path: log it so an alive-but-unprobeable daemon (which
             // we then treat as skew and restart) is diagnosable.
             tracing::debug!(
@@ -242,6 +417,9 @@ async fn running_daemon_verdict(socket: &Path) -> (SkewVerdict, Option<String>) 
             reported_identity(&resp).map(str::to_owned),
         ),
         Ok(Err(e)) => {
+            if daemon_busy(&e) {
+                return (SkewVerdict::Adopt, None);
+            }
             tracing::debug!(
                 target: "hallouminate::daemon",
                 error = %e,
@@ -340,6 +518,168 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_present_executable_respawns_itself() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("hallouminate");
+        std::fs::write(&exe, b"")?;
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(exe.clone(), Some(&image)), exe);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_executable_respawns_the_upgraded_binary() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let upgraded = dir.path().join("hallouminate");
+        std::fs::write(&upgraded, b"")?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_executable_respawns_the_process_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_executable_without_an_image_stays_unchanged() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir.path().join("hallouminate (deleted)");
+        assert_eq!(respawn_executable(replaced.clone(), None), replaced);
+        Ok(())
+    }
+
+    #[test]
+    fn an_npm_upgrade_respawns_the_binary_in_the_live_package() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = dir.path().join("node_modules").join("@paulnsorensen");
+        let upgraded = scope
+            .join("hallouminate-nightly")
+            .join("bin")
+            .join("hallouminate");
+        std::fs::create_dir_all(upgraded.parent().expect("bin dir"))?;
+        std::fs::write(&upgraded, b"")?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dotted_directory_without_a_live_package_respawns_the_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replaced = dir
+            .path()
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
+    fn an_npm_prefix_with_a_dotted_ancestor_respawns_the_live_package() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("npm"))?;
+        let scope = dir
+            .path()
+            .join(".npm-global")
+            .join("lib")
+            .join("node_modules")
+            .join("@paulnsorensen");
+        let upgraded = scope
+            .join("hallouminate-nightly")
+            .join("bin")
+            .join("hallouminate");
+        std::fs::create_dir_all(upgraded.parent().expect("bin dir"))?;
+        std::fs::write(&upgraded, b"")?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dotted_directory_outside_node_modules_respawns_the_image() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let planted = dir.path().join("foo").join("bin").join("hallouminate");
+        std::fs::create_dir_all(planted.parent().expect("bin dir"))?;
+        std::fs::write(&planted, b"")?;
+        let replaced = dir
+            .path()
+            .join(".foo-bar")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), image);
+        Ok(())
+    }
+
+    #[test]
+    fn npm_live_name_reads_retired_package_directories() {
+        assert_eq!(
+            npm_live_name(".hallouminate-nightly-qNmSjDa3"),
+            Some("hallouminate-nightly")
+        );
+        assert_eq!(npm_live_name(".local"), None);
+        assert_eq!(npm_live_name(".-qNmSjDa3"), None);
+        assert_eq!(npm_live_name("hallouminate-nightly"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_replaced_executable_spawns_after_resolution() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = dir.path().join("node_modules").join("@paulnsorensen");
+        let bin = scope.join("hallouminate-nightly").join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink("/usr/bin/true", bin.join("hallouminate"))?;
+        let replaced = scope
+            .join(".hallouminate-nightly-qNmSjDa3")
+            .join("bin")
+            .join("hallouminate (deleted)");
+        let log_path = dir.path().join("state").join("daemon-bootstrap.log");
+        assert!(
+            spawn_detached_daemon(&replaced, &log_path).is_err(),
+            "the replaced path must not spawn before resolution"
+        );
+        let exe = respawn_executable(replaced, None);
+        spawn_detached_daemon(&exe, &log_path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_executable_with_a_non_utf8_path_respawns_the_upgraded_binary()
+    -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir()?;
+        let upgraded = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"halloum\xffinate"));
+        std::fs::write(&upgraded, b"")?;
+        let replaced = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"halloum\xffinate (deleted)"));
+        let image = dir.path().join("image");
+        assert_eq!(respawn_executable(replaced, Some(&image)), upgraded);
+        Ok(())
+    }
+
+    #[test]
     fn truncating_a_vanished_capture_is_not_an_error() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("daemon-bootstrap.log");
@@ -388,13 +728,44 @@ mod tests {
         ))));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn version_probe_adopts_a_daemon_whose_pipe_is_busy() {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        // Each busy-pipe test needs its own nonce: tests run in one process,
+        // and a pipe name allows one first instance.
+        std::fs::write(&socket, "12".repeat(32)).expect("write endpoint marker");
+        let name = crate::transport::pipe_name(&socket).expect("pipe name");
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&name)
+            .expect("create single-instance pipe");
+        let held = ClientOptions::new().open(&name).expect("occupy pipe");
+        server.connect().await.expect("accept occupying client");
+
+        let (verdict, theirs) = running_daemon_verdict(&socket).await;
+
+        assert_eq!(
+            verdict,
+            SkewVerdict::Adopt,
+            "a busy daemon is alive, so it must not be restarted"
+        );
+        assert_eq!(theirs, None);
+        drop(held);
+        drop(server);
+    }
+
     #[tokio::test]
     async fn probe_running_daemon_reports_version_of_live_socket() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.expect("accept");
@@ -438,7 +809,7 @@ mod tests {
         let (capture, _guard) = crate::test_support::EventCapture::install();
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
             for reply in [Some("not json\n"), None] {
                 loop {
@@ -491,7 +862,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let log_dir = dir.path().join("state");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
+        let listener = crate::transport::LocalListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
             let responses = [
                 DaemonResponse::ok(&PongResult {

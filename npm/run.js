@@ -11,14 +11,20 @@
 const { spawn } = require("child_process");
 const path = require("path");
 
-const bin = path.join(__dirname, "bin", "hallouminate");
+const bin = path.join(__dirname, "bin", process.platform === "win32" ? "hallouminate.exe" : "hallouminate");
 
-const child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
+const child = spawn(bin, process.argv.slice(2), { stdio: "inherit", windowsHide: true });
 
 // Registering a listener overrides Node's default (which would kill the
 // wrapper and orphan the child); forward to the child and let its exit drive
 // ours. SIGKILL/SIGSTOP can't be trapped, so they're intentionally absent.
-const SIGNALS = [
+//
+// Windows does not forward. A console event (Ctrl-C, Ctrl-Break, console
+// close) already reaches the child, and `child.kill` there is an immediate
+// TerminateProcess that would cut off the daemon's own shutdown. The listener
+// only keeps this wrapper alive until the child exits.
+const FORWARD_SIGNALS = process.platform !== "win32";
+const SIGNALS = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : [
   "SIGINT",
   "SIGTERM",
   "SIGHUP",
@@ -28,7 +34,7 @@ const SIGNALS = [
 ];
 for (const sig of SIGNALS) {
   process.on(sig, () => {
-    if (child.exitCode === null && child.signalCode === null) {
+    if (FORWARD_SIGNALS && child.exitCode === null && child.signalCode === null) {
       try {
         child.kill(sig);
       } catch {
@@ -40,6 +46,7 @@ for (const sig of SIGNALS) {
 
 child.on("exit", (code, signal) => {
   if (signal) {
+    for (const sig of SIGNALS) process.removeAllListeners(sig);
     // Re-raise so our parent observes signal-death, not a synthetic exit code.
     process.kill(process.pid, signal);
   } else {

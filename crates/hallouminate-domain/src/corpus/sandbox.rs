@@ -143,7 +143,7 @@ pub fn first_corpus_root(corpus: &CorpusConfig) -> Result<PathBuf, SandboxError>
 /// the corpus root.
 pub fn safe_relative_path(raw: &str) -> Result<PathBuf, SandboxError> {
     let path = Path::new(raw);
-    if path.as_os_str().is_empty() || path.is_absolute() {
+    if path.as_os_str().is_empty() || path.has_root() {
         return Err(SandboxError::new("path must be a non-empty relative path"));
     }
     // NUL bytes in path components can't be passed to syscalls — reject at
@@ -174,7 +174,48 @@ pub fn safe_relative_path(raw: &str) -> Result<PathBuf, SandboxError> {
             "path must contain only normal file components",
         ));
     }
+    #[cfg(windows)]
+    validate_windows_relative_path(raw)?;
     Ok(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn validate_windows_relative_path(raw: &str) -> Result<(), SandboxError> {
+    for component in raw.split(['/', '\\']) {
+        for character in component.chars() {
+            if ('\u{0}'..='\u{1f}').contains(&character) {
+                return Err(SandboxError::new(
+                    "path contains a Windows control character",
+                ));
+            }
+        }
+        if component == "." || component.ends_with(['.', ' ']) {
+            return Err(SandboxError::new(
+                "path must contain only normal file components",
+            ));
+        }
+        if component.contains([':', '<', '>', '"', '|', '?', '*']) {
+            return Err(SandboxError::new(
+                "path contains a Windows reserved character",
+            ));
+        }
+        let stem = component.split('.').next().unwrap_or_default();
+        let stem = stem.trim_end_matches(' ').to_uppercase();
+        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+            return Err(SandboxError::new("path contains a Windows device name"));
+        }
+        for prefix in ["COM", "LPT"] {
+            if let Some(suffix) = stem.strip_prefix(prefix)
+                && ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&suffix)
+            {
+                return Err(SandboxError::new("path contains a Windows device name"));
+            }
+        }
+    }
+    if raw.ends_with('\\') {
+        return Err(SandboxError::new("path must name a file"));
+    }
+    Ok(())
 }
 
 /// The directory include/exclude patterns anchor to for a corpus root. A
@@ -278,7 +319,9 @@ pub fn list_corpus_files(corpus: &CorpusConfig) -> anyhow::Result<Vec<FileEntry>
                 .find_map(|r| absolute.strip_prefix(r).ok())
                 .unwrap_or(absolute.as_path());
             FileEntry {
-                path: relative.to_string_lossy().into_owned(),
+                path: relative
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
                 absolute_path: absolute.to_string_lossy().into_owned(),
             }
         })
@@ -391,7 +434,10 @@ fn insert_into_tree(node: &mut TreeNode, rel: &Path, entry: FileEntry, root_abs:
             } else {
                 format!("{}/{}", node.path, head_str)
             };
-            let child_abs = root_abs.join(&child_rel);
+            let mut child_abs = root_abs.to_path_buf();
+            for part in child_rel.split('/') {
+                child_abs.push(part);
+            }
             node.subdirs.push(TreeNode {
                 path: child_rel,
                 absolute_path: child_abs.to_string_lossy().into_owned(),
@@ -439,7 +485,7 @@ fn sort_tree(node: &mut TreeNode) {
 /// `ErrorData`). `Symlink` and `InvalidPath` are normalized across platforms
 /// by the `classify_*_errno` helpers so a caller sees one stable kind
 /// regardless of whether Linux or macOS raised the underlying errno.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum WriteErrorKind {
     /// File exists and `overwrite=false`.
     Exists,
@@ -774,11 +820,26 @@ pub fn delete_no_follow(root: &Path, relative: &Path) -> Result<(), WriteError> 
 }
 
 fn normal_components(path: &Path) -> Result<Vec<OsString>, WriteError> {
+    #[cfg(windows)]
+    {
+        let Some(path) = path.to_str() else {
+            return Err(invalid_path_error("relative path must be valid Unicode"));
+        };
+        validate_windows_relative_path(path).map_err(|error| {
+            WriteError::new(
+                WriteErrorKind::InvalidPath,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error),
+            )
+        })?;
+    }
     let mut out = Vec::new();
     for component in path.components() {
         match component {
             Component::Normal(name) => out.push(name.to_os_string()),
-            _ => {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
                 return Err(invalid_path_error(
                     "path must contain only normal file components",
                 ));
@@ -936,10 +997,12 @@ fn reject_symlink_leaf(parent: &Dir, name: &OsStr) -> Result<(), WriteError> {
 /// instead of trusting the OS default (`0o666` minus umask), mirroring the
 /// same explicit-mode restore `open_or_create_child_dir` applies to
 /// directories (`0o755`).
+#[cfg(unix)]
 const NEW_FILE_MODE: u32 = 0o644;
 
 #[derive(Clone, Copy)]
 enum ReplaceTarget {
+    #[cfg(unix)]
     Existing(u32),
     Missing,
 }
@@ -959,11 +1022,22 @@ fn write_new_file(parent: &Dir, name: &OsStr, content: &[u8]) -> Result<(), Writ
     }
     let cap_file = parent
         .open_with(name, &opts)
-        .map_err(classify_create_io_error)?;
+        .map_err(|error| classify_new_file_error(parent, name, error))?;
     let mut file = cap_file.into_std();
     write_and_sync(&mut file, content)?;
     drop(file);
     fsync_dir(parent)
+}
+
+/// Classifies a failed `create_new` open. Windows reports an existing
+/// directory as access denied where Unix reports `EEXIST`, so an existing
+/// entry behind `PermissionDenied` maps to `Exists` on both platforms.
+fn classify_new_file_error(parent: &Dir, name: &OsStr, error: std::io::Error) -> WriteError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied && parent.symlink_metadata(name).is_ok()
+    {
+        return WriteError::new(WriteErrorKind::Exists, error);
+    }
+    classify_create_io_error(error)
 }
 
 fn atomic_replace(parent: &Dir, name: &OsStr, content: &[u8]) -> Result<(), WriteError> {
@@ -1068,62 +1142,55 @@ fn write_and_sync_cap(file: &mut cap_std::fs::File, content: &[u8]) -> Result<()
 }
 
 fn fsync_dir(dir: &Dir) -> Result<(), WriteError> {
-    // `cap_std::fs::Dir` has no `sync_all` method, and its underlying
-    // `std::fs::File` is opened with `O_PATH` on Linux (cap-std's dir-open
-    // optimisation for `*at`-only handles). `O_PATH` fds cannot be fsync'd
-    // — `sync_all` on one returns `EBADF`. Re-open `.` through the
-    // capability with `read(true)` to get a regular RDONLY fd; cap-std's
-    // path-resolver special-cases the trailing `.` and re-opens with the
-    // user-supplied options, so the resulting handle supports `sync_all`.
-    // (Confirmed against cap-primitives' `internal_open::follow_with_dot`
-    // branch.) Stays cross-platform — Windows accepts `sync_all` on the
-    // dir handle either way.
-    //
-    // Cost vs pre-migration: two extra syscalls per write (`open(".")` +
-    // drop) on top of the `sync_all`. `atomic_write_no_follow` is the
-    // markdown-write hot path; the overhead has been measured as invisible
-    // here. Revisit only if a future profile flags it.
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        options
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
     let dot = dir
-        .open(".")
-        .map_err(|e| WriteError::new(WriteErrorKind::Io, e))?;
+        .open_with(".", &options)
+        .map_err(|error| WriteError::new(WriteErrorKind::Io, error))?;
     dot.into_std()
         .sync_all()
-        .map_err(|e| WriteError::new(WriteErrorKind::Io, e))
+        .map_err(|error| WriteError::new(WriteErrorKind::Io, error))
 }
 
-// Numeric errno constants used in path-error classification.
-//
-// AC2 of the cap-std migration spec ("`rustix::io::Errno` is also removed")
-// is intentionally partial here, as an explicit reviewed trade-off rather
-// than inherited rustix coupling. The reason: `std::io::ErrorKind` gates
-// `NotADirectory`, `IsADirectory`, `FilesystemLoop`, and `InvalidFilename`
-// behind the unstable `io_error_more` feature on Rust 1.91 (the project's
-// MSRV), so the public `WriteErrorKind` discrimination callers depend on
-// has to come from `raw_os_error()` matches. The three alternatives all
-// have worse trade-offs:
-//
-//   1. Hand-rolled platform-cfg-gated constants — banned by the spec
-//      ("No new `#[cfg(unix)]` / `#[cfg(windows)]` gates inside
-//      `sandbox.rs`").
-//   2. Add `libc` as a direct dep just for the constants — heavyweight
-//      for a four-constant ask.
-//   3. Wait for `io_error_more` to stabilise — open-ended, MSRV-bound.
-//
-// The spec's Risk Register entry on `classify_path_error` already
-// anticipated this gap. `rustix::io::Errno`'s associated constants are
-// stable, cross-platform names that resolve to the right raw errno per
-// target, and rustix is already a workspace dep (kept for
-// `process::kill_process` in tests and `fs::flock` in
-// `src/app/daemon/server.rs`).
-//
-// Linux/macOS: ELOOP=Linux 40 / macOS 62, ENOTDIR=20, EISDIR=21, EINVAL=22.
-// Windows: cap-std maps native errors into the rustix errno namespace via
-// its translation layer; runtime verification is deferred to a later curd
-// per the spec's Verification Plan.
+#[cfg(unix)]
 const ELOOP: i32 = rustix::io::Errno::LOOP.raw_os_error();
+#[cfg(unix)]
 const ENOTDIR: i32 = rustix::io::Errno::NOTDIR.raw_os_error();
+#[cfg(unix)]
 const EISDIR: i32 = rustix::io::Errno::ISDIR.raw_os_error();
+#[cfg(unix)]
 const EINVAL: i32 = rustix::io::Errno::INVAL.raw_os_error();
+
+// Windows has no errno values. These POSIX-named constants hold the Win32
+// codes that cap-primitives maps to the same categories; see
+// cap-primitives `src/windows/fs/errors.rs`.
+#[cfg(windows)]
+const ELOOP: i32 = windows_sys::Win32::Foundation::ERROR_TOO_MANY_LINKS as i32;
+#[cfg(windows)]
+const ENOTDIR: i32 = windows_sys::Win32::Foundation::ERROR_DIRECTORY as i32;
+#[cfg(windows)]
+const EISDIR: i32 = windows_sys::Win32::Foundation::ERROR_DIRECTORY_NOT_SUPPORTED as i32;
+#[cfg(windows)]
+const EINVAL: i32 = windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32;
+
+fn is_symlink_error(raw: i32) -> bool {
+    #[cfg(windows)]
+    if raw == windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32
+        || raw == windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK as i32
+    {
+        return true;
+    }
+    raw == ELOOP
+}
 
 /// Classify an error from a non-create path operation (open_dir, open,
 /// symlink_metadata on an intermediate component). Preserves the historical
@@ -1131,7 +1198,7 @@ const EINVAL: i32 = rustix::io::Errno::INVAL.raw_os_error();
 /// depend on.
 fn classify_path_io_error(err: std::io::Error) -> WriteError {
     if let Some(raw) = err.raw_os_error() {
-        if raw == ELOOP {
+        if is_symlink_error(raw) {
             return WriteError::new(WriteErrorKind::Symlink, err);
         }
         if raw == ENOTDIR || raw == EINVAL {
@@ -1156,7 +1223,7 @@ fn classify_path_io_error(err: std::io::Error) -> WriteError {
 /// `EISDIR → InvalidPath` mapping the old `Errno::ISDIR` branch had.
 fn classify_create_io_error(err: std::io::Error) -> WriteError {
     if let Some(raw) = err.raw_os_error() {
-        if raw == ELOOP {
+        if is_symlink_error(raw) {
             return WriteError::new(WriteErrorKind::Symlink, err);
         }
         if raw == ENOTDIR || raw == EISDIR || raw == EINVAL {
@@ -1174,8 +1241,8 @@ fn classify_create_io_error(err: std::io::Error) -> WriteError {
 
 fn symlink_io_error() -> std::io::Error {
     // Construct a synthetic ELOOP-bearing error so callers that inspect
-    // `WriteError.source.raw_os_error()` see the same value the rustix-era
-    // code returned via `Errno::LOOP.into()`.
+    // `WriteError.source.raw_os_error()` see the same value on every
+    // platform: `Errno::LOOP` on Unix, `ERROR_TOO_MANY_LINKS` on Windows.
     std::io::Error::from_raw_os_error(ELOOP)
 }
 
@@ -1197,6 +1264,97 @@ mod tests {
     //! immediately legible.
 
     use super::*;
+
+    fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            let target = target.as_ref();
+            if target.is_dir() {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_reject_device_names_streams_and_aliases() {
+        for path in [
+            "NUL.md",
+            "dir/con",
+            "COM1.txt",
+            "lpt².md",
+            "CON .md",
+            "CONIN$",
+            "file.md:secret",
+            "dir/file.",
+            "dir/file ",
+            "dir\\.\\file.md",
+            "dir\\file\\",
+            "C:relative.md",
+            "C:\\absolute.md",
+            "\\\\server\\share\\file.md",
+            "dir/file\u{1}.md",
+        ] {
+            assert!(safe_relative_path(path).is_err(), "accepted {path:?}");
+        }
+        for path in [
+            "notes.md",
+            "dir\\file.md",
+            "dir/file.md",
+            "COM10.md",
+            "unicode/日本語.md",
+            "dir/file\u{7f}.md",
+        ] {
+            assert!(safe_relative_path(path).is_ok(), "rejected {path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_errors_preserve_sandbox_error_categories() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, ERROR_DIRECTORY_NOT_SUPPORTED,
+            ERROR_INVALID_NAME, ERROR_STOPPED_ON_SYMLINK, ERROR_TOO_MANY_LINKS,
+        };
+        for code in [
+            ERROR_TOO_MANY_LINKS,
+            ERROR_CANT_RESOLVE_FILENAME,
+            ERROR_STOPPED_ON_SYMLINK,
+        ] {
+            let error = classify_path_io_error(std::io::Error::from_raw_os_error(code as i32));
+            assert_eq!(error.kind, WriteErrorKind::Symlink);
+        }
+        for code in [
+            ERROR_DIRECTORY,
+            ERROR_DIRECTORY_NOT_SUPPORTED,
+            ERROR_INVALID_NAME,
+        ] {
+            let error = classify_create_io_error(std::io::Error::from_raw_os_error(code as i32));
+            assert_eq!(error.kind, WriteErrorKind::InvalidPath);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_no_follow_open_of_symlink_is_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("real.md"), "# Real").unwrap();
+        symlink(tmp.path().join("real.md"), tmp.path().join("link.md")).unwrap();
+        let Err(error) = open_existing_file_no_follow(tmp.path(), Path::new("link.md")) else {
+            panic!("open followed a symlink");
+        };
+        assert_eq!(error.kind, WriteErrorKind::Symlink);
+        let Err(error) = read_no_follow(tmp.path(), Path::new("link.md")) else {
+            panic!("read followed a symlink");
+        };
+        assert_eq!(error.kind, WriteErrorKind::Symlink);
+    }
 
     fn cfg(name: &str, paths: Vec<&str>) -> CorpusConfig {
         CorpusConfig {
@@ -1412,7 +1570,7 @@ mod tests {
         let real_root = tmp.path().join("real-root");
         std::fs::create_dir(&real_root).unwrap();
         let root = tmp.path().join("root-link");
-        std::os::unix::fs::symlink(&real_root, &root).unwrap();
+        symlink(&real_root, &root).unwrap();
 
         let corpus = cfg("docs", vec![root.to_str().unwrap()]);
         let dest = root.join("new-page.md");
@@ -1428,7 +1586,7 @@ mod tests {
         let real_parent = tmp.path().join("real-parent");
         std::fs::create_dir(&real_parent).unwrap();
         let parent_link = tmp.path().join("parent-link");
-        std::os::unix::fs::symlink(&real_parent, &parent_link).unwrap();
+        symlink(&real_parent, &parent_link).unwrap();
 
         let root = parent_link.join("missing").join("root");
         let corpus = cfg("docs", vec![root.to_str().unwrap()]);
@@ -1475,7 +1633,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
 
         let err = atomic_write_no_follow(&root, Path::new("escape/pwned.md"), b"x", false)
             .expect_err("symlinked intermediate dir must bounce");
@@ -1489,6 +1647,43 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn no_follow_helpers_reject_directory_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), b"shh\n").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(root.join("escape"))
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let err = atomic_write_no_follow(&root, Path::new("escape/pwned.md"), b"x", false)
+            .expect_err("junction write must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let err = read_no_follow(&root, Path::new("escape/secret.md"))
+            .expect_err("junction read must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let err = delete_no_follow(&root, Path::new("escape/secret.md"))
+            .expect_err("junction delete must bounce");
+        assert_eq!(err.kind, WriteErrorKind::Symlink, "{err:?}");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&outside).unwrap() {
+            names.push(entry.unwrap().file_name());
+        }
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("secret.md")],
+            "no helper may punch through the junction"
+        );
+    }
+
     #[test]
     fn atomic_write_no_follow_rejects_final_component_symlink() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1496,7 +1691,7 @@ mod tests {
         let outside = tmp.path().parent().unwrap().join("outside-leaf");
         let _ = std::fs::remove_file(&outside);
         std::fs::write(&outside, b"original").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link.md")).unwrap();
+        symlink(&outside, root.join("link.md")).unwrap();
 
         let err = atomic_write_no_follow(root, Path::new("link.md"), b"new", true)
             .expect_err("final symlink must bounce");
@@ -1514,7 +1709,7 @@ mod tests {
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         let root = tmp.path().join("root");
-        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        symlink(&outside, &root).unwrap();
 
         let err = atomic_write_no_follow(&root, Path::new("pwned.md"), b"x", false)
             .expect_err("symlinked corpus root must bounce");
@@ -1525,6 +1720,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_no_follow_overwrite_preserves_destination_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1554,6 +1750,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_no_follow_new_file_gets_configured_safe_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1624,13 +1821,12 @@ mod tests {
         // not `Io` — so the public `WriteErrorKind` contract matches the
         // pre-migration `cstring()`-based rejection.
         use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         // A filename literally containing a NUL byte. Bypasses
         // `safe_relative_path`'s string-level check by constructing
         // straight from raw bytes.
-        let nul_name = OsString::from_vec(b"bad\0name.md".to_vec());
+        let nul_name = OsString::from("bad\0name.md");
         let rel = PathBuf::from(nul_name);
         let err = atomic_write_no_follow(root, &rel, b"x", false)
             .expect_err("NUL in component must fail");
@@ -1689,7 +1885,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let target = root.join("real.md");
         std::fs::write(&target, b"target\n").unwrap();
-        std::os::unix::fs::symlink(&target, root.join("link.md")).unwrap();
+        symlink(&target, root.join("link.md")).unwrap();
         let err =
             read_no_follow(&root, Path::new("link.md")).expect_err("symlinked leaf must bounce");
         assert!(matches!(err.kind, WriteErrorKind::Symlink), "{err:?}");
@@ -1708,7 +1904,7 @@ mod tests {
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("secret.md"), b"shh\n").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
         let err = read_no_follow(&root, Path::new("escape/secret.md"))
             .expect_err("intermediate symlink must bounce");
         assert!(matches!(err.kind, WriteErrorKind::Symlink), "{err:?}");
@@ -1752,7 +1948,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("secret.md"), b"shh\n").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("docs")).unwrap();
+        symlink(&outside, root.join("docs")).unwrap();
         let err = open_existing_file_no_follow(&root, Path::new("docs/secret.md"))
             .expect_err("swapped parent must bounce");
         assert!(matches!(err.kind, WriteErrorKind::Symlink), "{err:?}");
@@ -1767,6 +1963,7 @@ mod tests {
         assert!(!tmp.path().join("missing").exists(), "parent was created");
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_existing_file_no_follow_rejects_a_fifo_leaf_without_blocking() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1870,7 +2067,7 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let outside = tmp.path().join("outside.md");
         std::fs::write(&outside, b"secret\n").unwrap();
-        std::os::unix::fs::symlink(&outside, first.join("link.md")).unwrap();
+        symlink(&outside, first.join("link.md")).unwrap();
         std::fs::write(second.join("link.md"), b"real\n").unwrap();
         let corpus = cfg(
             "docs",
@@ -1934,7 +2131,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let target = tmp.path().join("target.md");
         std::fs::write(&target, b"keep me\n").unwrap();
-        std::os::unix::fs::symlink(&target, root.join("link.md")).unwrap();
+        symlink(&target, root.join("link.md")).unwrap();
         let err =
             delete_no_follow(&root, Path::new("link.md")).expect_err("symlinked leaf must bounce");
         assert!(matches!(err.kind, WriteErrorKind::Symlink), "{err:?}");
@@ -1955,7 +2152,7 @@ mod tests {
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("victim.md"), b"keep\n").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
         let err = delete_no_follow(&root, Path::new("escape/victim.md"))
             .expect_err("intermediate symlink must bounce");
         assert!(matches!(err.kind, WriteErrorKind::Symlink), "{err:?}");
@@ -1979,6 +2176,32 @@ mod tests {
         assert!(matches!(err.kind, WriteErrorKind::InvalidPath), "{err:?}");
     }
 
+    #[test]
+    fn atomic_write_no_follow_over_existing_directory_reports_unix_kinds() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("notes.md")).unwrap();
+        let Err(error) = atomic_write_no_follow(tmp.path(), Path::new("notes.md"), b"x", false)
+        else {
+            panic!("create_new over a directory succeeded");
+        };
+        match error.kind {
+            WriteErrorKind::Exists => {}
+            WriteErrorKind::Symlink | WriteErrorKind::InvalidPath | WriteErrorKind::Io => {
+                panic!("overwrite=false: {error:?}")
+            }
+        }
+        let Err(error) = atomic_write_no_follow(tmp.path(), Path::new("notes.md"), b"x", true)
+        else {
+            panic!("replace over a directory succeeded");
+        };
+        match error.kind {
+            WriteErrorKind::InvalidPath => {}
+            WriteErrorKind::Exists | WriteErrorKind::Symlink | WriteErrorKind::Io => {
+                panic!("overwrite=true: {error:?}")
+            }
+        }
+        assert!(tmp.path().join("notes.md").is_dir());
+    }
     #[test]
     fn atomic_write_no_follow_rejects_regular_file_as_intermediate_dir_component() {
         // If a normal file sits where the writer expects a directory,
@@ -2389,6 +2612,32 @@ mod tests {
         assert_eq!(adapters.subdirs.len(), 1);
         assert_eq!(adapters.subdirs[0].path, "adapters/nested");
         assert_eq!(adapters.subdirs[0].files[0].path, "adapters/nested/deep.md");
+    }
+
+    #[test]
+    fn build_corpus_tree_joins_nested_absolute_paths_by_component() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(root.join("a").join("b").join("file.md"), "# File").unwrap();
+        let corpus = CorpusConfig {
+            name: "nested".into(),
+            paths: vec![root.to_string_lossy().into_owned()],
+            globs: vec!["**/*.md".into()],
+            exclude: vec![],
+            global: false,
+        };
+        let tree = build_corpus_tree(&corpus).unwrap();
+        let canonical_root = std::fs::canonicalize(root).unwrap();
+        let nested = &tree.subdirs[0].subdirs[0];
+        assert_eq!(nested.path, "a/b");
+        let expected = canonical_root.join("a").join("b");
+        assert_eq!(PathBuf::from(&nested.absolute_path), expected);
+        assert!(
+            Path::new(&nested.absolute_path).is_dir(),
+            "nested absolute_path must exist: {}",
+            nested.absolute_path
+        );
     }
 
     #[test]

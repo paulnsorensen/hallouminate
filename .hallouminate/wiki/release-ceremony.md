@@ -55,4 +55,12 @@ release.yml must set `HALLOUMINATE_RELEASE_CHANNEL=stable`, and nightly.yml must
   - Use `RUSTFLAGS`, not `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS`. dist sets `RUSTFLAGS` from the environment, and that overrides the target-specific variable.
   - nightly.yml does not need this, because the `release` profile has no LTO. A green nightly therefore does not prove that the dist build links.
 
+## The changelog entry comes with each PR, not at release time
+
+A release needs a filled `## [Unreleased]` section in `CHANGELOG.md`. On 2026-12-07 the release after v0.13.0 blocked: 32 commits had landed, including the breaking #881, and `[Unreleased]` was empty. PR #911 backfilled it.
+
+PR #910 added the rule to AGENTS.md and the `changelog` workflow (`.github/workflows/changelog.yml`, `scripts/check_changelog.py`). A PR whose title type is `feat`, `fix`, or `perf`, or has a breaking `!`, must add a new bullet under `## [Unreleased]`. A bullet under a released version does not count. Bot PRs skip the check, because the release condenses dependency bumps. The `no-changelog` label skips it for a change with no user-facing effect. `changelog` is a required check in the "main: PR + CI" ruleset.
+
+Gotcha: a PR that was open before #910 merged has no `changelog` run, so the required check blocks it. Push to it, edit its title, or run `gh pr update-branch <n>` to start a run.
+
 Related: [[daemon-and-cli]], [[worktree-dev-gotchas]]

@@ -5,17 +5,27 @@
 # version stay with a human. A new push to the PR checks the policy again and
 # disables auto-merge when the bump no longer fits it.
 #
-# pull_request_target runs this file from main, not from the PR. A Dependabot
-# PR that bumps dependabot/fetch-metadata thus cannot run the new action with
-# the write token before a human reviews it. The job never checks out or runs
-# PR code.
+# The trigger is pull_request, not pull_request_target. Since 2026-12-02
+# GitHub blocks pull_request_target on public repositories unless an Actions
+# policy allows it, and every run of this workflow failed at startup. GitHub
+# gives a Dependabot pull_request run a read-only GITHUB_TOKEN, and the
+# permissions block below raises it for this job.
+#
+# A pull_request run loads this file from the event's merge commit
+# (github.sha), so a Dependabot bump of dependabot/fetch-metadata would run
+# the new action with the write token before a human reviews it. The guard
+# job stops that. It holds only a read token and runs no action. It compares
+# this file at github.sha with this file at the PR base. Only when the two
+# match does the arm job, the only job with an action, start. A JavaScript
+# action's pre script runs at job start whatever the step's if says, so the
+# guard must be a separate job, not a step. No job checks out or runs PR code.
 #
 # A merge that auto-merge does with GITHUB_TOKEN does not start push
 # workflows on the base branch. The next human merge starts them.
 name: dependabot auto-merge
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout; reads PR metadata only
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
 
@@ -26,12 +36,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  arm:
-    name: arm auto-merge
+  guard:
+    name: check this workflow is the reviewed one
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # read this file at two commits
+    outputs:
+      safe: ${{ steps.compare.outputs.safe }}
+    steps:
+      - id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FILE: .github/workflows/dependabot-automerge.yml
+        # A failed lookup ends the step before it writes safe, so the arm job does not start.
+        run: |
+          set -euo pipefail
+          blob() { gh api "repos/$REPO/contents/$FILE?ref=$1" --jq .sha; }
+          run_blob=$(blob "$RUN_SHA")
+          base_blob=$(blob "$BASE_SHA")
+          if [[ -n $run_blob && $run_blob == "$base_blob" ]]; then
+            echo "safe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The PR changes $FILE ($base_blob -> $run_blob); a human must review it."
+            echo "safe=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  arm:
+    name: arm auto-merge
+    needs: guard
+    if: needs.guard.outputs.safe == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write # auto-merge squashes the PR into the base branch
@@ -82,6 +123,32 @@ jobs:
       - name: Disable auto-merge
         # always(): a failed metadata or policy step must also turn auto-merge off.
         if: always() && steps.policy.outputs.arm != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |-
+          armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [[ $armed == true ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+
+  disarm:
+    name: keep auto-merge off
+    needs: guard
+    # always(): a failed guard must also turn auto-merge off. This job runs no action.
+    if: >-
+      always()
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main'
+      && needs.guard.outputs.safe != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # gh pr merge --disable-auto
+      pull-requests: write # turn auto-merge off on the PR
+    steps:
+      - name: Disable auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}

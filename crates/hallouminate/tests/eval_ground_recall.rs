@@ -1649,10 +1649,10 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "source-title probe miss is a warning",
         "findability-measure",
         "findability-measure · — · <rank-1 count>/<page count>",
-        "Keep the writes of other claims",
+        "Keep independent claims.",
         "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
         "The check passes when exactly one",
-        "match: \"phrase\"",
+        "Search ranking and phrase-hit counts cannot",
     ] {
         assert!(
             skill.contains(required),
@@ -1667,6 +1667,84 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         assert!(
             !skill.contains(retired),
             "wiki-ingest keeps retired policy: {retired}"
+        );
+    }
+}
+
+#[test]
+fn wiki_ingest_helper_failure_requires_complete_source_identity() {
+    let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
+    let skill = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let fallback = skill
+        .split_once("On any other failure, including a launcher failure")
+        .expect("wiki-ingest needs a non-argument helper failure path")
+        .1;
+    let fallback = fallback
+        .split_once("The source page keeps")
+        .expect("wiki-ingest needs a bounded source-identity section")
+        .0;
+
+    for required in [
+        "list_tree { corpus, cwd }",
+        "recursively enumerate every `sources/` Markdown page",
+        "ignore generated `index.md`",
+        "read_markdown { corpus, path, cwd }",
+        "`Canonical source:` line",
+        "outside code fences",
+        "same URL normalization",
+        "zero owners",
+        "one owner",
+        "multiple owners",
+        "listing, any read, or identity is inconclusive",
+        "slug is not found",
+    ] {
+        assert!(
+            fallback.contains(required),
+            "wiki-ingest fallback lacks: {required}"
+        );
+    }
+    assert!(!fallback.contains("ground { query: \"<canonical-url>\""));
+}
+
+#[test]
+fn wiki_ingest_identity_rollback_closes_source_dependencies_before_mutation() {
+    let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
+    let skill = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let post_write = skill
+        .split_once("Before journaling, verify the complete topic-and-source write set")
+        .expect("wiki-ingest needs post-write source verification")
+        .1
+        .split_once("2. Run the unchanged frozen probes")
+        .expect("wiki-ingest needs a bounded source verification step")
+        .0;
+    assert!(post_write.contains("The check passes when exactly one"));
+    assert!(post_write.contains("actual source-page path just written"));
+    assert!(post_write.contains("incomplete listing"));
+
+    let rollback = post_write
+        .split_once("When the check fails, compute the rollback set")
+        .expect("wiki-ingest needs an identity rollback rule")
+        .1
+        .split_once("Return `blocked` for each claim in the set")
+        .expect("wiki-ingest needs a bounded rollback rule")
+        .0;
+
+    for required in [
+        "before restoring or deleting any page",
+        "all claims that wrote an affected page",
+        "additional source page",
+        "dependents of that source page",
+        "dangling link",
+        "Repeat until no claim joins",
+        "oldest preimage",
+        "A, B, and C",
+        "keep D",
+    ] {
+        assert!(
+            rollback.contains(required),
+            "wiki-ingest rollback lacks: {required}"
         );
     }
 }
@@ -1825,6 +1903,7 @@ fn response_with_warning(code: &str, message: &str) -> GroundResponse {
         took_ms: 0,
         stats: Default::default(),
         docs: BTreeMap::new(),
+        files: Vec::new(),
         code: BTreeMap::new(),
         warnings: vec![Warning {
             code: code.into(),
@@ -2055,12 +2134,17 @@ fn exec_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn stub_binary(dir: &Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
+    #[cfg(windows)]
+    let path = path.with_extension("cmd");
     fs::write(&path, script).expect("write stub script");
-    let mut perms = fs::metadata(&path).expect("stat stub script").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).expect("chmod stub script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).expect("stat stub script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod stub script");
+    }
     path
 }
 
@@ -2099,7 +2183,11 @@ fn ripgrep_version_fails_loud_on_nonzero_exit() {
     let script = stub_binary(
         dir.path(),
         "broken-rg",
-        "#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n",
+        if cfg!(windows) {
+            "@echo off\r\necho error while loading shared libraries 1>&2\r\nexit /b 127\r\n"
+        } else {
+            "#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n"
+        },
     );
     let error = ripgrep_version_from_binary(script.to_str().expect("utf8 path"))
         .expect_err("a non-zero exit must fail loud, not silently degrade");
@@ -2119,7 +2207,15 @@ fn ripgrep_version_fails_loud_on_empty_output() {
     // stand in for a silent binary here; a throwaway script that ignores
     // its arguments and exits clean can.
     let dir = tempfile::tempdir().expect("tempdir");
-    let script = stub_binary(dir.path(), "silent-ok", "#!/bin/sh\nexit 0\n");
+    let script = stub_binary(
+        dir.path(),
+        "silent-ok",
+        if cfg!(windows) {
+            "@echo off\r\nexit /b 0\r\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        },
+    );
     let error = ripgrep_version_from_binary(script.to_str().expect("utf8 path"))
         .expect_err("empty output must fail loud, not record a placeholder");
     let message = format!("{error:#}");

@@ -22,8 +22,11 @@ inherit_global_corpora = true
 # # repo:tern:code is reserved for a future code-aware indexing slice.
 
 [search]
-top_files_default       = 10
-chunks_per_file_default = 3
+# Files returned per query and chunks shown per file. Leave these keys
+# commented, so a later change to the built-in defaults reaches this config.
+# Uncomment a key only to override its default.
+# top_files_default       = 5
+# chunks_per_file_default = 2
 # Candidate pool retrieved per signal before fusion. Raise it on a large
 # corpus, where a fixed 50 covers a vanishing fraction of the chunks.
 limit_default           = 50

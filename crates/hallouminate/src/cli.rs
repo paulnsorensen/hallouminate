@@ -67,6 +67,8 @@ pub enum OutputArg {
     Hits,
     /// Matched chunk and page counts per file, with no snippets.
     Counts,
+    /// One line per matched file in rank order, with no snippets.
+    Paths,
 }
 
 #[derive(Debug, Parser)]
@@ -314,6 +316,7 @@ impl From<GroundCli> for GroundArgs {
         let output = match cli.output {
             OutputArg::Hits => GroundOutput::Hits,
             OutputArg::Counts => GroundOutput::Counts,
+            OutputArg::Paths => GroundOutput::Paths,
         };
         Self {
             query: cli.query,
@@ -691,6 +694,21 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn parses_ground_paths_output() {
+        let cli = Cli::try_parse_from(["hallouminate", "ground", "tokio", "--output", "paths"])
+            .expect("parse ground with paths output");
+        let Command::Ground(args) = cli.command else {
+            panic!("wrong variant");
+        };
+        assert_eq!(args.output, OutputArg::Paths);
+        let mapped = GroundArgs::from(args);
+        assert_eq!(
+            mapped.output,
+            hallouminate_domain::ground::GroundOutput::Paths
+        );
     }
 
     #[test]

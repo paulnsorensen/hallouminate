@@ -75,15 +75,23 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
 - Treat a search hit on the exact source title as a page to read, never as a reuse. A title
   match alone never reuses a page, because two sources can share a title such as "Pricing".
 - Exit 2 means a bad argument. Fix the call. On any other failure, including a launcher failure
-  (see Layer 1), report the error. Then use the fallback check:
-  - For a URL, run this phrase search. The `counts` output has no file cap:
-    `ground { query: "<canonical-url>", match: "phrase", output: "counts", corpus, cwd }`.
-    Read the `Canonical source:` line of each hit under `sources/`.
-    Reuse a page only when that line carries the URL.
-    A `counts-truncated` warning makes the check inconclusive. Return `blocked` for the claim.
-  - For a slug, run `read_markdown { corpus, path: "sources/<slug>.md", cwd }`. Compare its
-    `Canonical source:` line with the source.
-  - Never reuse a page on a title match alone.
+  (see Layer 1), report the error. Then use this complete fallback check before any create or reuse:
+  - For a URL, run `list_tree { corpus, cwd }` and recursively enumerate every `sources/` Markdown page
+    in the corpus, including nested directories; ignore generated `index.md` files. Use
+    `read_markdown { corpus, path, cwd }` for every enumerated page. Read the first `Canonical source:`
+    line outside code fences, not a URL elsewhere or a title match. Apply the same URL normalization
+    as `source-key`: lowercase scheme and host, remove the fragment and one trailing path slash,
+    preserve userinfo, port, path and query case, and keep `http` distinct from `https`.
+    Count normalized matches: zero owners means `missing` and permits creation; one owner means
+    `unique` and permits reuse of that exact path; multiple owners means `clash`, so list every
+    owner and return `blocked`. If the listing, any read, or identity is inconclusive, return
+    `blocked` without creating or reusing a page. Search ranking and phrase-hit counts cannot
+    establish that no owner exists.
+  - For a slug, run `read_markdown { corpus, path: "sources/<slug>.md", cwd }`. Only an explicit
+    not-found result means the slug is not found and permits creation. Any other error is
+    inconclusive and blocks the claim. On success, reuse only when its `Canonical source:` line
+    names the same source; otherwise choose a different slug and repeat the check.
+  - Never reuse a page on a phrase or title match alone.
 
 The source page keeps this indexed retrieval spine in normal body text, with
 source-appropriate evidence sections after it:
@@ -273,16 +281,20 @@ Before journaling, verify the complete topic-and-source write set with the froze
    page in the write set that has a canonical URL. Run `source-key --url` again. A slug source
    needs no second check, because the pre-write lookup settled its identity.
    - The check passes when the result is `unique` and lists the page just written.
-   - When the command fails with an exit other than 2, report the error. Then run the fallback
-     check from "Source pages and frozen retrieval probes".
-     The check passes when exactly one `sources/` page carries the URL on its canonical line.
-     That page must be the page just written.
-   - When the check fails, find the rollback set. Start with the claims that wrote the source
-     page or link to it. Add each claim that wrote a page that the set restores or deletes.
-     Repeat until no claim joins the set.
-   - Restore each page that the set overwrote from its preimage. Use the oldest preimage when
-     several claims in the set overwrote one page. Delete each new page that the set created.
-     Keep the writes of other claims.
+   - When the command fails with an exit other than 2, report the error. Then run the complete
+     fallback check from "Source pages and frozen retrieval probes". The check passes when exactly one
+     normalized URL owner exists at the actual source-page path just written. Zero or multiple
+     owners, an incomplete listing, an unreadable page, or inconclusive identity fails the check.
+   - When the check fails, compute the rollback set to a fixed point
+     before restoring or deleting any page. Start with claims that wrote or link to the failed
+     source page. Add all claims that wrote an affected page. Inspect each additional source page
+     that those claims created or overwrote. If deleting that source page, or restoring it without
+     the cited source identity, would leave a dangling link,
+     add this ingest's dependents of that source page.
+     Repeat until no claim joins the set; newly added claims can affect more pages and sources.
+   - For example, if A fails, B writes A's topic and creates source S2, C only cites S2, and D
+     writes an unrelated page, roll back A, B, and C; keep D. Restore every overwritten page in
+     the set from its oldest preimage and delete every new page in the set. Keep independent claims.
    - Return `blocked` for each claim in the set. Append no row for its rolled-back writes. The
      source then gets no completion row, so the next run resumes it as `partial`.
 2. Run the unchanged frozen probes of the claims that step 1 kept. Exact topic-identity probes

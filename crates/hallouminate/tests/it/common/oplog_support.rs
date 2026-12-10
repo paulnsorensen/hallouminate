@@ -140,7 +140,7 @@ pub async fn unreachable_ground_row() -> OperationRecord {
 pub async fn dropped_connection_row() -> OperationRecord {
     let tmp = tempfile::tempdir().expect("tempdir");
     let socket = tmp.path().join("dropping.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+    let listener = hallouminate_daemon::transport::LocalListener::bind(&socket).expect("bind");
     let server = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {

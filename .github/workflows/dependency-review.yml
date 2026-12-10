@@ -8,6 +8,12 @@ on:
   pull_request:
     branches: [main]
 
+# Required check `review`: never path-filter this workflow, or a PR waits on
+# a check that never reports. A new push cancels the older run of the PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

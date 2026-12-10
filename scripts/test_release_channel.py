@@ -1,6 +1,7 @@
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -23,6 +24,38 @@ def guard_script() -> str:
     )
     script = "\n".join(line[10:] for line in lines[run:end])
     return script
+
+
+PWSH_STEP = "      - name: Smoke-test the Windows release archive and guard its channel"
+BASH_STEP = "      - name: Guard release channel"
+WINDOWS_ZIP = "target/distrib/hallouminate-x86_64-pc-windows-msvc.zip"
+
+
+def step_lines(header: str) -> list[str]:
+    lines = WORKFLOW.read_text().splitlines()
+    start = lines.index(header)
+    end = next(
+        index for index in range(start + 1, len(lines))
+        if lines[index].startswith("      - ")
+    )
+    return lines[start:end]
+
+
+def pwsh_run_lines() -> list[str]:
+    lines = step_lines(PWSH_STEP)
+    run = lines.index("        run: |") + 1
+    return [line.strip() for line in lines[run:]]
+
+
+def pwsh_channel_pattern() -> re.Pattern[str]:
+    matches = [
+        found.group(1)
+        for line in pwsh_run_lines()
+        for found in [re.fullmatch(r"if \(\$version -notmatch '(.*)'\) \{", line)]
+        if found
+    ]
+    assert len(matches) == 1, matches
+    return re.compile(matches[0], re.IGNORECASE)
 
 
 def archive(
@@ -116,6 +149,57 @@ class ReleaseChannelGuardTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(calls, [])
                 self.assertIn("expected one hallouminate binary", result.stderr)
+
+
+class WindowsSmokeStepTests(unittest.TestCase):
+    def test_runs_only_on_windows_and_bash_guard_skips_windows(self) -> None:
+        pwsh = step_lines(PWSH_STEP)
+        bash = step_lines(BASH_STEP)
+        self.assertIn("        if: runner.os == 'Windows'", pwsh)
+        self.assertIn("        shell: pwsh", pwsh)
+        self.assertIn("        if: runner.os != 'Windows'", bash)
+
+    def test_expands_the_windows_zip_into_a_scratch_directory(self) -> None:
+        run = pwsh_run_lines()
+        self.assertIn(
+            f"Expand-Archive -LiteralPath {WINDOWS_ZIP} -DestinationPath $destination -Force",
+            run,
+        )
+        self.assertIn("$destination = Join-Path $env:RUNNER_TEMP 'hallouminate-release-smoke'", run)
+
+    def test_runs_the_binary_at_the_flat_zip_root_and_checks_its_exit(self) -> None:
+        run = pwsh_run_lines()
+        self.assertIn(
+            "$version = & (Join-Path $destination 'hallouminate.exe') --version", run
+        )
+        self.assertIn(
+            "if ($LASTEXITCODE -ne 0) { throw 'hallouminate.exe --version failed' }", run
+        )
+        self.assertLess(
+            run.index("if ($LASTEXITCODE -ne 0) { throw 'hallouminate.exe --version failed' }"),
+            next(index for index, line in enumerate(run) if "-notmatch" in line),
+        )
+
+    def test_channel_pattern_accepts_only_the_stable_channel(self) -> None:
+        pattern = pwsh_channel_pattern()
+        self.assertIsNotNone(pattern.search("hallouminate 1.0.0 (stable)"))
+        for version in (
+            "hallouminate 1.0.0 (dev)",
+            "hallouminate 1.0.0 (unstable)",
+            "hallouminate 1.0.0 (stable) extra",
+            "hallouminate 1.0.0",
+        ):
+            with self.subTest(version=version):
+                self.assertIsNone(pattern.search(version))
+
+    def test_a_channel_mismatch_throws(self) -> None:
+        run = pwsh_run_lines()
+        guard = next(index for index, line in enumerate(run) if "-notmatch" in line)
+        self.assertEqual(
+            run[guard + 1],
+            "throw \"release binary reports '$version', expected the stable channel\"",
+        )
+        self.assertEqual(run[guard + 2], "}")
 
 
 if __name__ == "__main__":

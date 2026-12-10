@@ -102,6 +102,38 @@ class SourceKeyTest(CliCase):
         self.assertIsNone(pages["sources/fenced.md"]["canonical_url"])
         self.assertEqual(pages["sources/fenced.md"]["h1"], "Fenced")
 
+    def test_canonical_line_requires_matching_fence_close(self) -> None:
+        for name, interruption in (
+            ("shorter", "```"),
+            ("other-character", "~~~~"),
+            ("trailing-text", "```` not a close"),
+        ):
+            with self.subTest(name=name):
+                self.page(
+                    f"{name}.md",
+                    "# Fenced\n\n````markdown\n"
+                    f"{interruption}\nCanonical source: https://fake.example/{name}\n"
+                    "````\nCanonical source: https://real.example/source\n",
+                )
+                self.assertEqual(self.key("--url", f"https://fake.example/{name}")["status"], "missing")
+                self.assertEqual(self.key("--slug", name)["pages"][0]["canonical_url"], "https://real.example/source")
+
+    def test_nested_parentheses_in_markdown_url_keep_canonical_identity(self) -> None:
+        url = "https://example.com/a_(b_(c))"
+        self.page("nested.md", source_page("Nested", f"Canonical source: [Docs]({url})"))
+        self.assertEqual(
+            self.key("--url", url),
+            {"status": "unique", "pages": [{"path": "sources/nested.md", "h1": "Nested", "canonical_url": url}]},
+        )
+
+    def test_angle_url_keeps_terminal_exclamation_mark(self) -> None:
+        url = "https://example.com/path!"
+        self.page("angle.md", source_page("Angle", f"Canonical source: <{url}>"))
+        self.assertEqual(
+            self.key("--url", url),
+            {"status": "unique", "pages": [{"path": "sources/angle.md", "h1": "Angle", "canonical_url": url}]},
+        )
+
     def test_slug_lookup_reads_files_only(self) -> None:
         self.page("pricing.md", source_page("Pricing", "Canonical source: local notes"))
         self.assertEqual(
@@ -285,11 +317,48 @@ class SourceKeyEdgeTest(CliCase):
         (self.sources / "dangling.md").symlink_to(self.root / "nowhere.md")
         self.assertEqual([p["path"] for p in self.key()["pages"]], ["sources/real.md"])
 
-    def test_symlinked_page_is_listed_under_its_link_name(self) -> None:
+    def test_external_page_link_fails_all_lookup_modes(self) -> None:
         target = self.root / "outside.md"
         target.write_text(source_page("Out", "Canonical source: https://o.example/z"), encoding="utf-8")
-        (self.sources / "link.md").symlink_to(target)
-        self.assertEqual([p["path"] for p in self.key("--url", "https://o.example/z")["pages"]], ["sources/link.md"])
+        try:
+            (self.sources / "link.md").symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        for args in ((), ("--url", "https://o.example/z"), ("--slug", "link")):
+            with self.subTest(args=args):
+                result = cli("source-key", str(self.sources), *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"outside sources directory", result.stderr)
+
+    def test_external_directory_link_fails_without_incomplete_match(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "linked.md").write_text(source_page("Out", "Canonical source: https://o.example/z"), encoding="utf-8")
+        try:
+            (self.sources / "linked").symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        for args in ((), ("--url", "https://o.example/z")):
+            with self.subTest(args=args):
+                result = cli("source-key", str(self.sources), *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    def test_symlinked_sources_root_fails_all_lookup_modes(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "linked.md").write_text(source_page("Out", "Canonical source: https://o.example/z"), encoding="utf-8")
+        linked_root = self.root / "linked-sources"
+        try:
+            linked_root.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        for args in ((), ("--url", "https://o.example/z"), ("--slug", "linked")):
+            with self.subTest(args=args):
+                result = cli("source-key", str(linked_root), *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, b"")
 
 
 class TitleRankEdgeTest(CliCase):

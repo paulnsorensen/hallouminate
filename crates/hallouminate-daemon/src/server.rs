@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::transport::{LocalListener, LocalStream};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::codec::LinesCodecError;
@@ -211,6 +211,7 @@ async fn serve_with_config(
 /// already overridden — a `kill -TERM` after this returns reaches the token,
 /// not the default killer. This synchronous postcondition is what the SIGTERM
 /// integration test relies on to raise the signal without a spawn race.
+#[cfg(unix)]
 pub fn spawn_signal_handlers(state: &DaemonState) {
     let token = state.shutdown_token().clone();
     let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -240,6 +241,48 @@ pub fn spawn_signal_handlers(state: &DaemonState) {
             token.cancel();
         }
     });
+}
+
+/// Registers Windows console shutdown handling for the daemon.
+#[cfg(windows)]
+pub fn spawn_signal_handlers(state: &DaemonState) {
+    let token = state.shutdown_token().clone();
+    state.supervisor().spawn(TaskName::Signal, move || {
+        let token = token.clone();
+        async move {
+            match console_shutdown_event().await {
+                Ok(event) => {
+                    tracing::info!(
+                        target: "hallouminate::daemon",
+                        event,
+                        "received console event; shutting down",
+                    );
+                    token.cancel();
+                }
+                Err(error) => tracing::warn!(
+                    target: "hallouminate::daemon",
+                    %error,
+                    "failed to wait for console shutdown",
+                ),
+            }
+        }
+    });
+}
+
+/// Waits for Ctrl-C, console close, logoff, or system shutdown.
+#[cfg(windows)]
+async fn console_shutdown_event() -> std::io::Result<&'static str> {
+    use tokio::signal::windows;
+
+    let mut close = windows::ctrl_close()?;
+    let mut shutdown = windows::ctrl_shutdown()?;
+    let mut logoff = windows::ctrl_logoff()?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| "Ctrl-C"),
+        _ = close.recv() => Ok("console close"),
+        _ = shutdown.recv() => Ok("system shutdown"),
+        _ = logoff.recv() => Ok("logoff"),
+    }
 }
 
 /// Spawn the process-level idle-exit watcher (ADR-001/003). When the activity
@@ -417,8 +460,8 @@ async fn finish_shutdown(
     cleanup(lock, socket_path).await;
 }
 
-/// Remove the socket file, then release the single-instance flock (dropping
-/// the `File` releases the advisory lock, POSIX). This order matters: if the
+/// Remove the socket file, then release the single-instance lock (dropping
+/// the `File` releases it). This order matters: if the
 /// flock were released first, a respawning daemon could win it, remove the
 /// stale socket, and bind a fresh one — which this process's trailing
 /// `remove_file` would then delete, leaving the new daemon bound but
@@ -434,6 +477,8 @@ async fn prepare_socket_dir(socket_path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
+        #[cfg(windows)]
+        let parent_existed = tokio::fs::try_exists(parent).await.unwrap_or(true);
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| anyhow::anyhow!("create socket parent dir {}: {e}", parent.display()))?;
@@ -442,16 +487,35 @@ async fn prepare_socket_dir(socket_path: &Path) -> anyhow::Result<()> {
         // another local user on a shared machine traverse it, connect to the
         // socket, and issue mutating requests — refuse to start rather than
         // silently degrade.
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o700);
-        tokio::fs::set_permissions(parent, perms)
-            .await
-            .map_err(|e| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o700);
+            tokio::fs::set_permissions(parent, perms)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to set owner-only permissions (0o700) on socket parent dir {}: {e}",
+                        parent.display(),
+                    )
+                })?;
+        }
+        // Rewrite the DACL only for a directory that the daemon created or
+        // that holds the default socket path. Any other existing directory
+        // belongs to the caller; the endpoint marker and pipe carry their
+        // own owner-only DACLs.
+        #[cfg(windows)]
+        if !parent_existed
+            || super::socket::default_windows_socket_path()
+                .is_ok_and(|default_path| default_path == socket_path)
+        {
+            crate::windows_security::restrict_path(parent).map_err(|e| {
                 anyhow::anyhow!(
-                    "failed to set owner-only permissions (0o700) on socket parent dir {}: {e}",
+                    "failed to set owner-only DACL on socket parent dir {}: {e}",
                     parent.display(),
                 )
             })?;
+        }
     }
     Ok(())
 }
@@ -547,7 +611,7 @@ async fn serve_on_listener(
     socket_path: &Path,
     idle_timeout: Duration,
 ) -> anyhow::Result<Instant> {
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
+    let listener = LocalListener::bind(socket_path).map_err(|e| {
         tracing::error!(
             target: "hallouminate::daemon",
             socket = %socket_path.display(),
@@ -560,16 +624,19 @@ async fn serve_on_listener(
     // dir's 0o700 suspenders. The daemon has no peer-credential auth on the
     // wire, so refuse to start rather than serve on a socket another local
     // user could connect to.
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    tokio::fs::set_permissions(socket_path, perms)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to set owner-only permissions (0o600) on socket {}: {e}",
-                socket_path.display(),
-            )
-        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        tokio::fs::set_permissions(socket_path, perms)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to set owner-only permissions (0o600) on socket {}: {e}",
+                    socket_path.display(),
+                )
+            })?;
+    }
     tracing::info!(
         target: "hallouminate::daemon",
         socket = %socket_path.display(),
@@ -600,7 +667,7 @@ async fn serve_on_listener(
         };
         // Gate concurrently active handlers so unlimited clients can't spend
         // unbounded memory/CPU at once. The permit is acquired here, before
-        // spawning, so an accepted-but-unhandled `UnixStream` and its task
+        // spawning, so an accepted-but-unhandled `LocalStream` and its task
         // never accumulate unbounded while waiting for a permit; it is
         // acquired against `shutdown.cancelled()` so waiting for a permit
         // never blocks drain/shutdown.
@@ -671,14 +738,32 @@ async fn drain_handlers(handlers: &mut JoinSet<()>, deadline: Instant) {
 
 async fn handle_connection(
     state: DaemonState,
-    stream: UnixStream,
+    stream: LocalStream,
     idle_timeout: Duration,
 ) -> anyhow::Result<()> {
-    // Best-effort peer uid, checked below against the mutating-request
+    // Best-effort peer identity, checked below against the mutating-request
     // allowlist (B6 defense-in-depth). Captured before `into_split` since the
-    // whole `UnixStream` (not either half) implements `AsRawFd`.
-    let peer_uid = peer_credential_uid(&stream);
+    // whole `LocalStream` (not either half) exposes the peer: `AsRawFd` on
+    // Unix, the pipe handle on Windows.
+    #[cfg(unix)]
+    let peer_identity = peer_credential_uid(&stream);
+    #[cfg(unix)]
     let effective_uid = state.authorized_uid();
+    #[cfg(unix)]
+    let daemon_identity = Some(effective_uid);
+    #[cfg(windows)]
+    let peer_identity = stream.peer_user().ok();
+    #[cfg(windows)]
+    let daemon_identity = crate::windows_security::current_user_sid()
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: "hallouminate::daemon",
+                error = %error,
+                "daemon account lookup failed; refusing mutating requests on this connection",
+            );
+        })
+        .ok()
+        .cloned();
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = ipc_lines(read_half);
     let frame = match tokio::time::timeout(idle_timeout, lines.next()).await {
@@ -738,13 +823,26 @@ async fn handle_connection(
     state.note_dispatch();
     let mut idle_clock = IdleClock::Keep;
     let response = match request {
-        Ok(req) => match authorize_peer(peer_uid, effective_uid, &req.payload) {
+        Ok(req) => match authorize_peer(
+            peer_identity.as_ref(),
+            daemon_identity.as_ref(),
+            &req.payload,
+        ) {
             Some(denied) => {
+                #[cfg(unix)]
                 tracing::warn!(
                     target: "hallouminate::daemon",
                     op,
-                    peer_uid = ?peer_uid,
+                    peer_uid = ?peer_identity,
                     effective_uid,
+                    "mutating request denied by peer authorization",
+                );
+                #[cfg(windows)]
+                tracing::warn!(
+                    target: "hallouminate::daemon",
+                    op,
+                    peer_sid = ?peer_identity,
+                    daemon_sid = ?daemon_identity,
                     "mutating request denied by peer authorization",
                 );
                 denied
@@ -993,62 +1091,91 @@ async fn acquire_single_instance_with_grace(lock_path: &Path) -> anyhow::Result<
     }
 }
 
-/// Take a non-blocking advisory lock on the lockfile next to the socket.
-/// The acquired file holds the lock; closing the fd releases it (POSIX). A
-/// second daemon on the same socket sees `EWOULDBLOCK` and gets
-/// `HeldByAnother`. Any other open or lock failure is an error.
+/// Take a non-blocking exclusive lock on the lockfile next to the socket.
+/// The acquired file holds the lock; closing it releases the lock. A second
+/// daemon on the same socket fails `File::try_lock` with `WouldBlock` and
+/// gets `HeldByAnother`. Any other open or lock failure is an error.
 pub(super) fn acquire_single_instance(lock_path: &Path) -> anyhow::Result<InstanceLock> {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::fs::TryLockError;
 
-    use rustix::fs::{FlockOperation, flock};
-    use rustix::io::Errno;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(lock_path)
+        .map_err(|error| anyhow::anyhow!("open lockfile {}: {error}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(InstanceLock::Acquired(file)),
+        Err(TryLockError::WouldBlock) => Ok(InstanceLock::HeldByAnother),
+        Err(TryLockError::Error(error)) => {
+            Err(anyhow::anyhow!("lock {}: {error}", lock_path.display()))
+        }
+    }
+}
 
-    let file = OpenOptions::new()
+/// Reports whether no daemon holds the lock at `lock_path`.
+///
+/// A missing lockfile counts as released. A lock that this call can take
+/// counts as released, and the call drops it at once. A lock that another
+/// handle holds counts as held. This probe never creates the lockfile.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if the lockfile cannot be opened or locked for
+/// a reason other than absence or contention.
+///
+/// [`std::io::Error`]: std::io::Error
+pub(super) fn daemon_lock_released(lock_path: &Path) -> std::io::Result<bool> {
+    use std::fs::TryLockError;
+
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
         .open(lock_path)
-        .map_err(|e| anyhow::anyhow!("open lockfile {}: {e}", lock_path.display()))?;
-    let Err(errno) = flock(&file, FlockOperation::NonBlockingLockExclusive) else {
-        return Ok(InstanceLock::Acquired(file));
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
     };
-    if errno == Errno::WOULDBLOCK {
-        return Ok(InstanceLock::HeldByAnother);
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
     }
-    Err(anyhow::anyhow!(
-        "lock {}: {}",
-        lock_path.display(),
-        std::io::Error::from(errno)
-    ))
 }
 
 /// Reject mutating requests (`AddMarkdown`/`DeleteMarkdown`/`Index`/
-/// `Shutdown`) from a peer whose uid doesn't match the daemon's effective
-/// uid (B6 defense-in-depth). The socket + parent dir are already
-/// owner-only (0o600 / 0o700 in [`serve_on_listener`]/[`prepare_socket_dir`]),
+/// `Shutdown`) from a peer whose identity (uid on Unix, SID on Windows)
+/// doesn't match the daemon's (B6 defense-in-depth). The endpoint is already
+/// owner-only (0o600 / 0o700 on Unix, owner-only DACLs on Windows, set in
+/// [`serve_on_listener`]/[`prepare_socket_dir`]),
 /// so this only matters if those perms are loosened after boot on a shared
 /// machine. Read-only requests (Ping/Ground/List*/Backlinks/ReadMarkdown/
-/// CorpusStats) are unrestricted. `peer_uid: None` (credential lookup
-/// unsupported or failed) fails closed for mutating requests rather than
-/// silently allowing them.
-fn authorize_peer(
-    peer_uid: Option<u32>,
-    effective_uid: u32,
+/// CorpusStats) are unrestricted. A `None` identity (peer credential or
+/// daemon account lookup unsupported or failed) fails closed for mutating
+/// requests rather than silently allowing them.
+fn authorize_peer<T: std::fmt::Display + PartialEq>(
+    peer_identity: Option<T>,
+    daemon_identity: Option<T>,
     payload: &super::ipc::DaemonRequestPayload,
 ) -> Option<DaemonResponse> {
     if !is_mutating_payload(payload) {
         return None;
     }
-    match peer_uid {
-        Some(uid) if uid == effective_uid => None,
-        Some(uid) => Some(DaemonResponse::invalid_params(format!(
-            "peer uid {uid} is not authorized for mutating requests (daemon uid {effective_uid})"
+    match (peer_identity, daemon_identity) {
+        (Some(identity), Some(daemon)) if identity == daemon => None,
+        (Some(identity), Some(daemon)) => Some(DaemonResponse::invalid_params(format!(
+            "peer identity {identity} is not authorized for mutating requests (daemon identity {daemon})"
         ))),
-        None => Some(DaemonResponse::invalid_params(
+        (None, Some(_)) => Some(DaemonResponse::invalid_params(
             "peer credentials unavailable; refusing mutating request",
+        )),
+        (_, None) => Some(DaemonResponse::invalid_params(
+            "daemon identity unavailable; refusing mutating request",
         )),
     }
 }
@@ -1078,7 +1205,8 @@ fn is_mutating_payload(payload: &super::ipc::DaemonRequestPayload) -> bool {
 /// is Linux-only, so it can't cover both). `None` on any error or
 /// unsupported platform; [`authorize_peer`] fails closed for mutating
 /// requests in that case.
-fn peer_credential_uid(stream: &UnixStream) -> Option<u32> {
+#[cfg(unix)]
+fn peer_credential_uid(stream: &LocalStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     raw_peer_uid(stream.as_raw_fd())
 }
@@ -1123,6 +1251,7 @@ fn raw_peer_uid(fd: std::os::fd::RawFd) -> Option<u32> {
     target_os = "openbsd",
     target_os = "dragonfly"
 )))]
+#[cfg(unix)]
 fn raw_peer_uid(_fd: std::os::fd::RawFd) -> Option<u32> {
     None
 }
@@ -1147,6 +1276,43 @@ mod tests {
         let WarningSummary { count, codes } = warning_summary(&response);
         assert_eq!(count, 3);
         assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn daemon_lock_released_is_true_when_the_lockfile_is_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+
+        assert!(daemon_lock_released(&lock_path).expect("probe"));
+        assert!(
+            !lock_path.exists(),
+            "the probe must not create the lockfile"
+        );
+    }
+
+    #[test]
+    fn daemon_lock_released_is_true_when_the_lock_is_free() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+        std::fs::write(&lock_path, b"").expect("create lockfile");
+
+        assert!(daemon_lock_released(&lock_path).expect("probe"));
+        let relock = acquire_released_lock(&lock_path);
+        drop(relock);
+    }
+
+    #[test]
+    fn daemon_lock_released_is_false_while_another_handle_holds_the_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+        let InstanceLock::Acquired(held) = acquire_single_instance(&lock_path).expect("lock")
+        else {
+            panic!("first handle must acquire the lock");
+        };
+
+        assert!(!daemon_lock_released(&lock_path).expect("probe"));
+
+        drop(held);
     }
 
     fn ping_request_bytes() -> Vec<u8> {
@@ -1188,10 +1354,20 @@ mod tests {
         socket: PathBuf,
         bytes: Vec<u8>,
     ) -> Option<DaemonResponse> {
-        let listener = UnixListener::bind(&socket).expect("bind request socket");
+        let listener = LocalListener::bind(&socket).expect("bind request socket");
         let client = tokio::spawn(async move {
-            let mut stream = UnixStream::connect(&socket).await.expect("connect request");
+            let mut stream = LocalStream::connect(&socket)
+                .await
+                .expect("connect request");
             let _ = stream.write_all(&bytes).await;
+            // A named pipe has no half-close, so `shutdown` sends no
+            // end-of-file. A request must end with a line feed there.
+            #[cfg(windows)]
+            {
+                if bytes.last() != Some(&b'\n') {
+                    let _ = stream.write_all(b"\n").await;
+                }
+            }
             let _ = stream.shutdown().await;
             let mut lines = ipc_lines(stream);
             let line = lines.next().await.transpose().expect("read response")?;
@@ -1297,6 +1473,7 @@ mod tests {
         assert!(message.contains("Unable to decode input as UTF8"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn empty_request_closes_without_response() {
         match exchange_request(Vec::new()).await {
@@ -1305,6 +1482,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_without_lf_is_decoded_at_eof() {
         let response = exchange_request(ping_request_bytes()).await;
@@ -1374,7 +1552,7 @@ mod tests {
     // The search path raises an indexer error only for a non-UTF-8 canonical
     // root or a corrupt store. APFS rejects non-UTF-8 file names, so macOS
     // cannot create this fixture.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
     async fn logging_ground_search_failure_has_one_error_and_keeps_wire_message() {
         use hallouminate_domain::common::CorpusConfig;
@@ -1536,6 +1714,7 @@ mod tests {
         assert_eq!(message, "first\r\nsecond\tline");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn truncated_request_at_eof_gets_structured_error() {
         let message = invalid_request_message(exchange_request(br#"{"cwd":"#.to_vec()).await);
@@ -1550,8 +1729,8 @@ mod tests {
         cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
         let state = DaemonState::open(cfg, None).await.expect("open state");
         let socket = tmp.path().join("idle.sock");
-        let listener = UnixListener::bind(&socket).expect("bind idle socket");
-        let client = UnixStream::connect(&socket)
+        let listener = LocalListener::bind(&socket).expect("bind idle socket");
+        let client = LocalStream::connect(&socket)
             .await
             .expect("connect idle client");
         let (stream, _) = listener.accept().await.expect("accept idle request");
@@ -1561,6 +1740,98 @@ mod tests {
         let mut lines = ipc_lines(client);
         assert_eq!(lines.next().await.transpose().expect("read idle EOF"), None);
     }
+
+    // A named-pipe client cannot half-close, so the Unix EOF tests above cannot
+    // read the reply. Dropping the client still delivers EOF to the server, and
+    // the connection must end at that EOF rather than at the idle timeout.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn client_disconnect_mid_request_ends_connection_before_idle_timeout() {
+        let partial_requests = [ping_request_bytes(), br#"{"cwd":"#.to_vec()];
+        for bytes in partial_requests {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut cfg = Config::default();
+            cfg.embeddings.enabled = false;
+            cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+            let state = DaemonState::open(cfg, None).await.expect("open state");
+            let socket = tmp.path().join("eof.sock");
+            let listener = LocalListener::bind(&socket).expect("bind eof socket");
+            let mut client = LocalStream::connect(&socket)
+                .await
+                .expect("connect eof client");
+            client
+                .write_all(&bytes)
+                .await
+                .expect("write partial request");
+            drop(client);
+            let (stream, _) = listener.accept().await.expect("accept eof request");
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_connection(state, stream, Duration::from_secs(60)),
+            )
+            .await;
+            assert!(
+                outcome.is_ok(),
+                "connection must end at client EOF, not at the idle timeout"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_waits_for_windows_daemon_to_drain() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = Config::default();
+        config.embeddings.enabled = false;
+        config.daemon.maintenance_interval_secs = 0;
+        config.storage.ground_dir = directory
+            .path()
+            .join("ground")
+            .to_string_lossy()
+            .into_owned();
+        let state = DaemonState::open(config, None).await?;
+        let shutdown = state.shutdown_token().clone();
+        let socket = directory.path().join("daemon.sock");
+        let server_socket = socket.clone();
+        let server = tokio::spawn(async move { serve(&state, &server_socket).await });
+
+        let mut draining = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match LocalStream::connect(&socket).await {
+                    Ok(stream) => break Ok(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+        })
+        .await??;
+        draining.write_all(b"{").await?;
+
+        let stop = super::super::lifecycle::stop_at(&socket);
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => panic!("stop returned before shutdown: {result:?}"),
+            requested = tokio::time::timeout(Duration::from_secs(2), shutdown.cancelled()) => {
+                requested?;
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7), &mut stop)
+                .await
+                .is_err(),
+            "stop must wait while the daemon drains a connection"
+        );
+        drop(draining);
+        stop.await?;
+        assert!(!socket.exists(), "stop must wait for endpoint cleanup");
+        let _next_daemon = acquire_single_instance(&lock_path_for(&socket))?;
+        let served = tokio::time::timeout(Duration::from_secs(5), server).await?;
+        served??;
+        Ok(())
+    }
+
     #[test]
     fn lock_path_appends_dot_lock_suffix() {
         let sock = PathBuf::from("/tmp/hallouminate/daemon.sock");
@@ -1669,7 +1940,7 @@ mod tests {
         use super::super::ipc::{AddMarkdownRequest, DaemonRequestPayload};
         let payload = DaemonRequestPayload::AddMarkdown(AddMarkdownRequest::default());
         assert!(
-            authorize_peer(Some(501), 501, &payload).is_none(),
+            authorize_peer(Some(501), Some(501), &payload).is_none(),
             "same-uid peer must be authorized for a mutating request"
         );
     }
@@ -1678,7 +1949,7 @@ mod tests {
     fn authorize_peer_rejects_different_uid_mutating_request() {
         use super::super::ipc::{AddMarkdownRequest, DaemonRequestPayload};
         let payload = DaemonRequestPayload::AddMarkdown(AddMarkdownRequest::default());
-        let response = authorize_peer(Some(999), 501, &payload)
+        let response = authorize_peer(Some(999), Some(501), &payload)
             .expect("different-uid peer must be rejected for a mutating request");
         match response {
             DaemonResponse::Err { kind, message } => {
@@ -1764,7 +2035,7 @@ mod tests {
     fn authorize_peer_allows_different_uid_read_only_request() {
         use super::super::ipc::DaemonRequestPayload;
         assert!(
-            authorize_peer(Some(999), 501, &DaemonRequestPayload::Ping).is_none(),
+            authorize_peer(Some(999), Some(501), &DaemonRequestPayload::Ping).is_none(),
             "read-only requests must stay unrestricted regardless of peer uid"
         );
     }
@@ -1774,9 +2045,26 @@ mod tests {
         use super::super::ipc::{AddMarkdownRequest, DaemonRequestPayload};
         let payload = DaemonRequestPayload::AddMarkdown(AddMarkdownRequest::default());
         assert!(
-            authorize_peer(None, 501, &payload).is_some(),
+            authorize_peer(None, Some(501), &payload).is_some(),
             "unresolvable peer credentials must fail closed for a mutating request"
         );
+    }
+
+    #[test]
+    fn authorize_peer_without_daemon_identity_refuses_only_mutating_requests() {
+        use super::super::ipc::{AddMarkdownRequest, DaemonRequestPayload};
+        assert!(
+            authorize_peer(Some(501), None, &DaemonRequestPayload::Ping).is_none(),
+            "a failed daemon account lookup must not block read-only requests"
+        );
+        let payload = DaemonRequestPayload::AddMarkdown(AddMarkdownRequest::default());
+        let response = authorize_peer(Some(501), None, &payload)
+            .expect("a failed daemon account lookup must fail closed for a mutating request");
+        let DaemonResponse::Err { kind, message } = response else {
+            panic!("mutating request without a daemon identity succeeded");
+        };
+        assert_eq!(kind, super::super::ipc::ErrorKind::InvalidParams);
+        assert!(message.contains("daemon identity unavailable"), "{message}");
     }
 
     /// Acquire a lock we expect to have just been released, tolerating the
@@ -1888,9 +2176,9 @@ mod tests {
             items: Vec::new(),
         };
         assert_eq!(idle_clock_for(&payload), IdleClock::Restart);
-        assert!(authorize_peer(Some(501), 501, &payload).is_none());
+        assert!(authorize_peer(Some(501), Some(501), &payload).is_none());
         for uid in [None, Some(999)] {
-            let response = authorize_peer(uid, 501, &payload).expect("unauthorized");
+            let response = authorize_peer(uid, Some(501), &payload).expect("unauthorized");
             let DaemonResponse::Err { kind, message } = response else {
                 panic!("unauthorized batch succeeded");
             };

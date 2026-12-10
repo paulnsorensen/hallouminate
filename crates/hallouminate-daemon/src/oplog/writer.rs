@@ -222,7 +222,7 @@ impl OpLog {
     }
 
     fn lock_directory(&self, path: &Path) -> io::Result<File> {
-        std::fs::create_dir_all(&self.dir)?;
+        create_private_dir_all(&self.dir)?;
         let lock = match Self::open_existing_lock(path) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::NotFound => self.create_lock(path)?,
@@ -294,6 +294,14 @@ impl OpLog {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            // An append-only handle cannot truncate a torn row on Windows.
+            // Every write follows a seek to the end under the file lock.
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+            options.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE);
         }
         let mut file = options.open(self.segment_path(date))?;
         file.lock()?;
@@ -459,7 +467,11 @@ fn recover_unterminated_row(file: &mut File) -> io::Result<()> {
     match row {
         Ok(_row) => file.write_all(b"\n"),
         Err(error) if error.is_io() => Err(error.into()),
-        Err(_torn_or_corrupt_tail) => file.set_len(start),
+        Err(_torn_or_corrupt_tail) => {
+            file.set_len(start)?;
+            file.seek(SeekFrom::End(0))?;
+            Ok(())
+        }
     }
 }
 
@@ -485,6 +497,17 @@ fn segment_date(name: &str) -> Option<NaiveDate> {
         return None;
     }
     NaiveDate::parse_from_str(date, SEGMENT_DATE_FORMAT).ok()
+}
+
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 #[cfg(test)]
@@ -520,6 +543,30 @@ mod tests {
             ..LoggingConfig::default()
         };
         OpLog::in_dir(dir, &config)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_creates_the_log_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("state").join("operations");
+        let log = OpLog::in_dir(&dir, &LoggingConfig::default());
+        log.append(&record());
+
+        for created in [dir.parent().expect("parent"), dir.as_path()] {
+            let mode = std::fs::metadata(created)
+                .expect("directory metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "{} is not owner-only",
+                created.display()
+            );
+        }
     }
 
     fn write_segment(log: &OpLog, day: u32, bytes: usize) -> PathBuf {

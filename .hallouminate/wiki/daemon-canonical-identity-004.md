@@ -16,4 +16,4 @@
 <certain> A release workflow that loses `HALLOUMINATE_RELEASE_CHANNEL` ships a dev build. Its clients then miss the running release daemon and start a second daemon on the dev socket. The "Guard release channel" steps fail the release and nightly workflows in that case. See [[build-channel-paths]] and [[release-ceremony]].
 
 [^1]: PR #790, merge commit `c5f8e94`.
-[^2]: `daemon_socket_path` (`crates/hallouminate-daemon/src/socket.rs:26-43`), the empty-override filter (`socket.rs:45-57`), `SUN_PATH_CAPACITY` (`socket.rs:14-17`), `account_home_for_current_user` (`socket.rs:89-110`), `canonical_socket_path` (`socket.rs:112-117`); `app_dir` (`crates/hallouminate-config/src/channel.rs:63-68`).
+[^2]: In `crates/hallouminate-daemon/src/socket.rs`: `daemon_socket_path`, the empty-override filter, `SUN_PATH_CAPACITY`, `account_home_for_current_user`, and `canonical_socket_path`. In `crates/hallouminate-config/src/channel.rs`: `app_dir`. Cited by symbol, because #622 moved the line numbers.

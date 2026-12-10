@@ -26,6 +26,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [daemon-canonical-identity-004](daemon-canonical-identity-004.md) — why the default daemon socket is one per build channel, so a dev build never adopts or restarts the installed daemon (#790).
 - [daemon-failure-logging](daemon-failure-logging.md) — the failure logging contract: one daemon event per error response, the level per error kind, control-character escaping, and the client-side failure events (#789).
 - [debt-observed-test-isolation](debt-observed-test-isolation.md) — why the process-wide `debt::OBSERVED` static makes any Hard-recording test break concurrent maintenance-defer tests.
+- [dependency-update-policy](dependency-update-policy.md) — why the required `deny` check runs only bans: the December 2026 advisory log-jam, the non-blocking advisories job, the re-check issue, Renovate's security path and lockfile maintenance, and Dependabot limited to security updates.
 - [design-rationale](design-rationale.md) — what hallouminate deliberately *is* and *isn't*, and why — the "why this design not that one" page.
 - [domain-model](domain-model.md) — the `search_text`, root-aware `CorpusKey`, and schema-v4 model that shipped in #290 (issue #288's design).
 - [eval-baseline-rg-provenance-adrs](eval-baseline-rg-provenance-adrs.md) — why the eval was re-baselined with the divergence unexplained, and why ripgrep's version is recorded but never enforced.
@@ -57,12 +58,13 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [search-reliability-loop-001](search-reliability-loop-001.md) — ADR-001: verify authored knowledge with retrieval probes frozen *before* drafting, and give durable external research its own corpus-local source page.
 - [search-reliability-loop-002](search-reliability-loop-002.md) — ADR-002: separate the production regression gate (`just eval`) from reranker measurement (`just eval-measure`); supersedes ground-search-quality ADR-004's selection thresholds.
 - [search-reliability-loop-003](search-reliability-loop-003.md) — ADR-003: rerank the indexed `search_text` while `SearchHit.text` stays the display/evidence contract.
-- [search-reliability-loop-004](search-reliability-loop-004.md) — ADR-004: identify wiki-ingest source pages by canonical URL or slug; a source-title miss is a warning, measured periodically.
+- [search-reliability-loop-004](./search-reliability-loop-004.md) — ADR-004: identify wiki-ingest source pages by canonical URL or slug; a source-title miss is a warning, measured periodically.
 - [sources/](sources/index.md) — corpus-local source pages for durable external research, each with a fixed indexed identity spine (title, URL, attribution, limitations).
 - [supervisor-restart-ladder](supervisor-restart-ladder.md) — ADR for the generic ladder evaluator, the supervisor crash-loop thresholds, the separate watchdog path, and the decision not to change heartbeats on restart.
 - [tracing-callsite-interest-test-gotcha](tracing-callsite-interest-test-gotcha.md) — why a `tracing` capture test misses events under parallel `cargo test` but passes under nextest; fixed by PR #838.
 - [watcher-batched-reconcile-adr](watcher-batched-reconcile-adr.md) — why watcher reconciliation batches native path changes and retains registrations after stream failure.
 - [wiki-conventions](wiki-conventions.md) — how to author entries in *this* wiki without contradicting the indexer's expectations.
+- [windows-support](windows-support.md) — the Windows port (#621 to #624): the named-pipe transport behind a marker file, the busy-pipe rule, the Windows file system rules that broke Unix-shaped code, the required Windows CI job, test fixture rules, and release packaging.
 - [worktree-corpus-identity](worktree-corpus-identity.md) — #215's root-scoped delete fix, the #290 root-aware identity that closed the sibling-worktree search leak, and #304's retired-root garbage collection.
 - [worktree-dev-gotchas](worktree-dev-gotchas.md) — environment traps for agents in isolated worktrees: tilth edits leaking to the parent repo, and `/tmp` scratch builds (disk quota, cargo wrapper exit 134).
 - [worktree-index-provisioning-adr](worktree-index-provisioning-adr.md) — four decisions for index-on-discovery: the retired provisioner task, file-level vector reuse by `content_hash`, the root-GC non-goal, and the durable `WatchRegistry` with bounded reconciliation (#427, #461).
