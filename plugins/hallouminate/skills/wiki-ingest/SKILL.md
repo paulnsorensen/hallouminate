@@ -48,10 +48,53 @@ claim are frozen.
 ### Source pages and frozen retrieval probes
 
 When an atomic claim comes from durable external research, create or reuse one corpus-local
-`sources/<slug>.md` page. Before creating it, search the corpus for both the canonical URL and
-exact source title, then read likely matches; either match reuses the canonical page instead of
-creating a duplicate. The source page keeps this indexed retrieval spine in normal body text,
-with source-appropriate evidence sections after it:
+`sources/<slug>.md` page. Source-page identity is a direct key lookup, not a search rank. Before
+you create the page, run the bundled `ingest-ledger source-key` command on the corpus's
+`sources/` directory on disk (for a repo wiki, `<repo>/.hallouminate/wiki/sources`):
+
+```bash
+python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --url <canonical-url>
+python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <planned-slug>
+```
+
+- Pass `--url` when the source has a canonical URL. Pass `--slug` only when it has none.
+- The command reads only the page files. It uses no index and no ranking, so it works with the
+  daemon stopped. Output is one JSON object: `status` (`missing` / `unique` / `clash`) and
+  `pages`, a list of `{path, h1, canonical_url}`. With no flag, the command lists every source
+  page with `status: listing`. Phase 5 uses that mode.
+- A page's URL is the URL on its `Canonical source:` line. A URL elsewhere in the page does not
+  count. URLs compare after normalization: lowercase scheme and host, no fragment, and no single
+  trailing `/`. `http` and `https` stay different.
+- `unique` on `--url` → reuse that page. Do not create a duplicate.
+- `unique` on `--slug` → read that page. Reuse it only when it records the same source.
+  Otherwise, choose a new slug. Then run the lookup again.
+- `missing` → create the page. For a source with no URL, first search for its exact title.
+  Read each hit. Reuse a hit only when its `Canonical source:` line names the same source.
+- `clash` → two or more pages claim the URL. Return `blocked` for the claim.
+  List every page in the report. Write no page for the claim.
+- Treat a search hit on the exact source title as a page to read, never as a reuse. A title
+  match alone never reuses a page, because two sources can share a title such as "Pricing".
+- Exit 2 means a bad argument. Fix the call. On any other failure, including a launcher failure
+  (see Layer 1), report the error. Then use this complete fallback check before any create or reuse:
+  - For a URL, run `list_tree { corpus, cwd }` and recursively enumerate every `sources/` Markdown page
+    in the corpus, including nested directories; ignore generated `index.md` files. Use
+    `read_markdown { corpus, path, cwd }` for every enumerated page. Read the first `Canonical source:`
+    line outside code fences, not a URL elsewhere or a title match. Apply the same URL normalization
+    as `source-key`: lowercase scheme and host, remove the fragment and one trailing path slash,
+    preserve userinfo, port, path and query case, and keep `http` distinct from `https`.
+    Count normalized matches: zero owners means `missing` and permits creation; one owner means
+    `unique` and permits reuse of that exact path; multiple owners means `clash`, so list every
+    owner and return `blocked`. If the listing, any read, or identity is inconclusive, return
+    `blocked` without creating or reusing a page. Search ranking and phrase-hit counts cannot
+    establish that no owner exists.
+  - For a slug, run `read_markdown { corpus, path: "sources/<slug>.md", cwd }`. Only an explicit
+    not-found result means the slug is not found and permits creation. Any other error is
+    inconclusive and blocks the claim. On success, reuse only when its `Canonical source:` line
+    names the same source; otherwise choose a different slug and repeat the check.
+  - Never reuse a page on a phrase or title match alone.
+
+The source page keeps this indexed retrieval spine in normal body text, with
+source-appropriate evidence sections after it:
 
 ```markdown
 # <Exact source title>
@@ -234,25 +277,56 @@ Apply each decision through the safe update loop:
 
 Before journaling, verify the complete topic-and-source write set with the frozen probes:
 
-1. After every `add_markdown` write has reindexed, run every unchanged probe with `ground`.
-   Exact topic-identity and source-title probes require the intended page at rank 1. Natural
-   questions and central-claim probes require it within the top 3.
-2. If any probe fails, revise only the H1, lead, headings, or section opening once. Do not add
+1. Wait until every `add_markdown` write has reindexed. Then confirm the identity of each source
+   page in the write set that has a canonical URL. Run `source-key --url` again. A slug source
+   needs no second check, because the pre-write lookup settled its identity.
+   - The check passes when the result is `unique` and lists the page just written.
+   - When the command fails with an exit other than 2, report the error. Then run the complete
+     fallback check from "Source pages and frozen retrieval probes". The check passes when exactly one
+     normalized URL owner exists at the actual source-page path just written. Zero or multiple
+     owners, an incomplete listing, an unreadable page, or inconclusive identity fails the check.
+   - When the check fails, compute the rollback set to a fixed point
+     before restoring or deleting any page. Start with claims that wrote or link to the failed
+     source page. Add all claims that wrote an affected page. Inspect each additional source page
+     that those claims created or overwrote. If deleting that source page, or restoring it without
+     the cited source identity, would leave a dangling link,
+     add this ingest's dependents of that source page.
+     Repeat until no claim joins the set; newly added claims can affect more pages and sources.
+   - For example, if A fails, B writes A's topic and creates source S2, C only cites S2, and D
+     writes an unrelated page, roll back A, B, and C; keep D. Restore every overwritten page in
+     the set from its oldest preimage and delete every new page in the set. Keep independent claims.
+   - Return `blocked` for each claim in the set. Append no row for its rolled-back writes. The
+     source then gets no completion row, so the next run resumes it as `partial`.
+2. Run the unchanged frozen probes of the claims that step 1 kept. Exact topic-identity probes
+   require the intended page at rank 1. The source-title probe also targets rank 1. Natural
+   questions and central-claim probes require it within the top 3. Read the source-title rank
+   with the bundled helper, from the active checkout. It ranks files by `score` and runs no
+   search of its own:
+
+   ```bash
+   hallouminate ground --corpus <corpus> --format json --top-files 10 -- "<exact source title>" |
+     python3 <this-skill-dir>/scripts/ingest-ledger title-rank /dev/stdin --expect sources/<slug>.md
+   ```
+
+   Output is `rank` (1-based, or `null` when absent), `top3`, and `status` (`ok` only at rank 1,
+   otherwise `warning`). Exit 3 means the response cannot be read; treat it as a miss.
+3. If any probe fails, revise only the H1, lead, headings, or section opening once. Do not add
    keyword lists. Rerun the identical frozen probes after that single bounded revision.
-3. If an exact probe still fails, restore every overwritten page from its preimage, delete every
-   new page from the write set, return `blocked`, and do not append a journal row for the rolled-back
-   writes.
-4. If only natural or central-claim probes still fail, preserve the valid pages and return
+4. If the exact topic-identity probe still fails,
+   restore every overwritten page from its preimage, delete every new page from the write set,
+   return `blocked`, and do not append a journal row for the rolled-back writes.
+5. A source-title probe miss is a warning, never a rollback. If only the source-title, natural,
+   or central-claim probes still fail, preserve the valid pages and return
    `written-with-retrieval-warning`. Report each failed query, expected page, observed top three,
-   and actual rank (including absent). Journal the final warning disposition only after reporting
-   data is complete.
+   and actual rank (including absent). Journal the final `retrieval-warning` disposition only
+   after reporting data is complete.
 
 Then **journal the decision** in `log.md` (append-only, never rewritten):
 
 > `add_markdown { corpus, path: "log.md", under_heading: "Log", position: "append", content: <row>, cwd }`
 
 where `<row>` is one log row `<date> · <source-hash> · <action> · <target path|—> · <summary>`
-and `action ∈ {skipped-duplicate-hash, skipped-near-duplicate, merged, overwritten, new-page, conflict-flagged, retrieval-warning, ingested}`.
+and `action ∈ {skipped-duplicate-hash, skipped-near-duplicate, merged, overwritten, new-page, conflict-flagged, retrieval-warning, ingested, findability-measure}`.
 Log **every** decision — including Layer-1 hash skips (the row *is* the ledger Layer 1 scans) and
 **every** flagged contradiction. If `log.md` is absent, scaffold it once with
 `add_markdown { corpus, path: "log.md", content: "# Ingest Log\n\n## Log\n", overwrite: false, cwd }`, then append.
@@ -261,8 +335,9 @@ Whole-file rewrites of `log.md` are forbidden — the only writes are `under_hea
 After every claim of the source has a final non-blocked disposition, append one completion row:
 `<date> · <source-hash> · ingested · — · <claim count> claims`. Layer 1 reports `hit` only for
 a source that has this row or a `skipped-duplicate-hash` row. Do not append it while a claim is
-`blocked`; the next run then gets `partial` and resumes the source. A Layer-1 `hit` run appends
-only its `skipped-duplicate-hash` row.
+`blocked`, including a claim blocked by a `source-key` clash or a failed identity check; the next
+run then gets `partial` and resumes the source. A Layer-1 `hit` run appends only its
+`skipped-duplicate-hash` row.
 
 The daemon reindexes each written file and refreshes ancestor `index.md` link lists
 automatically; the marker rule in Phase 2 still applies. For edits made **outside** these tools,
@@ -284,3 +359,46 @@ Summarize per claim in one table, then list every flagged contradiction by name:
 written-with-retrieval-warning / blocked. For retrieval warnings, `Notes` gives the query,
 expected page, observed top three, and actual rank. Note any page that's now large enough to split
 (one-topic-per-file drift).
+
+### Source-title findability measure
+
+Source-title rank is a periodic measure, not a gate. When the run wrote or reused at least one
+source page, measure every source page after the claim table. Run the loop once, from the active
+checkout. The loop runs one search per page, so it can take minutes. Run it in the background or
+with a timeout of at least 10 minutes:
+
+```bash
+ledger=<this-skill-dir>/scripts/ingest-ledger
+work=$(mktemp -d)
+if ! python3 "$ledger" source-key <sources-dir> >"$work/pages.json"; then
+  echo "measure not run: source-key failed"
+else
+  jq -r '.pages[]? | [.path, (.h1 // "")] | @tsv' "$work/pages.json" |
+    while IFS=$'\t' read -r page h1; do
+      if [ -z "$h1" ]; then
+        jq -cn --arg page "$page" '{page: $page, rank: null, top3: [], status: "no-h1"}'
+      elif hallouminate ground --corpus <corpus> --format json --top-files 10 --chunks-per-file 1 \
+          --snippet-chars 1 -- "$h1" </dev/null >"$work/ground.json" &&
+        python3 "$ledger" title-rank "$work/ground.json" --expect "$page" >"$work/rank.json"; then
+        jq -c --arg page "$page" '{page: $page, rank, top3, status}' "$work/rank.json"
+      else
+        jq -cn --arg page "$page" '{page: $page, rank: null, top3: [], status: "error"}'
+      fi
+    done >"$work/ranks.jsonl"
+  jq -s --slurpfile listed "$work/pages.json" '{pages: ($listed[0].pages | length),
+    ok: (map(select(.status == "ok")) | length),
+    errors: (map(select(.status == "error")) | length),
+    misses: map(select(.status != "ok"))}' "$work/ranks.jsonl"
+fi
+```
+
+- The last command prints one tally: `pages` (the pages that `source-key` listed), `ok`,
+  `errors`, and `misses`. Every listed page has one line. A page with no H1 has status `no-h1`.
+  A failed search has status `error`.
+- If no tally prints, report the measure as not run. Append no row.
+- If `errors` is above 0, report the measure as not run. Append no row.
+- If `pages` is 0, report the measure as not run. Append no row. This run wrote or reused a
+  source page, so an empty listing means a wrong `<sources-dir>`.
+- Report every entry in `misses` with its status, rank, and top three. Change no page.
+- Append one row: `<date> · — · findability-measure · — · <rank-1 count>/<page count>`.
+  Use `ok` as the rank-1 count. Use `pages` as the page count.

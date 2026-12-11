@@ -15,6 +15,7 @@ for each release window.
 
 ### Changed
 
+- Skills: `wiki-ingest` identifies a source page by its canonical URL or slug through `ingest-ledger source-key`, and a source-title rank miss is a warning instead of a rollback
 - Ground: the built-in defaults change to 5 files and 2 chunks per file (were 10 and 3). They apply when a request omits `top_files` or `chunks_per_file` and the config sets no `top_files_default` or `chunks_per_file_default`. `output: "counts"` ignores `top_files` and can list more files. `config init` no longer writes the two default keys
 - MCP: the server instructions open with a short consumer loop and fit in 4,000 chars. The authoring rules move to the `add_markdown` tool description
 - MCP: the `ground` tool description drops from 4,164 to 913 chars. The response shape, score, fallback, and warning-code details move to the MCP page of the docs site
