@@ -182,13 +182,24 @@ with invocations.open("a") as stream:
 if command[0] == os.environ.get("VERIFY_TEST_FAIL_COMMAND"):
     raise SystemExit(int(os.environ["VERIFY_TEST_FAIL_STATUS"]))
 
-if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
+if command[0] != "fmt":
     try:
         marker.mkdir()
     except FileExistsError:
         raise SystemExit("compiler-heavy cargo commands overlapped")
     try:
-        time.sleep(float(os.environ["VERIFY_TEST_SLEEP"]))
+        if command[0] == "clippy" and (log := os.environ.get("VERIFY_TEST_WAIT_LOG")):
+            deadline = time.monotonic() + 30
+            while True:
+                with open(log) as stream:
+                    waits = sum(json.loads(line)["event"] == "wait"
+                                for line in stream if line.endswith("\n"))
+                if waits == 2:
+                    break
+                if time.monotonic() >= deadline:
+                    raise SystemExit("linked verification did not log its wait")
+                time.sleep(0.01)
+            time.sleep(0.11)  # Keep the lease for the measured wait after the waiter arrives.
     finally:
         marker.rmdir()
 "#,
@@ -219,7 +230,7 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
         &[],
     )
     .env("CARGO_BUILD_JOBS", "8")
-    .env("VERIFY_TEST_SLEEP", "0.25")
+    .env("VERIFY_TEST_WAIT_LOG", &log)
     .spawn()
     .expect("spawn first verification");
     for _attempt in 0..1_000 {
@@ -242,7 +253,6 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
         &invocation_log,
         &[],
     )
-    .env("VERIFY_TEST_SLEEP", "0.25")
     .output()
     .expect("run second verification");
     let first = first
@@ -296,11 +306,17 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
     }
 
     let records = parse_jsonl(&log);
-    let mut waits = 0;
-    let mut starts = 0;
-    let mut finishes = 0;
-    let mut waited = false;
-    let mut worktrees = BTreeSet::new();
+    let primary = primary.canonicalize().expect("canonical primary worktree");
+    let linked = linked.canonicalize().expect("canonical linked worktree");
+    let expected = [
+        ("wait", &primary),
+        ("start", &primary),
+        ("wait", &linked),
+        ("finish", &primary),
+        ("start", &linked),
+        ("finish", &linked),
+    ];
+    assert_eq!(records.len(), expected.len());
     let full_command = serde_json::json!([
         [
             "cargo",
@@ -315,8 +331,7 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
         ["cargo", "build", "--locked", "--all-targets"],
         ["cargo", "test", "--locked"]
     ]);
-    let mut full_records = 0;
-    for record in records {
+    for (record, (event, worktree)) in records.iter().zip(expected) {
         assert!(
             record["timestamp"]
                 .as_str()
@@ -324,7 +339,6 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
                 .ends_with('Z')
         );
         assert_eq!(record["command"], full_command);
-        full_records += 1;
         assert!(record["head"].as_str().expect("HEAD string").len() >= 40);
         assert_eq!(
             record["state_digest"]
@@ -334,34 +348,24 @@ if command[0] != "fmt" and "VERIFY_TEST_SLEEP" in os.environ:
             64
         );
         assert!(record["pid"].as_u64().expect("PID") > 0);
-        worktrees.insert(
-            record["worktree"]
-                .as_str()
-                .expect("worktree string")
-                .to_owned(),
-        );
-        match record["event"].as_str() {
-            Some("wait") => waits += 1,
-            Some("start") => {
-                starts += 1;
+        assert_eq!(record["worktree"].as_str(), worktree.to_str());
+        assert_eq!(record["event"], event);
+        match event {
+            "wait" => {}
+            "start" => {
                 assert_eq!(record["jobs"], 1);
-                if record["wait_seconds"].as_f64().expect("wait duration") > 0.1 {
-                    waited = true;
+                let wait = record["wait_seconds"].as_f64().expect("wait duration");
+                if worktree == &linked {
+                    assert!(wait > 0.1, "linked worktree recorded {wait}s waiting");
                 }
             }
-            Some("finish") => {
-                finishes += 1;
+            "finish" => {
                 assert_eq!(record["exit_status"], 0);
                 assert!(record["duration_seconds"].as_f64().expect("duration") > 0.0);
             }
-            Some(other) => panic!("unexpected event: {other}"),
-            None => panic!("event must be a string"),
+            other => panic!("unexpected event: {other}"),
         }
     }
-    assert_eq!((waits, starts, finishes), (2, 2, 2));
-    assert!(waited, "the second worktree must record time waiting");
-    assert_eq!(worktrees.len(), 2);
-    assert_eq!(full_records, 6);
 
     let credential_commands: &[(&[&str], serde_json::Value, &str)] = &[
         (

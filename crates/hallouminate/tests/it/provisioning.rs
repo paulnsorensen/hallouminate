@@ -125,18 +125,28 @@ async fn ground_over_an_unseen_root_catches_it_up_in_the_background() {
     std::fs::create_dir_all(&repo_root).expect("mkdir worktree");
     seed_repo_layer_root(&repo_root, "proj");
 
-    let cfg = cfg_baseline(&ground_dir);
+    let mut cfg = cfg_baseline(&ground_dir);
+    cfg.search.cold_wait_ms = 50;
     let harness = DaemonHarness::spawn(cfg).await;
     let client = connect_at(harness.socket()).await.expect("connect");
+    let held = harness
+        .state()
+        .acquire_write_lane()
+        .await
+        .expect("hold write lane");
 
-    let started = std::time::Instant::now();
-    let _ground: GroundResult = ground(&client, &repo_root).await;
+    let result = tokio::time::timeout(Duration::from_secs(30), ground(&client, &repo_root))
+        .await
+        .expect("ground must return while the background catch-up cannot write");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "ground must respond promptly without waiting for the background catch-up pass, took {:?}",
-        started.elapsed(),
+        result.response.warnings.iter().any(|warning| {
+            warning.code == "index-reconciliation" && warning.message.starts_with("repo:proj:wiki:")
+        }),
+        "ground must register the wiki before returning: {:?}",
+        result.response.warnings,
     );
 
+    drop(held);
     let stats = poll_indexed_files_above_zero(&client, &repo_root).await;
     assert_eq!(
         stats.indexed_files, 1,
