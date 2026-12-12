@@ -22,10 +22,14 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# One nightly run at a time; a newer push cancels an in-flight build.
+# One nightly run at a time. A run in progress always finishes: a run takes
+# about 50 minutes, and cancelling it on each push cancelled 41 of 60 runs and
+# left the `nightly` release with archives from different commits. GitHub
+# keeps only the newest waiting run for the group, so the newest commit runs
+# next and older waiting runs are replaced.
 concurrency:
   group: nightly-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -244,13 +248,16 @@ jobs:
         # visible in the log instead of npm's hidden debug file. prefer-online
         # keeps retries from replaying a cached registry miss. The macOS leg
         # has nothing to wait on except the ubuntu publish; the retry loop IS
-        # the synchronization.
+        # the synchronization. The budget is 30 attempts 30 seconds apart
+        # (about 15 minutes): in run 478 the registry served the version only
+        # 5 minutes 9 seconds after `npm publish` returned, so 10 attempts
+        # (about 4.5 minutes) failed with ETARGET.
         env:
           npm_config_foreground_scripts: "true"
           npm_config_prefer_online: "true"
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 10); do
+          for attempt in $(seq 1 30); do
             set +e
             output=$(npx --yes "${PKG}@${VERSION}" --version 2>stderr.txt)
             code=$?
@@ -263,5 +270,5 @@ jobs:
             fi
             sleep 30
           done
-          echo "smoke test FAILED after 10 attempts (expected 'hallouminate <semver>' on stdout)"
+          echo "smoke test FAILED after 30 attempts (expected 'hallouminate <semver>' on stdout)"
           exit 1

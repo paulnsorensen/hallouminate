@@ -23,6 +23,7 @@ for each release window.
 ### Fixed
 
 - Daemon: after an upgrade replaces the binary, a respawn starts the upgraded binary when it can find it. Before, an npm upgrade made each running MCP server fail with `No such file or directory (os error 2)`. When the upgraded binary cannot be found, a respawn on Linux starts the old binary image and logs a warning; restart the MCP server to load the upgrade
+- Nightly releases: new pushes no longer interrupt uploads and leave downloads from different commits. Install checks wait longer for npm to serve the new version
 
 ### Security
 
