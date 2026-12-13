@@ -1649,10 +1649,10 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "source-title probe miss is a warning",
         "findability-measure",
         "findability-measure · — · <rank-1 count>/<page count>",
-        "Keep independent claims.",
+        "Write source pages before the topic pages that cite them",
         "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
-        "The check passes when exactly one",
-        "Search ranking and phrase-hit counts cannot",
+        "lists the page just written",
+        "A search result cannot prove that no other page owns the URL",
     ] {
         assert!(
             skill.contains(required),
@@ -1663,6 +1663,7 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
     for retired in [
         "Exact topic-identity and source-title probes require",
         "search the corpus for both the canonical URL and",
+        "compute the rollback set",
     ] {
         assert!(
             !skill.contains(retired),
@@ -1672,79 +1673,59 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
 }
 
 #[test]
-fn wiki_ingest_helper_failure_requires_complete_source_identity() {
+fn wiki_ingest_helper_failure_reruns_the_bundled_source_or_blocks() {
     let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
     let skill = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let fallback = skill
         .split_once("On any other failure, including a launcher failure")
         .expect("wiki-ingest needs a non-argument helper failure path")
-        .1;
-    let fallback = fallback
+        .1
         .split_once("The source page keeps")
         .expect("wiki-ingest needs a bounded source-identity section")
         .0;
 
     for required in [
-        "list_tree { corpus, cwd }",
-        "recursively enumerate every `sources/` Markdown page",
-        "ignore generated `index.md`",
-        "read_markdown { corpus, path, cwd }",
-        "`Canonical source:` line",
-        "outside code fences",
-        "same URL normalization",
-        "zero owners",
-        "one owner",
-        "multiple owners",
-        "listing, any read, or identity is inconclusive",
-        "slug is not found",
+        "uv run --locked --project <this-skill-dir>",
+        "<this-skill-dir>/ingest_ledger.py source-key",
+        "return `blocked` for the",
+        "never fall back to a search",
     ] {
         assert!(
             fallback.contains(required),
             "wiki-ingest fallback lacks: {required}"
         );
     }
-    assert!(!fallback.contains("ground { query: \"<canonical-url>\""));
+    for retired in ["ground { query:", "list_tree {"] {
+        assert!(
+            !fallback.contains(retired),
+            "wiki-ingest fallback keeps retired step: {retired}"
+        );
+    }
 }
 
 #[test]
-fn wiki_ingest_identity_rollback_closes_source_dependencies_before_mutation() {
+fn wiki_ingest_confirms_source_identity_before_topic_writes() {
     let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
     let skill = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    let post_write = skill
+    let source_first = skill
+        .split_once("Write source pages before the topic pages that cite them")
+        .expect("wiki-ingest needs a source-first write order")
+        .1
         .split_once("Before journaling, verify the complete topic-and-source write set")
-        .expect("wiki-ingest needs post-write source verification")
-        .1
-        .split_once("2. Run the unchanged frozen probes")
-        .expect("wiki-ingest needs a bounded source verification step")
-        .0;
-    assert!(post_write.contains("The check passes when exactly one"));
-    assert!(post_write.contains("actual source-page path just written"));
-    assert!(post_write.contains("incomplete listing"));
-
-    let rollback = post_write
-        .split_once("When the check fails, compute the rollback set")
-        .expect("wiki-ingest needs an identity rollback rule")
-        .1
-        .split_once("Return `blocked` for each claim in the set")
-        .expect("wiki-ingest needs a bounded rollback rule")
+        .expect("wiki-ingest needs the source-first step before the probes")
         .0;
 
     for required in [
-        "before restoring or deleting any page",
-        "all claims that wrote an affected page",
-        "additional source page",
-        "dependents of that source page",
-        "dangling link",
-        "Repeat until no claim joins",
-        "oldest preimage",
-        "A, B, and C",
-        "keep D",
+        "`source-key --url` again",
+        "lists the page just written",
+        "Return `blocked` for every claim that cites it",
+        "Write the topic pages of the claims that are not blocked",
     ] {
         assert!(
-            rollback.contains(required),
-            "wiki-ingest rollback lacks: {required}"
+            source_first.contains(required),
+            "wiki-ingest source-first step lacks: {required}"
         );
     }
 }
