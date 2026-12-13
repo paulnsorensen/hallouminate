@@ -7,6 +7,23 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+enum LeaseEvent {
+    Wait,
+    Start,
+    Finish,
+}
+
+impl LeaseEvent {
+    fn as_str(self) -> &'static str {
+        match self {
+            LeaseEvent::Wait => "wait",
+            LeaseEvent::Start => "start",
+            LeaseEvent::Finish => "finish",
+        }
+    }
+}
+
 fn run_git(worktree: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .args(args)
@@ -309,12 +326,12 @@ if command[0] != "fmt":
     let primary = primary.canonicalize().expect("canonical primary worktree");
     let linked = linked.canonicalize().expect("canonical linked worktree");
     let expected = [
-        ("wait", &primary),
-        ("start", &primary),
-        ("wait", &linked),
-        ("finish", &primary),
-        ("start", &linked),
-        ("finish", &linked),
+        (LeaseEvent::Wait, &primary),
+        (LeaseEvent::Start, &primary),
+        (LeaseEvent::Wait, &linked),
+        (LeaseEvent::Finish, &primary),
+        (LeaseEvent::Start, &linked),
+        (LeaseEvent::Finish, &linked),
     ];
     assert_eq!(records.len(), expected.len());
     let full_command = serde_json::json!([
@@ -349,21 +366,20 @@ if command[0] != "fmt":
         );
         assert!(record["pid"].as_u64().expect("PID") > 0);
         assert_eq!(record["worktree"].as_str(), worktree.to_str());
-        assert_eq!(record["event"], event);
+        assert_eq!(record["event"], event.as_str());
         match event {
-            "wait" => {}
-            "start" => {
+            LeaseEvent::Wait => {}
+            LeaseEvent::Start => {
                 assert_eq!(record["jobs"], 1);
                 let wait = record["wait_seconds"].as_f64().expect("wait duration");
                 if worktree == &linked {
                     assert!(wait > 0.1, "linked worktree recorded {wait}s waiting");
                 }
             }
-            "finish" => {
+            LeaseEvent::Finish => {
                 assert_eq!(record["exit_status"], 0);
                 assert!(record["duration_seconds"].as_f64().expect("duration") > 0.0);
             }
-            other => panic!("unexpected event: {other}"),
         }
     }
 
