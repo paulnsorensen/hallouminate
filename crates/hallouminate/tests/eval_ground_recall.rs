@@ -1634,7 +1634,8 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
 
     for required in [
         "`sources/<slug>.md` page",
-        "search the corpus for both the canonical URL and",
+        "ingest-ledger source-key",
+        "never as a reuse",
         "The exact title, publisher or author, source type, date, contribution, and canonical URL",
         "During claim decomposition, before any drafting, freeze the retrieval probes",
         "Before journaling, verify the complete topic-and-source write set with the frozen probes",
@@ -1644,10 +1645,87 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "restore every overwritten page from its preimage",
         "`written-with-retrieval-warning`",
         "observed top three",
+        "ingest-ledger title-rank",
+        "source-title probe miss is a warning",
+        "findability-measure",
+        "findability-measure · — · <rank-1 count>/<page count>",
+        "Write source pages before the topic pages that cite them",
+        "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
+        "lists the page just written",
+        "A search result cannot prove that no other page owns the URL",
     ] {
         assert!(
             skill.contains(required),
             "wiki-ingest lacks policy: {required}"
+        );
+    }
+
+    for retired in [
+        "Exact topic-identity and source-title probes require",
+        "search the corpus for both the canonical URL and",
+        "compute the rollback set",
+    ] {
+        assert!(
+            !skill.contains(retired),
+            "wiki-ingest keeps retired policy: {retired}"
+        );
+    }
+}
+
+#[test]
+fn wiki_ingest_helper_failure_reruns_the_bundled_source_or_blocks() {
+    let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
+    let skill = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let fallback = skill
+        .split_once("On any other failure, including a launcher failure")
+        .expect("wiki-ingest needs a non-argument helper failure path")
+        .1
+        .split_once("The source page keeps")
+        .expect("wiki-ingest needs a bounded source-identity section")
+        .0;
+
+    for required in [
+        "uv run --locked --project <this-skill-dir>",
+        "<this-skill-dir>/ingest_ledger.py source-key",
+        "return `blocked` for the",
+        "never fall back to a search",
+    ] {
+        assert!(
+            fallback.contains(required),
+            "wiki-ingest fallback lacks: {required}"
+        );
+    }
+    for retired in ["ground { query:", "list_tree {"] {
+        assert!(
+            !fallback.contains(retired),
+            "wiki-ingest fallback keeps retired step: {retired}"
+        );
+    }
+}
+
+#[test]
+fn wiki_ingest_confirms_source_identity_before_topic_writes() {
+    let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
+    let skill = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let source_first = skill
+        .split_once("Write source pages before the topic pages that cite them")
+        .expect("wiki-ingest needs a source-first write order")
+        .1
+        .split_once("Before journaling, verify the complete topic-and-source write set")
+        .expect("wiki-ingest needs the source-first step before the probes")
+        .0;
+
+    for required in [
+        "`source-key --url` again",
+        "lists the page just written",
+        "Return `blocked` for every claim that cites it",
+        "Write the topic pages of the claims that are not blocked",
+    ] {
+        assert!(
+            source_first.contains(required),
+            "wiki-ingest source-first step lacks: {required}"
         );
     }
 }

@@ -1,5 +1,4 @@
 # Pins the toolchain for local dev and CI.
-# The MSRV is `rust-version` in Cargo.toml. lancedb 0.41 and lance 14
-# require rustc 1.94, so the channel must not go below 1.94.
+# See `rust-version` in Cargo.toml for the minimum Rust version for source builds.
 [toolchain]
 channel = "1.100"
