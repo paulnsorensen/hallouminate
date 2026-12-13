@@ -192,23 +192,8 @@ fn log_writer(
     pid: u32,
     config: &hallouminate_config::LoggingConfig,
 ) -> anyhow::Result<(NonBlocking, LogGuard)> {
-    std::fs::create_dir_all(dir)?;
-    if let Err(error) = reap_legacy_dated_logs(dir) {
-        report_once("remove legacy log files", &error);
-    }
-    if let Err(error) = prune(dir, None, config) {
-        report_once("prune log files", &error);
-    }
-    let slot = Arc::new(Mutex::new(Slot::Unopened));
-    let sink = LogSink {
-        dir: dir.to_path_buf(),
-        role,
-        pid,
-        config: *config,
-        slot: Arc::clone(&slot),
-        stderr: StderrFallback::new(config.max_file_bytes),
-        reported_oversize: false,
-    };
+    let sink = log_sink(dir, role, pid, config)?;
+    let slot = Arc::clone(&sink.slot);
     // Stay lossy so a full log buffer does not block a tokio worker.
     // WorkerGuard attempts a bounded flush when LogGuard drops.
     let (writer, worker) = NonBlockingBuilder::default().finish(sink);
@@ -218,6 +203,31 @@ fn log_writer(
         slot,
     };
     Ok((writer, guard))
+}
+
+/// Prepare `dir` and return the synchronous sink that `log_writer` wraps.
+fn log_sink(
+    dir: &Path,
+    role: LogRole,
+    pid: u32,
+    config: &hallouminate_config::LoggingConfig,
+) -> anyhow::Result<LogSink> {
+    std::fs::create_dir_all(dir)?;
+    if let Err(error) = reap_legacy_dated_logs(dir) {
+        report_once("remove legacy log files", &error);
+    }
+    if let Err(error) = prune(dir, None, config) {
+        report_once("prune log files", &error);
+    }
+    Ok(LogSink {
+        dir: dir.to_path_buf(),
+        role,
+        pid,
+        config: *config,
+        slot: Arc::new(Mutex::new(Slot::Unopened)),
+        stderr: StderrFallback::new(config.max_file_bytes),
+        reported_oversize: false,
+    })
 }
 
 /// Base name shared by one writer's active file, archives, and lock file.
@@ -1557,13 +1567,14 @@ mod tests {
                     ..LoggingConfig::default()
                 };
                 let pid = std::process::id();
-                let (writer, guard) = log_writer(&dir, LogRole::Serve, pid, &config)?;
-                let mut writer = writer.make_writer();
+                // Write through the synchronous sink. The non-blocking writer
+                // flushes for only a bounded time at shutdown, so slow
+                // retention passes could drop queued lines before exit.
+                let mut sink = log_sink(&dir, LogRole::Serve, pid, &config)?;
                 for index in 0..CHILD_LINES {
-                    writer.write_all(format!("p{pid}-{index:04}\n").as_bytes())?;
+                    sink.write_all(format!("p{pid}-{index:04}\n").as_bytes())?;
                 }
-                drop(writer);
-                drop(guard);
+                drop(sink);
                 Ok(())
             }
             "hold" => {
@@ -1871,6 +1882,10 @@ mod tests {
     fn concurrent_writer_processes_keep_complete_ordered_files() -> anyhow::Result<()> {
         const CHILDREN: usize = 4;
         let dir = tempfile::tempdir()?;
+        // Stall the first retention passes so that each rotation is slow. The
+        // children must still keep every line.
+        let retention = open_lock_file(&dir.path().join(RETENTION_LOCK))?;
+        retention.lock()?;
         let mut children = Vec::new();
         for _ in 0..CHILDREN {
             let child = child_command("write", dir.path())?
@@ -1879,6 +1894,8 @@ mod tests {
                 .spawn()?;
             children.push(child);
         }
+        std::thread::sleep(Duration::from_secs(2));
+        drop(retention);
         let mut pids = Vec::new();
         for mut child in children {
             pids.push(child.id());
