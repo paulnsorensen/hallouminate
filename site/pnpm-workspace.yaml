@@ -3,3 +3,8 @@ allowBuilds:
 onlyBuiltDependencies:
   - sharp
   - esbuild
+overrides:
+  # GHSA-4x64-245j-54h4: css-what before 8.1.0 lets selectors escape their
+  # rule. astro pulls it in through svgo, whose latest release still asks
+  # for ^7. Drop this once svgo depends on css-what 8.1.0 or later.
+  css-what: ^8.1.0
