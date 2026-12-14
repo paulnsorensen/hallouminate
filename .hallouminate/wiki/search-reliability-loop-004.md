@@ -2,7 +2,7 @@
 
 ## ADR-004: Identify wiki-ingest source pages by key, and measure title findability  [status: accepted]
 
-ADR-004 changes how the `wiki-ingest` skill finds the `sources/<slug>.md` page for one external source. It supersedes the source-title part of [ADR-001](./search-reliability-loop-001.md). The topic-identity probe and its rollback stay as ADR-001 records them.
+ADR-004 changes how the `wiki-ingest` skill finds the `sources/<slug>.md` page for one external source. It supersedes the source-title part of [ADR-001](./search-reliability-loop-001.md). [ADR-005](./search-reliability-loop-005.md) later replaced the topic-identity rollback and the clash case of the post-write identity check: a `clash` now merges true duplicates or gives each source a distinct canonical URL.
 
 - **Context:** ADR-001 made the source-title probe a write gate. The new source page had to rank first for its exact title, or the skill rolled back and returned `blocked`. A generic title cannot pass that gate. In the cheez-wiki corpus on 2026-11-30, 5 to 6 of 347 source pages missed rank 1. The page titled "Pricing" ranked 7. The old dedup also reused a page on a title match alone. So two different sources titled "Pricing" could merge into one page.
 - **Decision:** Source-page identity is a direct key lookup with no ranking. The bundled `ingest-ledger source-key` command reads the `sources/` directory on disk (`plugins/hallouminate/skills/wiki-ingest/ingest_ledger.py`). It matches the URL on each page's `Canonical source:` line, or the slug when the source has no URL. It returns `missing`, `unique`, or `clash`. The skill runs it before a write to decide reuse. The skill writes source pages before the topic pages that cite them. It runs `source-key` again on each new URL source page, before any topic page is written. A failed check restores or deletes only that source page and returns `blocked` for every claim that cites it. Those claims write no topic page, so no rollback can leave a link to a deleted source. This replaced a fixed-point rollback over claims, which an agent had to compute from prose for a rare failure. A title-only search match is a page to read, never a reuse.
@@ -20,4 +20,4 @@ Other corpus tools key source identity on a stable identifier, not on search ran
 [^langchain]: https://python.langchain.com/docs/how_to/indexing/
 [^bbt]: https://retorque.re/zotero-better-bibtex/citing/
 
-_Source: wiki-ingest-source-identity spec and owner decision of 2026-11-30 · Updated: 2026-12-13 · Supersedes: the source-title consequence of ADR-001_
+_Source: wiki-ingest-source-identity spec and owner decision of 2026-11-30 · Updated: 2026-12-14 · Supersedes: the source-title consequence of ADR-001_

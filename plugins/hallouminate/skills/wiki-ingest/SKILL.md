@@ -70,8 +70,8 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
   Otherwise, choose a new slug. Then run the lookup again.
 - `missing` → create the page. For a source with no URL, first search for its exact title.
   Read each hit. Reuse a hit only when its `Canonical source:` line names the same source.
-- `clash` → two or more pages claim the URL. Return `blocked` for the claim.
-  List every page in the report. Write no page for the claim.
+- `clash` → two or more pages claim the URL. Resolve it with **Resolve a URL clash** in Phase 4
+  before you write any page for the claim.
 - Treat a search hit on the exact source title as a page to read, never as a reuse. A title
   match alone never reuses a page, because two sources can share a title such as "Pricing".
 - Exit 2 means a bad argument. Fix the call. On any other failure, including a launcher failure
@@ -83,8 +83,9 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
     python <this-skill-dir>/ingest_ledger.py source-key <sources-dir> --url <canonical-url>
   ```
 
-  This needs `uv` and, on its first run, network. If it also fails, return `blocked` for the
-  claim and write no page for it. A search result cannot prove that no other page owns the URL,
+  This needs `uv` and, on its first run, network. If it also fails, apply **Block a source**
+  (Phase 4): return `blocked` for the claims that cite the source and write no page for it.
+  A search result cannot prove that no other page owns the URL,
   so never fall back to a search, and never reuse a page on a phrase or title match alone.
   - Never reuse a page on a phrase or title match alone.
 
@@ -270,19 +271,75 @@ Apply each decision through the safe update loop:
   `_Source: <where this came from> · Updated: <date> · Supersedes: <if any>_`
   Freshness is a first-class signal — stale pages produce confident-wrong answers.
 
+**Merge two pages.** A merge folds one page into a survivor and removes the other page. When
+more than two pages are duplicates, merge each one into the same survivor.
+
+1. `read_markdown` both pages. Fold the removed page's content into the survivor through the
+   merge loop above, and send each assertion that conflicts with the survivor through Phase 3a.
+   Then `add_markdown { overwrite: true }` the survivor. Record
+   `Supersedes: <removed path> · <date>` in the survivor's provenance footer.
+2. `read_markdown` the survivor again. Confirm that it holds every claim of the removed page,
+   as text or as a flagged conflict.
+3. Find every page that links to the removed page: `backlinks` on its path, a `ground` phrase
+   search (`match: "phrase"`, `output: "counts"`, corpus pinned) for its file stem, and a scan
+   of the wiki files on disk for the stem. `backlinks` sees only `[[wikilinks]]`, and the index
+   does not search footnote definitions. Change a link only when its target, resolved from the
+   linking page, is the removed path; the survivor's own `Supersedes:` footer also matches the
+   stem and is not a link. Point every such `[[wikilink]]`, Markdown link, and footnote link at
+   the survivor. A relinked page gets a new `Updated:` date and no log row of its own.
+4. Then rebind every frozen probe of the run that expects the removed page to the survivor,
+   with unchanged query strings. A rebound exact topic-identity probe whose query is not the
+   survivor's H1 then requires the survivor within the top 3, like a natural question. Point
+   every pending draft of the run that links the removed page at the survivor.
+5. Delete the removed page with `delete_markdown`.
+6. Append one row: `<date> · <source-hash> · pages-merged · <survivor> · removed <removed path>`.
+
+When step 2 finds a missing claim, the link search returns a `counts-truncated` or
+`phrase-truncated` warning, or a write after step 1 fails, stop the merge. Keep the removed
+page, report the failed step and the action that would unblock it, and return `blocked` for
+the claim. Append no `pages-merged` row. The source then gets no completion row, so the next
+run resumes it as `partial`.
+
+**Resolve a URL clash.** A `source-key` `clash`, before or after a write, never ends a claim by
+itself. Resolve a clash at most once per claim. Read every page that claims the URL:
+
+- When the pages record the same source, meaning the same title and the same publisher or
+  author, merge them with **Merge two pages**. The survivor is the page with more inbound
+  links, counted with the link search of merge step 3, then the lower path. Rerun
+  `source-key --url` and require `unique` on the survivor. The claim cites the survivor. Then
+  continue the claim.
+- When the pages record different sources, give each page a distinct canonical URL that names
+  its own source, such as a versioned, archived, or deep-link URL that the source itself
+  publishes. Never invent a query string or a fragment; `source-key` drops fragments. Rewrite
+  each page's `Canonical source:` line, rerun `source-key --url` on each new URL, and require
+  `unique` on each. Append one row per page:
+  `<date> · <source-hash> · source-url-changed · <page> · <old URL> → <new URL>`. The claim
+  cites the page that records its own source, at that page's new URL. Then continue.
+- When no distinct URL can be found for a page, or a recheck does not return `unique`, apply
+  **Block a source** to the URL. End the report with a question that names every page, and
+  ask the owner which page owns the URL.
+
 **Source pages first.** Write source pages before the topic pages that cite them:
 
 1. Write each new or changed source page in the write set. For each one with a canonical URL, run
    `source-key --url` again, or its `uv` fallback. A slug source needs no second check, because
    the pre-write lookup settled its identity.
    - The check passes when the result is `unique` and lists the page just written.
-   - When the check fails or cannot run, restore that source page from its preimage, or delete
-     it when it is new. Return `blocked` for every claim that cites it, and leave those claims
-     out of every topic page. Append no row for the rolled-back write. The source then gets no
-     completion row, so the next run resumes it as `partial`.
+   - When the result is `clash`, resolve it with **Resolve a URL clash**.
+   - When the check cannot run, or its result does not list the page just written, apply
+     **Block a source** to that source page.
    - Keep the other source pages and claims. A source page that passed stays even when a claim
      that cites it is blocked; the next run reuses it.
 2. Write the topic pages of the claims that are not blocked.
+
+**Block a source.** Blocking stops every claim that depends on one source:
+
+- Return `blocked` for every claim that cites it, and leave those claims out of every topic
+  page.
+- Before a write, write no page for the source. After a write, restore the source page just
+  written from its preimage, or delete it when it is new.
+- Report the failure and the action that would unblock it. Append no row for the rolled-back
+  write. The source then gets no completion row, so the next run resumes it as `partial`.
 
 Before journaling, verify the complete topic-and-source write set with the frozen probes:
 
@@ -300,13 +357,23 @@ Before journaling, verify the complete topic-and-source write set with the froze
 
    Output is `rank` (1-based, or `null` when absent), `top3`, and `status` (`ok` only at rank 1,
    otherwise `warning`). Exit 3 means the response cannot be read; treat it as a miss.
-2. If any probe fails, revise only the H1, lead, headings, or section opening once. Do not add
-   keyword lists. Rerun the identical frozen probes after that single bounded revision.
-3. If the exact topic-identity probe still fails,
-   restore every overwritten page from its preimage, delete every new page from the write set,
-   return `blocked`, and do not append a journal row for the rolled-back writes.
-4. A source-title probe miss is a warning, never a rollback. If only the source-title, natural,
-   or central-claim probes still fail, preserve the valid pages and return
+2. For each exact topic-identity probe, read every page in its top 3 other than the intended
+   page; when the probe fails, this includes the page that ranked first. Source pages,
+   `index.md`, `log.md`, and a page that only links to the intended page
+   never count as the same topic.
+   - When a page has an H1 and lead that name the topic of the frozen probe, it duplicates the
+     target page. Merge the two through **Merge two pages**.
+     A page that existed before the run survives over a page this run created. When both or
+     neither existed before the run, the page that ranked higher survives. Wait until the merge
+     writes have reindexed; a `reconciliation pending` warning from `ground` means wait and
+     search again. Then rerun every rebound probe. Merge at most once per probe.
+   - When no page in the top 3 duplicates the target, a passing probe is done and a failing
+     probe goes to step 3. A rerun after one merge that still fails also goes to step 3.
+3. If any probe still fails, revise only the H1, lead, headings, or section opening once. Do not add
+   keyword lists, and never retitle a page that existed before the run. Rerun the identical
+   frozen probes after that single bounded revision.
+4. A source-title probe miss is a warning, never a rollback, and so is any other probe miss after
+   step 3, including an exact topic-identity miss. Preserve every written page and return
    `written-with-retrieval-warning`. Report each failed query, expected page, observed top three,
    and actual rank (including absent). Journal the final `retrieval-warning` disposition only
    after reporting data is complete.
@@ -316,7 +383,7 @@ Then **journal the decision** in `log.md` (append-only, never rewritten):
 > `add_markdown { corpus, path: "log.md", under_heading: "Log", position: "append", content: <row>, cwd }`
 
 where `<row>` is one log row `<date> · <source-hash> · <action> · <target path|—> · <summary>`
-and `action ∈ {skipped-duplicate-hash, skipped-near-duplicate, merged, overwritten, new-page, conflict-flagged, retrieval-warning, ingested, findability-measure}`.
+and `action ∈ {skipped-duplicate-hash, skipped-near-duplicate, merged, overwritten, new-page, conflict-flagged, retrieval-warning, pages-merged, source-url-changed, ingested, findability-measure}`.
 Log **every** decision — including Layer-1 hash skips (the row *is* the ledger Layer 1 scans) and
 **every** flagged contradiction. If `log.md` is absent, scaffold it once with
 `add_markdown { corpus, path: "log.md", content: "# Ingest Log\n\n## Log\n", overwrite: false, cwd }`, then append.
@@ -324,17 +391,19 @@ Whole-file rewrites of `log.md` are forbidden — the only writes are `under_hea
 
 After every claim of the source has a final non-blocked disposition, append one completion row:
 `<date> · <source-hash> · ingested · — · <claim count> claims`. Layer 1 reports `hit` only for
-a source that has this row or a `skipped-duplicate-hash` row. Do not append it while a claim is
-`blocked`, including a claim blocked by a `source-key` clash or a failed identity check; the next
-run then gets `partial` and resumes the source. A Layer-1 `hit` run appends only its
+a source that has this row or a `skipped-duplicate-hash` row; no other action counts as
+completion. Do not append it while a claim is
+`blocked`, including a claim blocked by an unresolved URL clash or a failed identity check; the
+next run then gets `partial` and resumes the source. A Layer-1 `hit` run appends only its
 `skipped-duplicate-hash` row.
 
 The daemon reindexes each written file and refreshes ancestor `index.md` link lists
 automatically; the marker rule in Phase 2 still applies. For edits made **outside** these tools,
 run `index` to re-embed.
 
-Done when every probe has a final disposition, every decision has one log row except writes
-rolled back to `blocked`, and the source has its `ingested` row unless a claim is `blocked`.
+Done when every probe has a final disposition, every decision has one log row (including
+every `pages-merged` row and every `source-url-changed` row) except writes rolled back to
+`blocked`, and the source has its `ingested` row unless a claim is `blocked`.
 
 ## Phase 5 — Report (root / opus)
 
@@ -347,7 +416,9 @@ Summarize per claim in one table, then list every flagged contradiction by name:
 
 `Outcome` is one of: skipped / merged / overwritten / new / conflict-flagged /
 written-with-retrieval-warning / blocked. For retrieval warnings, `Notes` gives the query,
-expected page, observed top three, and actual rank. Note any page that's now large enough to split
+expected page, observed top three, and actual rank. When a page merge removed a page, `Page`
+names the survivor, `Outcome` is `merged` when the survivor existed before the run, and
+`Notes` names the removed page and the survivor. Note any page that's now large enough to split
 (one-topic-per-file drift).
 
 ### Source-title findability measure
