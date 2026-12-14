@@ -68,8 +68,11 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
 - `unique` on `--url` → reuse that page. Do not create a duplicate.
 - `unique` on `--slug` → read that page. Reuse it only when it records the same source.
   Otherwise, choose a new slug. Then run the lookup again.
-- `missing` → create the page. For a source with no URL, first search for its exact title.
-  Read each hit. Reuse a hit only when its `Canonical source:` line names the same source.
+- `missing` → create the page, after one more check. For a URL source, read `log.md` for
+  `source-url-changed` rows whose old URL matches this URL after the same normalization. Read
+  each page those rows name, and reuse the one that records the same source. For a source with
+  no URL, first search for its exact title. Read each hit. Reuse a hit only when its
+  `Canonical source:` line names the same source.
 - `clash` → two or more pages claim the URL. Resolve it with **Resolve a URL clash** in Phase 4
   before you write any page for the claim.
 - Treat a search hit on the exact source title as a page to read, never as a reuse. A title
@@ -276,6 +279,8 @@ more than two pages are duplicates, merge each one into the same survivor.
 
 1. `read_markdown` both pages. Fold the removed page's content into the survivor through the
    merge loop above, and send each assertion that conflicts with the survivor through Phase 3a.
+   Rebase each relative Markdown link and footnote target in the moved content from the removed
+   page's directory to the survivor's directory, so it still points at the same file.
    Then `add_markdown { overwrite: true }` the survivor. Record
    `Supersedes: <removed path> · <date>` in the survivor's provenance footer.
 2. `read_markdown` the survivor again. Confirm that it holds every claim of the removed page,
@@ -283,10 +288,12 @@ more than two pages are duplicates, merge each one into the same survivor.
 3. Find every page that links to the removed page: `backlinks` on its path, a `ground` phrase
    search (`match: "phrase"`, `output: "counts"`, corpus pinned) for its file stem, and a scan
    of the wiki files on disk for the stem. `backlinks` sees only `[[wikilinks]]`, and the index
-   does not search footnote definitions. Change a link only when its target, resolved from the
-   linking page, is the removed path; the survivor's own `Supersedes:` footer also matches the
-   stem and is not a link. Point every such `[[wikilink]]`, Markdown link, and footnote link at
-   the survivor. A relinked page gets a new `Updated:` date and no log row of its own.
+   does not search footnote definitions. Change a link only when it resolves to the removed
+   page. A `[[wikilink]]` resolves by corpus-relative path, or by bare stem when only one page
+   has that stem. A relative Markdown or footnote target resolves from the linking page's
+   directory. The survivor's own `Supersedes:` footer also matches the stem and is not a link.
+   Point every such `[[wikilink]]`, Markdown link, and footnote link at the survivor. A
+   relinked page gets a new `Updated:` date and no log row of its own.
 4. Then rebind every frozen probe of the run that expects the removed page to the survivor,
    with unchanged query strings. A rebound exact topic-identity probe whose query is not the
    survivor's H1 then requires the survivor within the top 3, like a natural question. Point
@@ -361,8 +368,10 @@ Before journaling, verify the complete topic-and-source write set with the froze
    page; when the probe fails, this includes the page that ranked first. Source pages,
    `index.md`, `log.md`, and a page that only links to the intended page
    never count as the same topic.
-   - When a page has an H1 and lead that name the topic of the frozen probe, it duplicates the
-     target page. Merge the two through **Merge two pages**.
+   - When a page's H1 and lead name the same topic as the target page's H1 and lead, and each
+     page covers that topic as a whole, it duplicates the target page. A page that covers the
+     topic in one section of a broader page is never a duplicate, and neither is a target that
+     holds the claim in one section. Merge a duplicate through **Merge two pages**.
      A page that existed before the run survives over a page this run created. When both or
      neither existed before the run, the page that ranked higher survives. Wait until the merge
      writes have reindexed; a `reconciliation pending` warning from `ground` means wait and
