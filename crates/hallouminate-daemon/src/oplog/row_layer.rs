@@ -469,17 +469,24 @@ mod tests {
 
     use super::*;
 
-    fn production_subscriber(dir: &Path) -> impl Subscriber + Send + Sync {
+    fn production_subscriber(log: &OpLog) -> impl Subscriber + Send + Sync {
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(std::io::sink)
                     .with_filter(EnvFilter::new("hallouminate=info")),
             )
-            .with(layer(OpLog::in_dir(dir, &LoggingConfig::default())))
+            .with(layer(log.clone()))
     }
 
-    fn single_row(dir: &Path) -> OperationRecord {
+    fn test_log(dir: &Path) -> OpLog {
+        OpLog::in_dir(dir, &LoggingConfig::default())
+    }
+
+    /// Another thread's dispatcher registration can hold the subscriber past
+    /// `with_default`, so its drop does not prove the row is written.
+    fn single_row(log: &OpLog, dir: &Path) -> OperationRecord {
+        log.flush();
         let mut rows = Vec::new();
         for entry in std::fs::read_dir(dir).expect("read log dir") {
             let path = entry.expect("log dir entry").path();
@@ -522,14 +529,15 @@ mod tests {
     #[test]
     fn stage_after_an_unanswered_enabled_call_reaches_the_row() {
         let dir = tempfile::tempdir().expect("tempdir");
-        tracing::subscriber::with_default(production_subscriber(dir.path()), || {
+        let log = test_log(dir.path());
+        tracing::subscriber::with_default(production_subscriber(&log), || {
             let root = root_span(&RequestId::generate(), "ground", None);
             let _entered = root.enter();
             tracing::dispatcher::get_default(|dispatch| dispatch.enabled(&ELSEWHERE));
             drop(stage("fuse"));
             record_outcome(&root, Outcome::Ok);
         });
-        let row = single_row(dir.path());
+        let row = single_row(&log, dir.path());
         let RecordKind::DaemonOp(DaemonOpFields {
             stages,
             warning_count: _,
@@ -544,13 +552,14 @@ mod tests {
     #[test]
     fn duration_ends_when_the_outcome_is_recorded() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let log = test_log(dir.path());
         let after_outcome = Duration::from_millis(300);
-        tracing::subscriber::with_default(production_subscriber(dir.path()), || {
+        tracing::subscriber::with_default(production_subscriber(&log), || {
             let root = root_span(&RequestId::generate(), "ping", None);
             record_outcome(&root, Outcome::Ok);
             std::thread::sleep(after_outcome);
         });
-        let row = single_row(dir.path());
+        let row = single_row(&log, dir.path());
         assert!(
             row.duration_ms < Millis::from_duration(after_outcome),
             "duration includes the time after the outcome: {row:?}"
@@ -560,8 +569,9 @@ mod tests {
     #[test]
     fn stage_open_past_the_outcome_ends_at_the_outcome() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let log = test_log(dir.path());
         let after_outcome = Duration::from_millis(300);
-        tracing::subscriber::with_default(production_subscriber(dir.path()), || {
+        tracing::subscriber::with_default(production_subscriber(&log), || {
             let root = root_span(&RequestId::generate(), "ground", None);
             let entered = root.enter();
             let fuse = stage("fuse");
@@ -570,7 +580,7 @@ mod tests {
             drop(fuse);
             drop(entered);
         });
-        let row = single_row(dir.path());
+        let row = single_row(&log, dir.path());
         let RecordKind::DaemonOp(DaemonOpFields {
             stages,
             warning_count: _,
@@ -590,15 +600,16 @@ mod tests {
     #[test]
     fn timestamp_is_taken_when_the_outcome_is_recorded() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let log = test_log(dir.path());
         let mut close_time = None;
-        tracing::subscriber::with_default(production_subscriber(dir.path()), || {
+        tracing::subscriber::with_default(production_subscriber(&log), || {
             let root = root_span(&RequestId::generate(), "ping", None);
             record_outcome(&root, Outcome::Ok);
             std::thread::sleep(Duration::from_millis(50));
             close_time = Some(Utc::now());
         });
         let close_time = close_time.expect("closure ran");
-        let row = single_row(dir.path());
+        let row = single_row(&log, dir.path());
         assert!(
             row.ts <= close_time - chrono::Duration::milliseconds(25),
             "ts follows the span close, not the outcome: {row:?} close {close_time}"
