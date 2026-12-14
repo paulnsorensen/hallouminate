@@ -64,6 +64,17 @@
       "matchPackageNames": ["arrow"],
       "matchUpdateTypes": ["major"],
       "enabled": false
+    },
+    {
+      "description": "A wedge-packaged skill locks a hash of its uv.lock, so a lock change needs `wedge lock` in the same PR or the wedge check fails on main (#949). Weekly lockfile maintenance automerges and cannot run wedge, so it skips the skill lockfiles",
+      "matchFileNames": ["plugins/hallouminate/skills/**"],
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "enabled": false
+    },
+    {
+      "description": "A dependency update for a wedge-packaged skill also needs `wedge lock`, so a human merges it after refreshing the lock. See .github/workflows/wedge.yml",
+      "matchFileNames": ["plugins/hallouminate/skills/**"],
+      "automerge": false
     }
   ]
 }
