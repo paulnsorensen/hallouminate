@@ -1642,7 +1642,6 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "require the intended page at rank 1",
         "require it within the top 3",
         "revise only the H1, lead, headings, or section opening once",
-        "restore every overwritten page from its preimage",
         "`written-with-retrieval-warning`",
         "observed top three",
         "ingest-ledger title-rank",
@@ -1650,9 +1649,34 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "findability-measure",
         "findability-measure · — · <rank-1 count>/<page count>",
         "Write source pages before the topic pages that cite them",
-        "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
         "lists the page just written",
         "A search result cannot prove that no other page owns the URL",
+        "· pages-merged · <survivor> · removed <removed path>",
+        "read every page in its top 3 other than the intended",
+        "a page that only links to the intended page",
+        "never count as the same topic",
+        "page covers that topic as a whole",
+        "is never a duplicate",
+        "Rebase each relative Markdown link and footnote target",
+        "or by bare stem when only one page",
+        "`source-url-changed` rows whose old URL matches this URL",
+        "A page that existed before the run survives",
+        "Merge at most once per probe",
+        "rebind every frozen probe",
+        "requires the survivor within the top 3",
+        "never retitle a page that existed before the run",
+        "Supersedes: <removed path>",
+        "Confirm that it holds every claim of the removed page",
+        "`output: \"counts\"`",
+        "stop the merge. Keep the removed",
+        "record the same source",
+        "Resolve a clash at most once per claim",
+        "distinct canonical URL",
+        "source-url-changed",
+        "ask the owner which page owns the URL",
+        "including an exact topic-identity miss",
+        "no other action counts as",
+        "every `pages-merged` row",
     ] {
         assert!(
             skill.contains(required),
@@ -1664,10 +1688,31 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
         "Exact topic-identity and source-title probes require",
         "search the corpus for both the canonical URL and",
         "compute the rollback set",
+        "restore every overwritten page from its preimage",
+        "`clash` → two or more pages claim the URL. Return `blocked` for the claim.",
     ] {
         assert!(
             !skill.contains(retired),
             "wiki-ingest keeps retired policy: {retired}"
+        );
+    }
+
+    let verification = skill
+        .split_once("For each exact topic-identity probe")
+        .expect("wiki-ingest needs the topic-identity verification step")
+        .1
+        .split_once("Then **journal the decision**")
+        .expect("wiki-ingest needs the journal step after verification")
+        .0;
+    for retired in [
+        "restore",
+        "preimage",
+        "delete every new page",
+        "Return `blocked`",
+    ] {
+        assert!(
+            !verification.contains(retired),
+            "wiki-ingest verification keeps a topic rollback: {retired}"
         );
     }
 }
@@ -1720,6 +1765,8 @@ fn wiki_ingest_confirms_source_identity_before_topic_writes() {
     for required in [
         "`source-key --url` again",
         "lists the page just written",
+        "When the result is `clash`, resolve it with **Resolve a URL clash**",
+        "When the check cannot run, or its result does not list the page just written",
         "Return `blocked` for every claim that cites it",
         "Write the topic pages of the claims that are not blocked",
     ] {
