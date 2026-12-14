@@ -1,8 +1,8 @@
 {
-  "asset": "ingest-ledger-8dc494daf81c.pyz",
-  "content_sha256": "8dc494daf81ccde4836f463dd17b11c8a4c9995bc9b349b9ce3ddfbe9c38125c",
+  "asset": "ingest-ledger-9e746c1a0755.pyz",
+  "content_sha256": "9e746c1a07556cf329c8d2f52c5f809683eca75b230de4219b8847597bb7e7c5",
   "format": 10,
-  "key": "4dea71ab34d4e5e0053ea659391ea1a8eff600e150eba57394cb579f9bc72451",
+  "key": "43b82e30ca5a0497b1d210eb2f2b5fc69cf0b3ea925a130b418171c40089c0ba",
   "name": "ingest-ledger",
   "release": "wedge",
   "repo": "paulnsorensen/hallouminate"
