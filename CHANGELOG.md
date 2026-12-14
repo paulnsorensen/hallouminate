@@ -19,7 +19,7 @@ for each release window.
 - Ground: the built-in defaults change to 5 files and 2 chunks per file (were 10 and 3). They apply when a request omits `top_files` or `chunks_per_file` and the config sets no `top_files_default` or `chunks_per_file_default`. `output: "counts"` ignores `top_files` and can list more files. `config init` no longer writes the two default keys
 - MCP: the server instructions open with a short consumer loop and fit in 4,000 chars. The authoring rules move to the `add_markdown` tool description
 - MCP: the `ground` tool description drops from 4,164 to 913 chars. The response shape, score, fallback, and warning-code details move to the MCP page of the docs site
-- Dependencies: calamine 0.39, zip 9.9.0, rmcp 3.12.0, rust_xlsxwriter 0.104, toml 1.2.3, clap 4.6.10, Starlight 0.43.2
+- Dependencies: lancedb 0.42.1 (lance 15, arrow 59), calamine 0.39, zip 9.9.0, rmcp 3.12.1, serde_json 1.0.157, windows-sys 0.101, rust_xlsxwriter 0.105, toml 1.2.3, clap 4.6.10, Starlight 0.43.2
 
 ### Fixed
 
@@ -29,6 +29,7 @@ for each release window.
 ### Security
 
 - Dependencies: bump calamine to 0.39 for RUSTSEC-2026-0628 to stop panics and unbounded allocations on crafted .xls, .xlsb, and .ods files. Replace the yanked pin-project-lite 0.2.17 with 0.2.19
+- Dependencies: bump serde_json to 1.0.157 for RUSTSEC-2026-0649 (a `RawValue` read from a map skipped JSON validation) and RUSTSEC-2026-0650 (deeply nested untrusted input could overflow the stack). Replace the yanked serde 1.0.229 with 1.0.230
 
 ### Upgrade notes
 
