@@ -1,5 +1,5 @@
 use crate::common::CorpusKey;
-use crate::corpus::ClaimMark;
+use crate::corpus::{ClaimMark, LifecycleStatus};
 
 // TEMPORARY (Stage 2b bridge, removed in Stage 2c when PreparedFile.embeddings
 // drops): sourced from the adapter's true home for the embedding dimension.
@@ -79,6 +79,10 @@ pub struct SearchHit {
     pub search_text: String,
     pub summary: String,
     pub keywords: Vec<String>,
+    /// Lifecycle status from the indexed page frontmatter.
+    pub status: Option<LifecycleStatus>,
+    /// Last verification label from the indexed page frontmatter, as display text.
+    pub last_verified: Option<String>,
     /// `0.0` until `domain::search` fuses this hit's per-signal ranks and
     /// overwrites it with the RRF score. Never a raw per-signal score.
     pub score: f32,

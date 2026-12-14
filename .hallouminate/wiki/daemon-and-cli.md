@@ -182,21 +182,24 @@ that order. Read ops (`Ping`, `ListCorpora`, `ListFiles`,
 order is invariant — taking write-lane first then per-corpus would be
 the classic deadlock recipe.
 
-Verified request-concurrency model (2026-07-13 audit):
+The daemon limits active connections and shares resources across requests:
 
-- Task-per-connection, capped by a 64-permit semaphore acquired before
-  spawn (`src/app/daemon/server.rs:48,295`); 4MiB request-line cap and
-  30s read/write IO timeouts per connection (`server.rs:36-42,398-449`).
-- Resources (LanceDB store, tokenizer, embedder) are cached per
-  `ResourceKey = (ground_dir, model, quantized, enabled)`
-  (`src/app/daemon/state.rs:121-136`), built lazily behind a keyed build
-  lock, never evicted (ADR-001: the ONNX arena can't release anyway).
-- Embeds serialize per key on the cached embedder's mutex
-  (`state.rs:156-172`); grounds across keys run genuinely parallel. A
-  bulk index holds the per-key embedder guard for its entire run — see
-  [blocking-inference-offload](blocking-inference-offload.md) (#219),
-  and #216's bounded request-class client timeouts
-  (`crates/hallouminate-daemon/src/client.rs:183-254`).
+- The listener takes one of 64 permits before it starts a connection
+  handler. Each request line is limited to 4 MiB. Reading the request
+  and writing the reply each have a 30-second timeout.[^connections]
+- The daemon caches the store, tokenizer, and optional embedder by
+  `ResourceKey = (ground_dir, model, quantized, enabled)`. It builds
+  overrides on first use under a per-key lock.[^resources] The cache
+  has no idle eviction (see [[ort-arena-retention]]).
+- Each store locks its embedder for one batch, not for an entire bulk
+  index. Different stores can embed in parallel.[^embedding] See
+  [blocking-inference-offload](blocking-inference-offload.md) (#219)
+  and #216's separate client deadlines by request class.[^deadlines]
+
+[^connections]: `crates/hallouminate-daemon/src/server.rs:46,54,647,679-692,767-769,876-879` (`serve_on_listener` and `handle_connection`); `crates/hallouminate-daemon/src/framing.rs:4-13`.
+[^resources]: `crates/hallouminate-daemon/src/state.rs:300-320,398-411,985-993` (`ResourceKey` and `resources_for_with_initializer`).
+[^embedding]: `crates/hallouminate-adapters/src/lance.rs:1309-1325,1998-2000,2717-2718` (`run_embedding_blocking` and its callers).
+[^deadlines]: `crates/hallouminate-daemon/src/client.rs:580-597`.
 
 _Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-07-30 · Supersedes: —_
 

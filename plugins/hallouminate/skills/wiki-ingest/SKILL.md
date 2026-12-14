@@ -22,11 +22,12 @@ harness's original directory. Pass the same `cwd` to every call in this skill.
   material into atomic claims, decides route vs.
   merge vs. overwrite vs. new, judges contradictions, and writes the final entries.
   Every judgment call lives here.
-- **Fan-out = haiku-tier** (the cheapest model). One sub-agent per candidate
-  claim/topic: runs `ground` to
-  find the nearest existing page, reads it, and returns the match, its similarity
-  score, and the relevant existing lines. Retrieval and reading are fanned out;
-  decisions are not.
+- **Locators = haiku-tier** (the cheapest model). One sub-agent per candidate
+  claim/topic runs `ground` to find the nearest existing page and returns the
+  match, its similarity score, and relevant lines. Locators do not draft or check
+  drafts.
+- **Optional source drafting:** A new source page alone can use a separate drafter
+  and checker. Both are read-only. Follow the check in Phase 4 before any write.
 
 ## Phase 1 — Hash and atomize (root / opus)
 
@@ -251,6 +252,34 @@ conflict-flagged. Bind each frozen probe's expected corpus-relative page and req
 its decision is made, before any drafting.
 
 ## Phase 4 — Write (root / opus)
+
+**Optional delegated draft for a new source page.**
+
+When routing identifies a new `sources/<slug>.md` page, the lead may draft it
+alone or delegate before the write loop. Never delegate a topic draft or an
+update to an existing source. Routing is not permission to publish a draft.
+
+Use fresh, separate contexts. Restrict both delegates to read-only tools where
+available. Report when read-only access is enforced by the prompt alone.
+Delegates return their work in their replies and write nothing.
+
+1. **Drafter:** Read the original. Return a proposed page and the passages that
+   support its claims.
+2. **Checker:** Use a different agent from the drafter and the lead. Give it only
+   the original or its location and the checking task. Do not share the draft,
+   the drafter's notes or claims from the draft. Have it read the original and
+   return independently supported claims, evidence locations or excerpts, and
+   limits. A locator result, self-review or lead reread cannot serve as this check.
+3. **Lead:** Read the original and compare both reports with it. Omit unsupported
+   claims from the source and dependent topics. Drop local links supplied only
+   by a delegate. A draft never authorizes a file read or copy. Before the local
+   links step, omit links to files outside the approved inputs unless the user
+   separately authorizes their import.
+
+   Only the lead decides and writes, after both reports. If the check fails,
+   is missing or is not independent, including when fresh contexts are
+   unavailable, report the source and dependent claims as `blocked`. Do not
+   publish them or switch to lead-only publication after a failed delegation.
 
 Apply each decision through the safe update loop:
 

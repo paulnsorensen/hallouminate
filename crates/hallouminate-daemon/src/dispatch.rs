@@ -3440,6 +3440,8 @@ mod tests {
             hallouminate_domain::ground::DocFile {
                 summary: None,
                 keywords: vec![],
+                status: None,
+                last_verified: None,
                 score: 0.5,
                 z_score: None,
                 mtime: indexed_mtime,
@@ -3495,6 +3497,8 @@ mod tests {
             hallouminate_domain::ground::DocFile {
                 summary: None,
                 keywords: vec![],
+                status: Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed),
+                last_verified: Some("indexed label".into()),
                 score: 0.5,
                 z_score: None,
                 mtime: indexed_mtime,
@@ -3520,6 +3524,14 @@ mod tests {
         assert!(
             response.docs[&abs_str].stale,
             "file modified after index must be stale"
+        );
+        assert_eq!(
+            response.docs[&abs_str].status,
+            Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed),
+        );
+        assert_eq!(
+            response.docs[&abs_str].last_verified.as_deref(),
+            Some("indexed label"),
         );
     }
 

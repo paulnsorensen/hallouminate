@@ -1102,6 +1102,8 @@ mod tests {
             search_text: String::new(),
             summary: String::new(),
             keywords: Vec::new(),
+            status: None,
+            last_verified: None,
             score: 0.0,
             mtime_ms: 0,
             claim_marks: Vec::new(),

@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 
+use crate::corpus::LifecycleStatus;
 use crate::ground::types::{DocFile, FileCoverage, GroundResponse, RankedFile};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -155,6 +156,33 @@ fn write_ranked_file_line(buf: &mut String, file: &RankedFile, strip_prefix: Opt
     writeln!(buf).expect("paths line end");
 }
 
+fn write_page_labels(
+    buf: &mut String,
+    status: Option<LifecycleStatus>,
+    last_verified: Option<&str>,
+) {
+    if let Some(status) = status {
+        let status = match status {
+            LifecycleStatus::Draft => "draft",
+            LifecycleStatus::Reviewed => "reviewed",
+            LifecycleStatus::Trusted => "trusted",
+            LifecycleStatus::Deprecated => "deprecated",
+        };
+        writeln!(buf, "  status: {status}").expect("page status");
+    }
+    if let Some(last_verified) = last_verified {
+        buf.push_str("  last_verified: ");
+        for ch in last_verified.chars() {
+            if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+                buf.extend(ch.escape_default());
+            } else {
+                buf.push(ch);
+            }
+        }
+        buf.push('\n');
+    }
+}
+
 fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Option<&str>) {
     let display_path = display_path(path, strip_prefix);
     if let Some(FileCoverage { chunks, pages }) = doc.coverage {
@@ -169,9 +197,11 @@ fn write_doc_block(buf: &mut String, path: &str, doc: &DocFile, strip_prefix: Op
             None => writeln!(buf),
         }
         .expect("counts line end");
+        write_page_labels(buf, doc.status, doc.last_verified.as_deref());
         return;
     }
     writeln!(buf, "{display_path}  ({score:.3})", score = doc.score,).expect("doc header");
+    write_page_labels(buf, doc.status, doc.last_verified.as_deref());
     if let Some(z) = doc.z_score {
         writeln!(buf, "  z={z:.3}").expect("doc z_score");
     }
@@ -215,6 +245,8 @@ mod tests {
             DocFile {
                 summary: Some("Planner Cognition Research".into()),
                 keywords: vec!["planner".into(), "plan".into()],
+                status: None,
+                last_verified: None,
                 score: 0.873,
                 z_score: None,
                 mtime: "2026-04-30T10:11:23Z".into(),
@@ -684,6 +716,8 @@ mod tests {
             DocFile {
                 summary: None,
                 keywords: vec![],
+                status: None,
+                last_verified: None,
                 score: 0.1,
                 z_score: None,
                 mtime: "2026-04-30T10:11:23Z".into(),
@@ -699,6 +733,8 @@ mod tests {
             DocFile {
                 summary: None,
                 keywords: vec![],
+                status: None,
+                last_verified: None,
                 score: 0.9,
                 z_score: None,
                 mtime: "2026-04-30T10:11:23Z".into(),

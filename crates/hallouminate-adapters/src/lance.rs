@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedder::{EMBEDDING_DIM, EmbedBatch, EmbedRole};
 use hallouminate_domain::common::{CorpusKey, HallouminateError, Result, RetiredRoot};
-use hallouminate_domain::corpus::ClaimMark;
+use hallouminate_domain::corpus::{ClaimMark, LifecycleStatus};
 use hallouminate_domain::embeddings::canonical_model_name;
 use hallouminate_domain::indexer::{
     BatchWriteStats, ChunkStore, ChunkStructure, ContentKey, DerivationFingerprint, EmbeddingsMode,
@@ -710,10 +710,11 @@ fn decode_claim_marks(col: &StringArray, row: usize) -> Vec<ClaimMark> {
 /// Columns `decode_hits` reads. `fts_scan` and `vector_scan` project to
 /// exactly this set so a hit never deserializes the `embedding` vector,
 /// which no caller reads after retrieval.
-const HIT_COLUMNS: [&str; 12] = [
+const HIT_COLUMNS: [&str; 13] = [
     "content_key",
     "ord",
     "summary",
+    "frontmatter",
     "text",
     "search_text",
     "line_start",
@@ -753,6 +754,7 @@ fn decode_hits(
     let claim_marks = string_col(rb, "claim_marks")?;
     let structures = string_col(rb, "structure")?;
     let overlap_bytes = int64_col(rb, "overlap_bytes")?;
+    let frontmatter = string_col(rb, "frontmatter").ok();
     for i in 0..rb.num_rows() {
         let Some(files) = mapped.get(content_key.value(i)) else {
             continue;
@@ -774,6 +776,10 @@ fn decode_hits(
                 }
             }
         };
+        let (status, last_verified) = frontmatter
+            .filter(|column| column.is_valid(i))
+            .map(|column| decode_page_labels(column.value(i)))
+            .unwrap_or_default();
         for file in files {
             out.push(SearchHit {
                 chunk_id: chunk_id_for(&file.file_ref, ord.value(i).max(0) as usize),
@@ -786,6 +792,8 @@ fn decode_hits(
                 search_text: search_text.value(i).to_string(),
                 summary: summary.value(i).to_string(),
                 keywords: decode_list(keywords, i),
+                status,
+                last_verified: last_verified.clone(),
                 // Per-signal scores (FTS relevance, higher-better; vector
                 // distance, lower-better) are mutually incomparable and never
                 // read pre-fusion — `domain::search` overwrites every hit's
@@ -802,6 +810,40 @@ fn decode_hits(
         }
     }
     Ok(())
+}
+
+fn decode_page_labels(frontmatter: &str) -> (Option<LifecycleStatus>, Option<String>) {
+    // The daemon returns the display label in both the outline and structured data.
+    const MAX_DATE_BYTES: usize = 512;
+
+    #[derive(Deserialize)]
+    struct PageLabels {
+        #[serde(default)]
+        status: serde_json::Value,
+        #[serde(default)]
+        last_verified: serde_json::Value,
+    }
+
+    if !frontmatter.trim_start().starts_with('{') {
+        return (None, None);
+    }
+    let Ok(PageLabels {
+        status,
+        last_verified,
+    }) = serde_json::from_str(frontmatter)
+    else {
+        return (None, None);
+    };
+    let status = if status.is_string() {
+        LifecycleStatus::deserialize(status).ok()
+    } else {
+        None
+    };
+    let last_verified = last_verified
+        .as_str()
+        .filter(|value| value.len() <= MAX_DATE_BYTES)
+        .map(str::to_owned);
+    (status, last_verified)
 }
 
 /// Decodes the rows of `rb` like [`decode_hits`] and pairs every hit with the
@@ -5208,6 +5250,46 @@ schema_version = 1
         )
         .expect_err("required column must fail");
         assert_eq!(error.to_string(), "indexer: missing column content_key");
+    }
+
+    #[test]
+    fn page_labels_omit_dates_that_would_exhaust_the_daemon_frame() {
+        let date = "x".repeat(2 * 1024 * 1024);
+        let json = format!(r#"{{"status":"draft","last_verified":"{date}"}}"#);
+        let (status, date) = super::decode_page_labels(&json);
+        assert_eq!(status, Some(super::LifecycleStatus::Draft));
+        assert!(date.is_none());
+    }
+
+    #[test]
+    fn decode_hits_keeps_rows_without_projected_frontmatter() {
+        let mut file = synthetic_prepared("/tmp/missing-frontmatter.md", 1);
+        file.frontmatter = Some(r#"{"status":"reviewed"}"#.into());
+        let key = key_for(&file);
+        let batch = [FileWithEmbeddings {
+            file: &file,
+            key: &key,
+            embeddings: None,
+        }];
+        let rb = build_record_batch(&batch, chunks_schema()).expect("build batch");
+        let frontmatter = rb.schema().index_of("frontmatter").expect("frontmatter");
+        let mut columns: Vec<usize> = (0..rb.num_columns()).collect();
+        columns.remove(frontmatter);
+        let rb = rb.project(&columns).expect("project without frontmatter");
+        let mapped = MappedFiles::from([(
+            key,
+            vec![MappedFile {
+                file_ref: file.file_ref.clone(),
+                mtime_ms: 1,
+            }],
+        )]);
+
+        let mut hits = Vec::new();
+        decode_hits(&rb, &mapped, &file.corpus_key, &mut hits).expect("decode hit");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_ref, file.file_ref);
+        assert_eq!(hits[0].status, None);
+        assert_eq!(hits[0].last_verified, None);
     }
 
     #[test]

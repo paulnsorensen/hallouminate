@@ -10,7 +10,8 @@ use std::path::Path;
 
 use crate::common::{CorpusKey, epoch_millis, file_name};
 use crate::corpus::sandbox::open_existing_file_no_follow;
-use crate::indexer::SearchHit;
+use crate::corpus::{is_frontmatter_fence, split_frontmatter};
+use crate::indexer::{Format, SearchHit, detect_format};
 
 use super::ripgrep::RipgrepHit;
 
@@ -113,24 +114,51 @@ fn read_window(root: &Path, file_ref: &str, start: usize, wanted_end: usize) -> 
             0
         }
     };
-    let mut lines = BufReader::new(file.take(MAX_READ_BYTES)).lines();
+    let mut reader = BufReader::new(file.take(MAX_READ_BYTES));
+    let mut lines = reader.by_ref().lines();
     let mut window: Vec<String> = Vec::new();
     let mut number = 0;
-    while number < wanted_end {
+    let mut header = String::new();
+    // The closing fence can fall outside the window for a match inside the header.
+    while number < wanted_end || !header.is_empty() {
         let Some(next) = lines.next() else {
+            if !header.is_empty() && reader.get_ref().limit() == 0 {
+                window.clear();
+            }
             break;
         };
         let Ok(text) = next else {
-            return None;
+            // The byte limit can split a character after a valid match.
+            let capped_header = !header.is_empty() && reader.get_ref().limit() == 0;
+            if number < wanted_end && !capped_header {
+                return None;
+            }
+            window.clear();
+            break;
         };
         number += 1;
-        if number >= start {
+        if (start..=wanted_end).contains(&number) {
             window.push(truncate_line(&text).to_string());
+        }
+        if number == 1
+            && is_frontmatter_fence(&text)
+            && detect_format(relative, text.as_bytes()) == Some(Format::Markdown)
+        {
+            header.push_str("---\n");
+        } else if !header.is_empty() {
+            header.push_str(&text);
+            header.push('\n');
+            if is_frontmatter_fence(&text) {
+                if !window.is_empty() && split_frontmatter(&header).0.is_some() {
+                    window.clear();
+                }
+                header.clear();
+            }
         }
     }
     Some(LineWindow {
         lines: window,
-        last_line: number,
+        last_line: number.min(wanted_end),
         mtime_ms,
     })
 }
@@ -156,7 +184,13 @@ async fn window_hit(corpus_key: &CorpusKey, file_ref: &str, line: u64) -> Option
     if last_line < line {
         return None;
     }
-    let text = lines.join("\n");
+    let start = last_line + 1 - lines.len();
+    let (start, last_line, text) = if start > line {
+        // The only known match was in the header, not the body after it.
+        (line, line, String::new())
+    } else {
+        (start, last_line, lines.join("\n"))
+    };
     Some(SearchHit {
         chunk_id: format!("lexical-fallback:{file_ref}:{start}"),
         corpus_key: corpus_key.clone(),
@@ -168,6 +202,8 @@ async fn window_hit(corpus_key: &CorpusKey, file_ref: &str, line: u64) -> Option
         text,
         summary: file_name(file_ref),
         keywords: Vec::new(),
+        status: None,
+        last_verified: None,
         score: 0.0,
         mtime_ms,
         claim_marks: Vec::new(),
@@ -175,4 +211,54 @@ async fn window_hit(corpus_key: &CorpusKey, file_ref: &str, line: u64) -> Option
         overlap_bytes: 0,
         z_score: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_READ_BYTES, read_window};
+
+    #[test]
+    fn fallback_uses_the_same_fences_as_indexing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("page.md");
+        for (body, expected) in [
+            ("---\r\r\nowner: private\n---\n# Match\n", &["# Match"][..]),
+            ("---\nowner: private\n---\r\r\n# Match\n", &["# Match"]),
+            ("---\nowner: private\n---\r", &[]),
+            ("---\nowner: [private]\n---\n# Match\n", &["# Match"]),
+        ] {
+            std::fs::write(&file, body).expect("write header");
+            let window =
+                read_window(dir.path(), file.to_str().expect("path"), 1, 4).expect("keep hit");
+            assert_eq!(window.lines, expected, "{body:?}");
+            assert!(super::split_frontmatter(body).0.is_some());
+        }
+    }
+
+    #[test]
+    fn fallback_withholds_unresolved_header_but_keeps_hit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("page.md");
+        let window = || {
+            read_window(dir.path(), file.to_str().expect("path"), 1, 4)
+                .expect("keep the hit")
+                .lines
+        };
+        let prefix = "---\nowner: private\nother: value\nmore: detail\n";
+        std::fs::write(&file, prefix).expect("plain Markdown");
+        assert_eq!(window()[1], "owner: private");
+
+        let padding = "x".repeat(usize::try_from(MAX_READ_BYTES).expect("read limit"));
+        std::fs::write(&file, format!("{prefix}padding: {padding}\n---\n# Title\n"))
+            .expect("oversized header");
+        assert!(window().is_empty());
+
+        std::fs::write(&file, [prefix.as_bytes(), b"\xff"].concat()).expect("invalid lookahead");
+        assert!(window().is_empty());
+
+        let prefix = "---\nowner: private\nnotes: ";
+        let padding = &padding[..padding.len() - prefix.len() - 1];
+        std::fs::write(&file, format!("{prefix}{padding}é\n---\n")).expect("split character");
+        assert!(window().is_empty());
+    }
 }

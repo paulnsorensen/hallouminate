@@ -44,9 +44,13 @@ for humans:
    `.hallouminate/wiki/roadmaps/`. Renaming the directory or a goal file
    later changes its identity — pick names that last.
 2. **Write `index.md`** from the template.
-3. **Write one goal file per goal** from the template. Fill `Intent` (why,
-   and what done looks like) and `Acceptance` (verifiable criteria — these
-   become the bar the executing agent is held to).
+3. **Prepare one goal file per goal** from the template. Intent explains why
+   the goal exists and what done looks like. Acceptance sets verifiable criteria.
+   Preserve any section the owner supplies as final verbatim. If both are
+   final, use them directly without another approval prompt. If you draft
+   either section, show both sections together in one review and get explicit
+   approval of that exact pair before saving the goal. If you edit either
+   section after review, show the revised pair and get fresh approval.
 4. **Wire `prereqs`.** Check every listed slug names a sibling file.
 5. **Verify.** Confirm no unfilled `<placeholder>` text survives — an
    unfilled `created` would key the node's permanent identity to the literal

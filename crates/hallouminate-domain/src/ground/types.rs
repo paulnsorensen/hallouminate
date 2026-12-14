@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::corpus::ClaimMark;
+use crate::corpus::{ClaimMark, LifecycleStatus};
 
 /// Selects how `ground` matches the query against indexed chunks.
 ///
@@ -162,6 +162,12 @@ pub struct DocFile {
     pub summary: Option<String>,
     /// Keywords extracted for the file.
     pub keywords: Vec<String>,
+    /// Lifecycle status from the indexed page frontmatter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<LifecycleStatus>,
+    /// Last verification label from the indexed page frontmatter, as display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified: Option<String>,
     /// File-level relevance score (the best of its chunk scores after rollup).
     pub score: f64,
     /// Per-query z-score of `score`: std-devs above this query's candidate
@@ -287,6 +293,8 @@ mod tests {
             DocFile {
                 summary: Some("First H1 plus first paragraph (or AI-generated later).".into()),
                 keywords: vec!["fts5".into(), "rrf".into(), "vector".into()],
+                status: None,
+                last_verified: None,
                 score: 0.873,
                 z_score: None,
                 mtime: "2026-04-30T10:11:23Z".into(),
@@ -372,6 +380,8 @@ mod tests {
         let file = DocFile {
             summary: None,
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score: 0.0,
             z_score: None,
             mtime: "2026-04-30T10:11:23Z".into(),
@@ -439,7 +449,7 @@ mod tests {
     // --- #137: corpus-relative path ---
 
     #[test]
-    fn path_field_absent_in_legacy_payload_deserializes_as_none() {
+    fn optional_file_fields_absent_in_legacy_payload_deserialize_as_none() {
         // Wire-contract backward-compat: a client reading a payload that
         // predates the `path` field must not hard-error — `#[serde(default)]`
         // fills `None` so the contract stays additive.
@@ -456,6 +466,8 @@ mod tests {
             doc.path.is_none(),
             "absent path field must default to None, not error"
         );
+        assert_eq!(doc.status, None);
+        assert_eq!(doc.last_verified, None);
     }
 
     #[test]
@@ -463,6 +475,8 @@ mod tests {
         let file = DocFile {
             summary: None,
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score: 0.0,
             z_score: None,
             mtime: "2026-01-01T00:00:00Z".into(),
@@ -481,6 +495,8 @@ mod tests {
         let file = DocFile {
             summary: None,
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score: 0.0,
             z_score: None,
             mtime: "2026-01-01T00:00:00Z".into(),

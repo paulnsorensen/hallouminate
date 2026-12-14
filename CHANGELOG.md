@@ -9,9 +9,17 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.14.0...HEAD)
 
+### Added
+
+- Skills: `wiki-audit` checks claims against original sources, reports citation problems without blocking writes, and records explicit owner answers on the same page
+- Ground: CLI and MCP page results show the indexed `status` and `last_verified` labels when present
+
 ### Changed
 
 - Skills: `wiki-ingest` no longer rolls back a topic page that misses its exact-title search; it merges a duplicate page into the older one and deletes the duplicate, or keeps the page with a retrieval warning, and it resolves a canonical-URL clash by merging true duplicates or giving each source a distinct URL
+- Skills: `wiki-ingest` requires an independent source check before publishing a delegated draft for a new source page
+- Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
+- Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14
 

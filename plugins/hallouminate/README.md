@@ -56,6 +56,18 @@ stores. Claude's `disable-model-invocation` flag keeps the skill out of model
 context until invocation. Codex's `allow_implicit_invocation: false` policy
 prevents implicit invocation.
 
+## Audit wiki claims
+
+Invoke `/hallouminate:wiki-audit <page or claim>` in Claude Code or
+`$wiki-audit <page or claim>` in Codex. The skill does not run implicitly in
+either harness. It compares specific statements with their original sources and
+reports broken or uncertain citation locations without blocking normal writes.
+
+The audit distinguishes source checks, facts the owner can confirm, and choices
+the owner can make. Only an explicit answer from the responding owner is saved
+under `## Audit` on the same page. The skill leaves the original text intact.
+It records no reading history and treats page labels as metadata, not approval.
+
 ## Session-start hook
 
 The pack ships a `SessionStart` hook in `hooks/hooks.json`. It runs

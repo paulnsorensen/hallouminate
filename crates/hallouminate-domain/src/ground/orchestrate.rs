@@ -660,6 +660,8 @@ pub async fn ground_union_inventoried(
 /// let doc = |score: f64| DocFile {
 ///     summary: Some("gloss".into()),
 ///     keywords: vec![],
+///     status: None,
+///     last_verified: None,
 ///     score,
 ///     z_score: None,
 ///     mtime: String::new(),
@@ -726,6 +728,8 @@ pub fn into_paths(response: GroundResponse, priority_corpus: Option<&str>) -> Gr
         let DocFile {
             summary: _,
             keywords: _,
+            status: _,
+            last_verified: _,
             score,
             z_score: _,
             mtime: _,
@@ -1130,6 +1134,8 @@ mod tests {
             search_text: String::new(),
             summary: String::new(),
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score,
             mtime_ms: 0,
             claim_marks: vec![],
@@ -2140,6 +2146,8 @@ mod tests {
         DocFile {
             summary: None,
             keywords: Vec::new(),
+            status: None,
+            last_verified: None,
             score,
             z_score: None,
             mtime: String::new(),
@@ -2453,6 +2461,8 @@ mod tests {
         DocFile {
             summary: None,
             keywords: Vec::new(),
+            status: None,
+            last_verified: None,
             score,
             z_score: None,
             mtime: String::new(),

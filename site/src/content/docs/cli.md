@@ -78,6 +78,12 @@ hallouminate ground "socket protocol" --corpus repo:hallouminate:wiki --format j
 | `--group-by chunk\|page` | Unit returned within each file. `page` returns one entry for each PDF page with its matched chunk count. |
 | `--output hits\|counts\|paths` | Response shape. `counts` needs `--match phrase` and returns matched chunks and distinct pages for each file, with no snippets. `paths` returns one line per matched file in rank order, with the best chunk's line range and heading. |
 
+Hits and counts show `status` and `last_verified` once per file when the
+index has those page labels. JSON puts them in the file's `docs` entry.
+They describe the indexed revision, not index freshness. `last_verified`
+is display text. To bound response size, `ground` omits this label if it exceeds
+512 bytes. Unindexed fallback hits and `--output paths` omit both labels.
+
 Phrase results can omit matches because of `--limit`, `--chunks-per-file`,
 `--top-files`, or the 10,000-match scan cap. A `phrase-truncated` warning
 reports these limits. Do not infer absence or uniqueness from truncated results.

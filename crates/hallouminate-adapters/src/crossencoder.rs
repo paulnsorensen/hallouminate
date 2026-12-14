@@ -146,6 +146,8 @@ mod tests {
             search_text: text.into(),
             summary: String::new(),
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score,
             mtime_ms: 0,
             claim_marks: vec![],

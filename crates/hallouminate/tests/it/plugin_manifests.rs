@@ -519,6 +519,7 @@ fn every_pack_skill_opens_with_description_frontmatter() {
     }
     for required in [
         "install",
+        "wiki-audit",
         "wiki-ingest",
         "wiki-init",
         "wiki-query",
@@ -533,30 +534,33 @@ fn every_pack_skill_opens_with_description_frontmatter() {
 }
 
 #[test]
-fn wiki_harvest_memory_skill_is_explicit_only() {
-    let skill = read_pack_file("plugins/hallouminate/skills/wiki-harvest-memory/SKILL.md");
-    let frontmatter: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(frontmatter_block(&skill)).expect("parse skill frontmatter");
-    assert_eq!(
-        frontmatter
-            .get("disable-model-invocation")
-            .and_then(serde_yaml_ng::Value::as_bool),
-        Some(true),
-        "Claude must hide the skill from model context and allow only explicit invocation"
-    );
+fn sensitive_pack_skills_are_explicit_only() {
+    for name in ["wiki-harvest-memory", "wiki-audit"] {
+        let skill = read_pack_file(&format!("plugins/hallouminate/skills/{name}/SKILL.md"));
+        let frontmatter: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(frontmatter_block(&skill)).expect("parse skill frontmatter");
+        assert_eq!(
+            frontmatter
+                .get("disable-model-invocation")
+                .and_then(serde_yaml_ng::Value::as_bool),
+            Some(true),
+            "{name}: Claude must hide the skill from model context and allow only explicit invocation"
+        );
 
-    let agent =
-        read_pack_file("plugins/hallouminate/skills/wiki-harvest-memory/agents/openai.yaml");
-    let agent: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&agent).expect("parse Codex skill metadata");
-    assert_eq!(
-        agent
-            .get("policy")
-            .and_then(|policy| policy.get("allow_implicit_invocation"))
-            .and_then(serde_yaml_ng::Value::as_bool),
-        Some(false),
-        "Codex must prevent implicit invocation"
-    );
+        let agent = read_pack_file(&format!(
+            "plugins/hallouminate/skills/{name}/agents/openai.yaml"
+        ));
+        let agent: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&agent).expect("parse Codex skill metadata");
+        assert_eq!(
+            agent
+                .get("policy")
+                .and_then(|policy| policy.get("allow_implicit_invocation"))
+                .and_then(serde_yaml_ng::Value::as_bool),
+            Some(false),
+            "{name}: Codex must prevent implicit invocation"
+        );
+    }
 }
 
 fn read_pack_file(relative: &str) -> String {

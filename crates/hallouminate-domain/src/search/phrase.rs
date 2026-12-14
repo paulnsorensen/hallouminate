@@ -337,6 +337,8 @@ mod tests {
             search_text: format!("page:1\nsummary\n{text}"),
             summary: "summary".into(),
             keywords: Vec::new(),
+            status: None,
+            last_verified: None,
             score: 0.0,
             mtime_ms: 0,
             claim_marks: Vec::new(),
