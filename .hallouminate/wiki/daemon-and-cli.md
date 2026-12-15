@@ -188,17 +188,19 @@ The daemon limits active connections and shares resources across requests:
   handler. Each request line is limited to 4 MiB. Reading the request
   and writing the reply each have a 30-second timeout.[^connections]
 - The daemon caches the store, tokenizer, and optional embedder by
-  `ResourceKey = (ground_dir, model, quantized, enabled)`. It builds
-  overrides on first use under a per-key lock.[^resources] The cache
-  has no idle eviction (see [[ort-arena-retention]]).
+  `ResourceKey = (ground_dir, model, quantized, enabled)`. It reuses a
+  matching key and builds resources for a new directory on first use
+  under a per-key lock. Different embedding settings for a directory
+  already in use return `embedding store mismatch`.[^resources] The
+  cache has no idle eviction (see [[ort-arena-retention]]).
 - Each store locks its embedder for one batch, not for an entire bulk
   index. Different stores can embed in parallel.[^embedding] See
   [blocking-inference-offload](blocking-inference-offload.md) (#219)
   and #216's separate client deadlines by request class.[^deadlines]
 
 [^connections]: `crates/hallouminate-daemon/src/server.rs:46,54,647,679-692,767-769,876-879` (`serve_on_listener` and `handle_connection`); `crates/hallouminate-daemon/src/framing.rs:4-13`.
-[^resources]: `crates/hallouminate-daemon/src/state.rs:300-320,398-411,985-993` (`ResourceKey` and `resources_for_with_initializer`).
-[^embedding]: `crates/hallouminate-adapters/src/lance.rs:1309-1325,1998-2000,2717-2718` (`run_embedding_blocking` and its callers).
+[^resources]: `crates/hallouminate-daemon/src/state.rs:300-320,398-411,985-993,1021-1041` (`ResourceKey` and `resources_for_with_initializer`).
+[^embedding]: `crates/hallouminate-adapters/src/lance.rs:1314-1330,2003-2005,2723-2724` (`run_embedding_blocking` and its callers).
 [^deadlines]: `crates/hallouminate-daemon/src/client.rs:580-597`.
 
 _Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-07-30 · Supersedes: —_

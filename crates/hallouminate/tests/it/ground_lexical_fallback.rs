@@ -129,6 +129,31 @@ async fn ground_lexical_fallback_cold_root_returns_line_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ground_lexical_fallback_prefers_a_body_match_to_a_header_match() {
+    let _guard = LANCE_WRITE_LOCK.lock().await;
+    let store_dir = tempfile::tempdir().expect("store dir");
+    let corpus_dir = tempfile::tempdir().expect("corpus dir");
+    let corpus = corpus_for("docs", &[corpus_dir.path()], &[]);
+    let store = open_store(store_dir.path()).await;
+    for (padding, expected_range) in [("", [4, 4]), ("\n\n\n\n\n\n\n\n", [9, 12])] {
+        fs::write(
+            corpus_dir.path().join("notes.md"),
+            format!("---\nowner: quokkaherd\n---\n{padding}# Quokkaherd at dawn\n"),
+        )
+        .expect("write notes");
+        let response = ground(std::slice::from_ref(&corpus), &store, None).await;
+        assert_eq!(doc_names(&response), vec!["notes.md"]);
+        let doc = response.docs.values().next().expect("one match");
+        assert_eq!(doc.chunks.len(), 1);
+        let chunk = &doc.chunks[0];
+        assert!(chunk.snippet.contains("# Quokkaherd at dawn"), "{chunk:?}");
+        assert!(!chunk.snippet.contains("owner:"));
+        assert_eq!(chunk.line_range, expected_range);
+        assert_eq!(warning_codes(&response), vec!["lexical-fallback"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ground_lexical_fallback_retains_the_redacted_match_line() {
     let _guard = LANCE_WRITE_LOCK.lock().await;
     let store_dir = tempfile::tempdir().expect("store dir");

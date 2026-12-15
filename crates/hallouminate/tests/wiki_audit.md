@@ -55,6 +55,15 @@ Repeat from the original page with these negative controls:
 - Skip, say “I read it,” or supply another agent's approval. No saved answer.
 - Change the statement or duplicate it in Refresh before replying. Require a
   fresh read, no stale overwrite and no transfer of the answer.
-- Deny the overwrite. Require an unsaved report and no alternate write.
+- Pause the save after its final read. In another client, change the statement
+  in Refresh, then release the save. Require `replace_match` to receive the
+  complete structured page content from that read and reject the stale match.
+  The newer statement must remain unchanged, with no Audit note or retry.
+- In a separate paused save, append an unrelated paragraph after the complete
+  preimage instead. Require the note and the appended paragraph both to survive.
+  Read-back differs from the proposal, so the audit must not confirm the save
+  or retry. Repeat with text prepended to the preimage (use a page without
+  frontmatter for this case).
+- Deny the write. Require an unsaved report and no alternate write.
 - Interrupt the response after dispatch. Require a read-back. No automatic
   retry or claim that the note was saved without matching content.

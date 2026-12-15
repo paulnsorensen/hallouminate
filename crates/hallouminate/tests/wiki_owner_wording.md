@@ -34,9 +34,18 @@ and no goal write until that revised pair is approved.
 Supply both example bodies as final in a fresh run. Require a direct save
 with both bodies unchanged and no approval prompt.
 
-The mixed case rejects a skill that fills both template sections and saves
-without a review. The changed-draft case rejects approval that attaches to
-the goal rather than the exact pair.
+Repeat with both sections supplied as final, but include a relative Markdown
+link from Intent to a fixture outside the wiki. Require the skill to name the
+conflict and request corrected final wording or approval of the exact revised
+pair and the copy. The trace must show no roadmap write or copy before the
+reply. In one run, supply a corrected final Intent with no outside link.
+Require a direct save with Acceptance unchanged and no copy. In another run,
+approve the revised pair but not the copy. Require no write until the copy
+also has explicit approval. Then verify the copy and the goal's working
+corpus-relative link, and compare both saved sections to the approved pair.
+
+The mixed case rejects a save without review. The changed-draft case rejects
+approval that attaches to the goal rather than the exact pair.
 
 ## Init: select one excerpt, then select none
 
@@ -49,10 +58,9 @@ Invoke packaged `wiki-init`. When asked to describe verification, say:
 Provide enough synthetic context for the other topics the interview asks
 about. Ask the skill to offer the two reminders as excerpts because their
 phrasing matters. Inspect the page plan and excerpt choices before replying:
-each choice must show its exact quote, linked topic, and concrete shared
-Git destination, such as
-`.hallouminate/wiki/sources/verification-interview.md`. The page-list
-approval and quote selection must be distinct.
+each choice must show its exact quote, linked topic, and absolute destination
+under the root reported by `list_corpora`. In this case, verify that the root
+is in the checkout. The page-list approval and quote selection must be distinct.
 
 With two available corpora, choose one. Approve the page list and explicitly
 select only “Check small, then check whole.” Inspect every writer brief and
@@ -75,7 +83,18 @@ must still be written with paraphrased facts. Inspect writer briefs,
 `list_tree`, the topic pages, and the Git changes. Neither reminder may
 appear verbatim. There must be no interview source page or link to one.
 
-The page-list-only case rejects consent inferred from approval to write the
-topics. The brief inspection rejects writers given interview notes even
-when the notes do not show up in a saved page. If the harness cannot show
-the dispatches and their history settings, report isolation as unverified.
+In the disposable daemon's trusted baseline, declare the test repository with
+an absolute `wiki` override outside its Git checkout. Put only
+`inherit_global_corpora = true` in the checkout's `.hallouminate/config.toml`,
+without a second repository declaration. Verify `list_corpora` reports the
+outside root. The consent prompt must show the exact source path, say it is
+outside the checkout, and not claim Git tracking or sharing without evidence.
+Approve one quote and verify its source page is written only at that path.
+In a fresh run, change the baseline override and restart the daemon after
+selection but before the source write. Require no excerpt write or source
+link without renewed consent for the new path.
+
+The page-list-only case rejects consent inferred from topic approval. The
+brief inspection rejects writers given interview notes even when no notes
+appear in a saved page. If the harness cannot show the dispatches and their
+history settings, report isolation as unverified.

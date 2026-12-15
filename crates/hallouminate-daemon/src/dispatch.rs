@@ -899,15 +899,72 @@ async fn handle_ground(
     } else {
         response
     };
-    let outline = render(
-        &response,
-        Format::Outline,
-        &RenderOpts {
-            snippet_chars: None,
-            path_prefix_strip: None,
+    ground_result(response)
+}
+
+fn ground_result(response: hallouminate_domain::ground::GroundResponse) -> DaemonResponse {
+    let outline = |response: &hallouminate_domain::ground::GroundResponse| {
+        render(response, Format::Outline, &RenderOpts::default())
+    };
+    let mut result = GroundResult {
+        outline: outline(&response),
+        response,
+    };
+    let mut has_dates = false;
+    let mut has_statuses = false;
+    for doc in result.response.docs.values() {
+        has_dates |= doc.last_verified.is_some();
+        has_statuses |= doc.status.is_some();
+    }
+
+    let reply = DaemonResponse::ok(&result);
+    if (!has_dates && !has_statuses) || ground_frame_fits(&reply) {
+        return reply;
+    }
+    drop(reply);
+    if has_dates {
+        for doc in result.response.docs.values_mut() {
+            doc.last_verified = None;
+        }
+        result.outline = outline(&result.response);
+        let reply = DaemonResponse::ok(&result);
+        if !has_statuses || ground_frame_fits(&reply) {
+            return reply;
+        }
+    }
+    for doc in result.response.docs.values_mut() {
+        doc.status = None;
+    }
+    result.outline = outline(&result.response);
+    DaemonResponse::ok(&result)
+}
+
+fn ground_frame_fits(reply: &DaemonResponse) -> bool {
+    serde_json::to_writer(
+        FrameBudget {
+            remaining: crate::framing::MAX_IPC_LINE_BYTES - 1,
         },
-    );
-    DaemonResponse::ok(&GroundResult { outline, response })
+        reply,
+    )
+    .is_ok()
+}
+
+struct FrameBudget {
+    remaining: usize,
+}
+
+impl std::io::Write for FrameBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Builds the Ground error response without echoing queries.
@@ -2773,6 +2830,152 @@ mod tests {
     //! helpers (`derived_corpus_name`, `pong_value`).
 
     use super::*;
+
+    fn counts_result(date: Option<&str>, files: usize, directory: &str) -> DaemonResponse {
+        use hallouminate_domain::corpus::LifecycleStatus;
+        use hallouminate_domain::ground::{DocFile, FileCoverage, GroundResponse, Stats};
+
+        let mut docs = std::collections::BTreeMap::new();
+        for rank in 1..=files {
+            let path = format!("wiki/{directory}page-{rank:04}.md");
+            docs.insert(
+                format!("/{path}"),
+                DocFile {
+                    summary: None,
+                    keywords: Vec::new(),
+                    status: Some(LifecycleStatus::Reviewed),
+                    last_verified: date.map(str::to_owned),
+                    score: 1.0 / (files + 1 - rank) as f64,
+                    z_score: None,
+                    mtime: "2026-01-01T00:00:00Z".to_string(),
+                    corpus: "wiki".to_string(),
+                    path: Some(path),
+                    stale: false,
+                    chunks: Vec::new(),
+                    coverage: Some(FileCoverage {
+                        chunks: 3,
+                        pages: Some(2),
+                    }),
+                },
+            );
+        }
+
+        ground_result(GroundResponse {
+            query: "phrase".to_string(),
+            took_ms: 5,
+            stats: Stats { hits: files * 3 },
+            docs,
+            files: Vec::new(),
+            code: std::collections::BTreeMap::new(),
+            warnings: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn ground_counts_fit_the_ipc_frame_with_escaped_dates() {
+        let response = counts_result(Some(&"\t".repeat(512)), 2_000, "");
+        let mut frame = serde_json::to_vec(&response).expect("encode IPC response");
+        frame.push(b'\n');
+        assert!(
+            frame.len() <= crate::framing::MAX_IPC_LINE_BYTES,
+            "counts response needs {} IPC bytes",
+            frame.len()
+        );
+
+        let DaemonResponse::Ok { result } = response else {
+            panic!("ground should return counts");
+        };
+        let GroundResult { outline, response } =
+            serde_json::from_value(result).expect("ground result");
+        assert_eq!(response.stats.hits, 6_000);
+        assert_eq!(response.docs.len(), 2_000);
+        for doc in response.docs.values() {
+            let coverage = doc.coverage.expect("matched counts");
+            assert_eq!(coverage.chunks, 3);
+            assert_eq!(coverage.pages, Some(2));
+            assert_eq!(
+                doc.status,
+                Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed)
+            );
+            assert!(doc.last_verified.is_none());
+        }
+        assert_eq!(
+            outline.matches("3 matched chunks on 2 pages").count(),
+            2_000
+        );
+        assert_eq!(outline.matches("status: reviewed").count(), 2_000);
+        assert!(!outline.contains("last_verified:"));
+        assert!(outline.find("page-2000.md").unwrap() < outline.find("page-0001.md").unwrap());
+    }
+
+    #[test]
+    fn ground_counts_keep_labels_when_the_response_fits() {
+        let response = counts_result(Some("2026-01-01"), 1, "");
+        let DaemonResponse::Ok { result } = response else {
+            panic!("ground should return counts");
+        };
+        assert_eq!(
+            result["response"]["docs"]["/wiki/page-0001.md"]["status"],
+            "reviewed"
+        );
+        assert_eq!(
+            result["response"]["docs"]["/wiki/page-0001.md"]["last_verified"],
+            "2026-01-01"
+        );
+        let outline = result["outline"].as_str().expect("outline");
+        assert!(outline.contains("status: reviewed"));
+        assert!(outline.contains("last_verified: 2026-01-01"));
+    }
+
+    #[test]
+    fn ground_counts_drop_statuses_when_only_unlabeled_counts_fit() {
+        let directory = format!("{}data/", "project-".repeat(18)).repeat(4);
+        let response = counts_result(None, 2_000, &directory);
+        let mut frame = serde_json::to_vec(&response).expect("encode IPC response");
+        frame.push(b'\n');
+        assert!(
+            frame.len() <= crate::framing::MAX_IPC_LINE_BYTES,
+            "counts response needs {} IPC bytes",
+            frame.len()
+        );
+
+        let DaemonResponse::Ok { result } = response else {
+            panic!("ground should return counts");
+        };
+        let GroundResult { outline, response } =
+            serde_json::from_value(result).expect("ground result");
+        assert_eq!(response.stats.hits, 6_000);
+        assert_eq!(response.docs.len(), 2_000);
+        for doc in response.docs.values() {
+            let coverage = doc.coverage.expect("matched counts");
+            assert_eq!(coverage.chunks, 3);
+            assert_eq!(coverage.pages, Some(2));
+            assert!(doc.status.is_none());
+        }
+        assert_eq!(
+            outline.matches("3 matched chunks on 2 pages").count(),
+            2_000
+        );
+        assert!(!outline.contains("status:"));
+        assert!(outline.find("page-2000.md").unwrap() < outline.find("page-0001.md").unwrap());
+    }
+
+    #[test]
+    fn ground_counts_frame_fit_includes_the_newline() {
+        let cap = crate::framing::MAX_IPC_LINE_BYTES;
+        let empty = DaemonResponse::invalid_params("");
+        let overhead = serde_json::to_vec(&empty)
+            .expect("encode IPC response")
+            .len()
+            + 1;
+        for (line_bytes, fits) in [(cap, true), (cap + 1, false)] {
+            let reply = DaemonResponse::invalid_params("x".repeat(line_bytes - overhead));
+            let mut frame = serde_json::to_vec(&reply).expect("encode IPC response");
+            frame.push(b'\n');
+            assert_eq!(frame.len(), line_bytes);
+            assert_eq!(ground_frame_fits(&reply), fits);
+        }
+    }
 
     fn ground_request() -> GroundRequest {
         serde_json::from_value(serde_json::json!({ "query": "q" })).expect("minimal ground request")

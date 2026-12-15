@@ -54,7 +54,10 @@ pub struct Frontmatter {
     pub status: Option<LifecycleStatus>,
     /// Free-form owner (person/team). Stored as-is.
     pub owner: Option<String>,
-    /// Display text for the last verification. A non-string label is absent.
+    /// Display text for the last verification.
+    ///
+    /// Direct deserialization accepts only a string or null. When
+    /// [`split_frontmatter`] recovers a page mapping, it drops other values.
     #[serde(deserialize_with = "deserialize_label")]
     pub last_verified: Option<String>,
     /// Free-form confidence label for now; E2 may constrain it.
@@ -74,13 +77,18 @@ impl Frontmatter {
     }
 }
 
-// A mistyped label must not turn the other fields into searchable body text.
 fn deserialize_label<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = serde_yaml_ng::Value::deserialize(deserializer)?;
-    Ok(value.as_str().map(str::to_owned))
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(label) = value.as_str() else {
+        return Err(serde::de::Error::custom("expected a string or null"));
+    };
+    Ok(Some(label.to_owned()))
 }
 /// Custom deserializer for `status`: reads an optional raw string and maps it
 /// case-insensitively, yielding `None` for unknown values instead of erroring.
@@ -122,19 +130,33 @@ pub(crate) fn is_frontmatter_fence(line: &str) -> bool {
 // An invalid field in a valid mapping must not turn metadata into searchable text.
 fn recover_mapping(yaml: &str) -> Option<Frontmatter> {
     let mut fields = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml).ok()?;
-    for key in ["owner", "confidence"] {
-        if fields.get(key).is_some_and(|value| !value.is_string()) {
+    for key in ["status", "last_verified", "owner", "confidence"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        if !value.is_null() && !value.is_string() {
             fields.remove(key);
         }
     }
-    if let Some(sources) = fields.get("sources")
-        && !sources
-            .as_sequence()
-            .is_some_and(|items| items.iter().all(serde_yaml_ng::Value::is_string))
+    if fields
+        .get("sources")
+        .is_some_and(|value| !valid_sources(value))
     {
         fields.remove("sources");
     }
     serde_yaml_ng::from_value(serde_yaml_ng::Value::Mapping(fields)).ok()
+}
+
+fn valid_sources(value: &serde_yaml_ng::Value) -> bool {
+    let Some(items) = value.as_sequence() else {
+        return false;
+    };
+    for item in items {
+        if !item.is_string() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Detect and parse a leading frontmatter block.
@@ -178,15 +200,19 @@ fn parse_block(body: &str) -> Block<'_> {
 
     let (fm, advisory) = if yaml.trim().is_empty() {
         (Frontmatter::default(), None)
-    } else if let Ok(fm) = serde_yaml_ng::from_str::<Frontmatter>(yaml) {
-        (fm, None)
-    } else if let Some(fm) = recover_mapping(yaml) {
-        (
-            fm,
-            Some("ignored mistyped fields in the frontmatter mapping"),
-        )
     } else {
-        return Block::Malformed;
+        match serde_yaml_ng::from_str::<Frontmatter>(yaml) {
+            Ok(fm) => (fm, None),
+            Err(_error) => {
+                let Some(fm) = recover_mapping(yaml) else {
+                    return Block::Malformed;
+                };
+                (
+                    fm,
+                    Some("ignored mistyped fields in the frontmatter mapping"),
+                )
+            }
+        }
     };
     Block::Parsed {
         fm,
@@ -230,10 +256,15 @@ pub fn lint_frontmatter(body: &str) -> Vec<String> {
                 .to_string(),
         ],
         Block::Parsed {
-            advisory: Some(message),
-            ..
-        } => vec![message.to_owned()],
-        Block::Absent | Block::Parsed { advisory: None, .. } => Vec::new(),
+            fm: _,
+            rest: _,
+            lines: _,
+            advisory,
+        } => match advisory {
+            Some(message) => vec![message.to_owned()],
+            None => Vec::new(),
+        },
+        Block::Absent => Vec::new(),
     }
 }
 
@@ -317,6 +348,43 @@ mod tests {
         assert_eq!(fm.last_verified, None);
         assert_eq!(rest, "# Title\n");
         assert_eq!(lines, 5);
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn page_labels_keep_valid_sibling_and_strip_unusable_status() {
+        let body =
+            "---\nstatus: [reviewed]\nlast_verified: yesterday\nowner: hidden\n---\n# Title\n";
+        let (fm, rest, lines) = split_frontmatter(body);
+        let fm = fm.expect("a mistyped label is not malformed YAML");
+        assert_eq!(fm.status, None);
+        assert_eq!(fm.last_verified.as_deref(), Some("yesterday"));
+        assert_eq!(fm.owner.as_deref(), Some("hidden"));
+        assert_eq!((rest, lines), ("# Title\n", 5));
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn multiple_mistyped_page_labels_share_one_advisory() {
+        let body = "---\nstatus: [reviewed]\nlast_verified: [now]\n---\n# Title\n";
+        let (fm, rest, lines) = split_frontmatter(body);
+        assert_eq!(fm, Some(Frontmatter::default()));
+        assert_eq!((rest, lines), ("# Title\n", 4));
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn absent_and_null_page_labels_leave_no_advisory() {
+        for fields in ["", "status: null\nlast_verified: null\n"] {
+            let body = format!("---\nowner: hidden\n{fields}---\n# Title\n");
+            let (fm, rest, _) = split_frontmatter(&body);
+            let fm = fm.expect("valid mapping");
+            assert_eq!(fm.status, None);
+            assert_eq!(fm.last_verified, None);
+            assert_eq!(fm.owner.as_deref(), Some("hidden"));
+            assert_eq!(rest, "# Title\n");
+            assert!(lint_frontmatter(&body).is_empty());
+        }
     }
 
     #[test]
@@ -324,6 +392,7 @@ mod tests {
         for field in [
             "owner: [private]",
             "sources: null",
+            "sources: [ok, [private]]",
             "confidence: {level: high}",
         ] {
             let body =

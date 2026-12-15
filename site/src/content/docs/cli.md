@@ -81,8 +81,9 @@ hallouminate ground "socket protocol" --corpus repo:hallouminate:wiki --format j
 Hits and counts show `status` and `last_verified` once per file when the
 index has those page labels. JSON puts them in the file's `docs` entry.
 They describe the indexed revision, not index freshness. `last_verified`
-is display text. To bound response size, `ground` omits this label if it exceeds
-512 bytes. Unindexed fallback hits and `--output paths` omit both labels.
+is display text. `ground` omits dates over 512 bytes. If the reply would
+exceed the daemon's size limit, `ground` can also omit page labels to keep
+the results. Unindexed fallback hits and `--output paths` omit both labels.
 
 Phrase results can omit matches because of `--limit`, `--chunks-per-file`,
 `--top-files`, or the 10,000-match scan cap. A `phrase-truncated` warning

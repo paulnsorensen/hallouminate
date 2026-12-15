@@ -69,7 +69,7 @@ say “the responding owner”; do not claim authenticated identity.
 
 1. For an actual answer, use `backlinks` on the same page to check dependent
    pages. Re-read the page with `read_markdown` just before preparing the
-   overwrite. Use the verbatim structured `content` as the preimage, not a
+   edit. Use the complete verbatim structured `content` as the preimage, not a
    numbered display or an indexed excerpt. If the exact statement no longer
    appears uniquely in the same section, leave the answer unsaved and ask about
    the current statement. Do not transfer an old answer by line number. Do not
@@ -88,13 +88,16 @@ say “the responding owner”; do not claim authenticated identity.
    reading receipts out of the page.
 3. Check that the proposed page only adds the new bullet or section and leaves
    every existing paragraph, unrelated edit, citation and label intact. If
-   nothing needs adding, do not write. Otherwise use
-   `add_markdown { corpus, path, cwd, content, overwrite: true }`. Report a
-   definite rejection as unsaved. After success or an uncertain outcome such
-   as a transport error, read the same page back. Confirm the note only if
-   the saved page matches the proposed edit. If read-back fails or differs,
-   report that saving could not be confirmed. Stop on concurrent changes.
-   Never retry a stale overwrite or switch to filesystem edits or another page.
+   nothing needs adding, do not write. Otherwise call
+   `add_markdown { corpus, path, cwd, replace_match: preimage, content: proposed_page }`.
+   This replaces one literal match, not the whole file unconditionally. A
+   missing or duplicate match rejects the edit; any text outside a unique
+   match stays intact. On a definite rejection, report the answer as unsaved.
+   On success or an uncertain outcome such as a transport error, read the same
+   page back. Confirm the save only if its structured `content` exactly equals
+   the proposed page. If read-back fails or differs, say the save could not be
+   confirmed. Stop on conflict. Never retry a stale edit or switch to a
+   whole-file overwrite, filesystem edit, or another page.
 4. Report whether you wrote and verified the note, left it unchanged, or could
    not save it. A verified edit not yet committed is uncommitted. Use the normal
    authorized Git workflow. Do not impersonate a committer, claim a commit

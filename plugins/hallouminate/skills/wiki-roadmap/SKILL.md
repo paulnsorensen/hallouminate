@@ -43,15 +43,20 @@ for humans:
 1. **Resolve the slug.** Kebab-case directory name under
    `.hallouminate/wiki/roadmaps/`. Renaming the directory or a goal file
    later changes its identity — pick names that last.
-2. **Write `index.md`** from the template.
-3. **Prepare one goal file per goal** from the template. Intent explains why
+2. **Prepare one goal file per goal** from the template. Intent explains why
    the goal exists and what done looks like. Acceptance sets verifiable criteria.
-   Preserve any section the owner supplies as final verbatim. If both are
-   final, use them directly without another approval prompt. If you draft
-   either section, show both sections together in one review and get explicit
-   approval of that exact pair before saving the goal. If you edit either
-   section after review, show the revised pair and get fresh approval.
-4. **Wire `prereqs`.** Check every listed slug names a sibling file.
+   Preserve any section the owner supplies as final verbatim. Check both
+   sections for local links outside the corpus before any roadmap write or copy.
+   If a final section has such a link, stop and show the conflict. Ask for
+   corrected final wording or explicit approval of the exact revised pair
+   and any needed copy. Do not write or copy while that approval is missing.
+   If both sections are final and comply, use them without another approval
+   prompt. If you draft either section, show both together and get explicit
+   approval of that exact pair before saving. Show any later revision of
+   either section in the pair again and get fresh approval.
+3. **Wire `prereqs`.** Check every listed slug names a sibling file.
+4. **Write `index.md`** and the goal files from their templates. Make any needed
+   copies and link to them before saving the goal.
 5. **Verify.** Confirm no unfilled `<placeholder>` text survives — an
    unfilled `created` would key the node's permanent identity to the literal
    placeholder, and import succeeds silently on it. Prefer `add_markdown` for
@@ -104,7 +109,8 @@ prereqs: []
 - Never write an Outcome section, harvest markers, `status:`, or
   `last_synced:` — those are milknado's half of the membrane.
 - Acceptance criteria must be verifiable; vague goals execute vaguely.
-- Links in `Intent`/`Acceptance` must resolve inside the corpus — copy a local
-  doc into the wiki (e.g. `sources/`) and link the corpus-relative copy; web
-  URLs and `path:line` code citations pass through as text.
+- Local links in `Intent` and `Acceptance` must resolve inside the corpus.
+  To link an outside document, copy it into the wiki (e.g. `sources/`) and
+  use a corpus-local link. Follow the review rules above before copying or
+  changing final wording. Web URLs and `path:line` citations pass through as text.
 - One goal per file; the file stem is the goal slug.

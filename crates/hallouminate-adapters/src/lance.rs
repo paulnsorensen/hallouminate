@@ -726,12 +726,14 @@ const HIT_COLUMNS: [&str; 13] = [
     "overlap_bytes",
 ];
 
+type PageLabelCache<'a> = HashMap<&'a ContentKey, (Option<LifecycleStatus>, Option<String>)>;
 /// Turns content rows into hits, one per file the selected root's map
 /// references for that content. Rows the map does not reference yield none.
-fn decode_hits(
+fn decode_hits<'a>(
     rb: &RecordBatch,
-    mapped: &MappedFiles,
+    mapped: &'a MappedFiles,
     corpus_key: &CorpusKey,
+    labels: &mut PageLabelCache<'a>,
     out: &mut Vec<SearchHit>,
 ) -> Result<()> {
     // A zero-row batch contributes no hits and may carry a projected-away
@@ -756,7 +758,7 @@ fn decode_hits(
     let overlap_bytes = int64_col(rb, "overlap_bytes")?;
     let frontmatter = string_col(rb, "frontmatter").ok();
     for i in 0..rb.num_rows() {
-        let Some(files) = mapped.get(content_key.value(i)) else {
+        let Some((key, files)) = mapped.get_key_value(content_key.value(i)) else {
             continue;
         };
         let structure = if structures.is_null(i) {
@@ -776,10 +778,12 @@ fn decode_hits(
                 }
             }
         };
-        let (status, last_verified) = frontmatter
-            .filter(|column| column.is_valid(i))
-            .map(|column| decode_page_labels(column.value(i)))
-            .unwrap_or_default();
+        let (status, last_verified) = labels.entry(key).or_insert_with(|| {
+            frontmatter
+                .filter(|column| column.is_valid(i))
+                .map(|column| decode_page_labels(column.value(i)))
+                .unwrap_or_default()
+        });
         for file in files {
             out.push(SearchHit {
                 chunk_id: chunk_id_for(&file.file_ref, ord.value(i).max(0) as usize),
@@ -792,7 +796,7 @@ fn decode_hits(
                 search_text: search_text.value(i).to_string(),
                 summary: summary.value(i).to_string(),
                 keywords: decode_list(keywords, i),
-                status,
+                status: *status,
                 last_verified: last_verified.clone(),
                 // Per-signal scores (FTS relevance, higher-better; vector
                 // distance, lower-better) are mutually incomparable and never
@@ -849,11 +853,12 @@ fn decode_page_labels(frontmatter: &str) -> (Option<LifecycleStatus>, Option<Str
 /// Decodes the rows of `rb` like [`decode_hits`] and pairs every hit with the
 /// raw rank score of its row, read from the signal's score column. The score
 /// only orders the merge of per-group scans and never leaves the adapter.
-fn decode_scored_hits(
+fn decode_scored_hits<'a>(
     rb: &RecordBatch,
     signal: ScoreSignal,
-    mapped: &MappedFiles,
+    mapped: &'a MappedFiles,
     corpus_key: &CorpusKey,
+    labels: &mut PageLabelCache<'a>,
     out: &mut Vec<(f32, SearchHit)>,
 ) -> Result<()> {
     if rb.num_rows() == 0 {
@@ -877,7 +882,7 @@ fn decode_scored_hits(
             None => 0.0,
         };
         let mut hits = Vec::new();
-        decode_hits(&rb.slice(row, 1), mapped, corpus_key, &mut hits)?;
+        decode_hits(&rb.slice(row, 1), mapped, corpus_key, labels, &mut hits)?;
         for hit in hits {
             out.push((score, hit));
         }
@@ -2615,11 +2620,12 @@ impl LanceStore {
         let RootScope::Mapped(ScopedFiles { mapped, prefilters }) = scope else {
             return Ok(Vec::new());
         };
+        let mut labels = PageLabelCache::new();
         if let [prefilter] = prefilters.as_slice() {
             let batches = scan(Some(prefilter.clone()), limit).await?;
             let mut scored = Vec::new();
             for rb in &batches {
-                decode_scored_hits(rb, signal, mapped, corpus_key, &mut scored)?;
+                decode_scored_hits(rb, signal, mapped, corpus_key, &mut labels, &mut scored)?;
             }
             scored.truncate(limit);
             return Ok(scored);
@@ -2634,7 +2640,7 @@ impl LanceStore {
             let batches = scan(None, fetch).await?;
             let mut scored: Vec<(f32, SearchHit)> = Vec::new();
             for rb in &batches {
-                decode_scored_hits(rb, signal, mapped, corpus_key, &mut scored)?;
+                decode_scored_hits(rb, signal, mapped, corpus_key, &mut labels, &mut scored)?;
             }
             if scored.len() >= limit {
                 scored.sort_by(|left, right| signal.best_first(left.0, right.0));
@@ -2653,7 +2659,7 @@ impl LanceStore {
         let mut scored: Vec<(f32, SearchHit)> = Vec::new();
         for batches in &group_batches {
             for rb in batches {
-                decode_scored_hits(rb, signal, mapped, corpus_key, &mut scored)?;
+                decode_scored_hits(rb, signal, mapped, corpus_key, &mut labels, &mut scored)?;
             }
         }
         scored.sort_by(|left, right| signal.best_first(left.0, right.0));
@@ -5221,7 +5227,14 @@ schema_version = 1
         let warnings = Arc::new(Mutex::new(String::new()));
         let mut hits = Vec::new();
         tracing::subscriber::with_default(WarningCapture(warnings.clone()), || {
-            decode_hits(&rb, &mapped, &file.corpus_key, &mut hits).expect("decode mixed structure");
+            decode_hits(
+                &rb,
+                &mapped,
+                &file.corpus_key,
+                &mut PageLabelCache::new(),
+                &mut hits,
+            )
+            .expect("decode mixed structure");
         });
         let warnings = warnings.lock().expect("warning capture");
         assert!(!warnings.contains("private-sentinel-575"));
@@ -5246,6 +5259,7 @@ schema_version = 1
             &without_content_key,
             &mapped,
             &file.corpus_key,
+            &mut PageLabelCache::new(),
             &mut Vec::new(),
         )
         .expect_err("required column must fail");
@@ -5259,6 +5273,102 @@ schema_version = 1
         let (status, date) = super::decode_page_labels(&json);
         assert_eq!(status, Some(super::LifecycleStatus::Draft));
         assert!(date.is_none());
+    }
+
+    #[tokio::test]
+    async fn scoped_scan_reuses_page_labels_across_rows_and_batches_by_content_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        let accepted = r#"{"status":"draft","last_verified":"2026-01-01"}"#;
+        let revised = r#"{"status":"reviewed","last_verified":"2026-02-01"}"#;
+        let rejected = format!(
+            r#"{{"status":"draft","last_verified":"{}"}}"#,
+            "x".repeat(513)
+        );
+
+        for (frontmatter, status, date) in [
+            (
+                Some(accepted),
+                Some(LifecycleStatus::Draft),
+                Some("2026-01-01"),
+            ),
+            (None, None, None),
+            (Some(rejected.as_str()), Some(LifecycleStatus::Draft), None),
+        ] {
+            let mut file = synthetic_prepared("/tmp/labels.md", 3);
+            let key = key_for(&file);
+            let rb = build_record_batch(
+                &[FileWithEmbeddings {
+                    file: &file,
+                    key: &key,
+                    embeddings: None,
+                }],
+                chunks_schema(),
+            )
+            .expect("build batch");
+            let index = rb.schema().index_of("frontmatter").expect("frontmatter");
+            let mut columns = rb.columns().to_vec();
+            columns[index] = Arc::new(StringArray::from(vec![
+                frontmatter,
+                Some(revised),
+                Some(revised),
+            ]));
+            let rb = RecordBatch::try_new(rb.schema(), columns).expect("replace labels");
+            let mut batches = vec![rb.slice(0, 2), rb.slice(2, 1)];
+            let mapped = MappedFile {
+                file_ref: file.file_ref.clone(),
+                mtime_ms: 1,
+            };
+
+            file.content_hash = "revision".into();
+            file.frontmatter = Some(revised.into());
+            file.chunks.truncate(1);
+            let new_key = key_for(&file);
+            assert_ne!(key, new_key);
+            batches.push(
+                build_record_batch(
+                    &[FileWithEmbeddings {
+                        file: &file,
+                        key: &new_key,
+                        embeddings: None,
+                    }],
+                    chunks_schema(),
+                )
+                .expect("build revision batch"),
+            );
+            let scope = RootScope::Mapped(ScopedFiles {
+                mapped: MappedFiles::from([
+                    (key, vec![mapped]),
+                    (
+                        new_key,
+                        vec![MappedFile {
+                            file_ref: file.file_ref.clone(),
+                            mtime_ms: 2,
+                        }],
+                    ),
+                ]),
+                prefilters: vec!["prefilter".into()],
+            });
+            let hits = store
+                .scoped_hits(&file.corpus_key, &scope, 4, ScoreSignal::Scan, |_, _| {
+                    std::future::ready(Ok(batches.clone()))
+                })
+                .await
+                .expect("decode scan");
+
+            assert_eq!(hits.len(), 4);
+            for (score, hit) in &hits[..3] {
+                assert_eq!(*score, 0.0);
+                assert_eq!(hit.status, status);
+                assert_eq!(hit.last_verified.as_deref(), date);
+            }
+            let (_score, hit) = &hits[3];
+            assert_eq!(hit.status, Some(LifecycleStatus::Reviewed));
+            assert_eq!(hit.last_verified.as_deref(), Some("2026-02-01"));
+        }
     }
 
     #[test]
@@ -5285,7 +5395,14 @@ schema_version = 1
         )]);
 
         let mut hits = Vec::new();
-        decode_hits(&rb, &mapped, &file.corpus_key, &mut hits).expect("decode hit");
+        decode_hits(
+            &rb,
+            &mapped,
+            &file.corpus_key,
+            &mut PageLabelCache::new(),
+            &mut hits,
+        )
+        .expect("decode hit");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].file_ref, file.file_ref);
         assert_eq!(hits[0].status, None);

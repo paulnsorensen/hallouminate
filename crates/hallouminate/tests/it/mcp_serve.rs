@@ -1181,6 +1181,11 @@ async fn mcp_ground_page_labels_in_hits_and_counts_but_not_paths() {
         .await;
     assert!(call.get("error").is_none(), "{call}");
     assert_ne!(call["result"]["isError"], true, "{call}");
+    assert_eq!(
+        call["result"]["structuredContent"]["warnings"],
+        json!(["ignored mistyped fields in the frontmatter mapping"]),
+        "{call}",
+    );
 
     for (id, mode, output) in [
         (3, "ranked", "hits"),

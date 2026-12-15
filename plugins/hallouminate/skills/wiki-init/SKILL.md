@@ -103,14 +103,16 @@ and candidate quotations separate in the root's context.
   corpus-relative. Web URLs pass through; code is cited as `path:line` text,
   never linked or copied.
   Later skills (`wiki-ingest`) read all of this to stay consistent.
-- Pick the corpus: `repo:{name}:wiki` for the repo, or ask if ambiguous
-  (`list_corpora { cwd }`). Confirm the page list with the user before fanning out.
+- Pick the corpus: `repo:{name}:wiki` for the repo, or ask if ambiguous.
+  Confirm the page list before fanning out.
 - Suggest short, exact, non-sensitive excerpts only when the wording matters.
-  Show each quote, its topic and the exact repository path where it would be
-  shared as Git-tracked wiki content. Ask for optional, explicit selections
-  separately from page-list approval. Approving the page list does not select
-  excerpts. If the user selects none, proceed with paraphrased topic pages
-  and no interview source or links to one.
+  Call `list_corpora { cwd }`. Match the selected corpus by name and use its
+  single root from `corpora[].paths` to resolve the absolute source path.
+  Show each exact quote, linked topic and that path. Say whether the path is
+  in the checkout. State what is known about Git tracking and sharing, and
+  label unknowns. Omit excerpts if the destination cannot be resolved.
+- Ask for explicit quote selections separately from page-list approval. If
+  no quote is selected, draft paraphrased topics without a source or its links.
 
 ## Phase 3 — Fan out drafts (haiku, parallel)
 
@@ -148,11 +150,13 @@ automatically on write.
 
 - Collect the written paths and lint warnings; fix any flagged entry (heading jumps,
   empty links) with an `overwrite: true` redraft.
-- For explicitly selected excerpts only, the root saves the exact wording once
-  on the agreed interview source page. Include only selections for topics that
-  have been written. After the source write succeeds, link it from those topics
-  without repeating the quotes. Do not save unselected excerpts, notes or the
-  interview transcript.
+- Before saving excerpts, resolve the destination again with `list_corpora`
+  from the same checkout. If it is ambiguous, omit excerpts. If it changed,
+  show the new destination and get fresh explicit consent or omit excerpts.
+  Save only agreed quotes for topics already written, verbatim and once, on
+  the agreed source page. After the source write succeeds, link it from those
+  topics without repeating the quotes. Do not save other excerpts, notes or
+  the transcript.
 - Copy any local docs the drafts flagged into the corpus (`add_markdown`, e.g.
   `sources/<slug>.md`) and add the corpus-relative links — no page ships a link
   that resolves outside the corpus.
