@@ -20,6 +20,8 @@
 //! response envelopes and a negotiation handshake; do not assume the
 //! current shape is forward-compatible by accident.
 
+mod matched_insertion;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -130,7 +132,7 @@ pub enum DaemonRequestPayload {
     /// List files visible in a corpus, grouped into a directory tree.
     ListTree(ListTreeRequest),
     /// Write a markdown file to a corpus root and refresh its index rows.
-    AddMarkdown(AddMarkdownRequest),
+    AddMarkdown(#[serde(with = "matched_insertion")] AddMarkdownRequest),
     /// Writes items in order without rollback or isolation between items.
     AddMarkdownBatch {
         corpus: String,
