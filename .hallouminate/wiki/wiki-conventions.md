@@ -57,13 +57,47 @@ sources:
 ```
 
 The four lifecycle states are `draft`, `reviewed`, `trusted`, and
-`deprecated`, parsed case-insensitively. The block is **stripped
-before indexing**, so it never pollutes chunk text, summaries, or
-`ground` results, and citation line numbers still point at the real
-on-disk lines below it. Unknown keys are ignored (the file on disk
-stays the source of truth). A malformed block — broken YAML between
-the fences — is left in the body verbatim and `add_markdown` returns a
-single advisory warning so you can fix or remove it.
+`deprecated`, parsed case-insensitively. Indexing removes a parsed
+frontmatter block from chunk text and keeps citations on their original
+lines. Unknown keys are ignored. A malformed YAML block stays in the
+body with a warning. A mistyped `last_verified` does not discard a
+valid `status`.[^frontmatter]
+
+`ground` shows indexed page labels, while `wiki-audit` reads the current
+page. Neither `status` nor `last_verified` proves who checked a claim or
+whether the evidence supports it. See [MCP surface](./mcp-surface.md)
+for when search omits labels.[^evidence]
+
+## Checking a claim and recording an owner answer
+
+Run `wiki-audit` only on request. Call a claim **Agent-verified** only
+when you can cite an original passage that supports it. Check local paths
+and line ranges separately. Report broken references apart from uncertain
+ones. These checks never block normal writes.[^evidence]
+
+If only the owner can fill a factual gap or make a decision, ask about
+the exact statement. The audit can finish without an answer. For an
+explicit answer, add a bullet under `## Audit` on that page. Name the
+section and statement. Use “confirmed” for a fact and “chose” for a
+decision. Keep the original prose and labels. This is ordinary Git
+history, not an identity check or a record of who read the page.[^answer]
+
+Use the complete fresh page as `replace_match` and the proposed page as
+`content`. A unique match can survive a concurrent append, so compare
+the full read-back with the proposal before reporting success. Never
+retry a stale answer as an unconditional overwrite.[^answer]
+
+## Who approves wiki text
+
+- `wiki-init` saves only the exact interview excerpts the owner approves
+  for the agreed source page. Link to it from the relevant topics rather
+  than repeating the quotes.[^interview]
+- `wiki-ingest` can delegate a new source page draft. A different agent
+  checks the original without seeing the draft. The lead reads the
+  original, compares both reports and alone decides what to write.[^draft]
+- `wiki-roadmap` preserves final owner wording. If the agent drafts either
+  Intent or Acceptance, show both together and get approval for that
+  exact pair before saving.[^goals]
 
 ## Idempotent writes
 
@@ -229,6 +263,12 @@ auto-index only touches the marker block.
 - Keep entries short — a wiki page is not a tutorial. ~50-150 lines is the right band.
 
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
+[^frontmatter]: crates/hallouminate-domain/src/corpus/frontmatter.rs:50-66,235-268
+[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-53; site/src/content/docs/mcp.md:86-94
+[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:55-104
+[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:108-115,153-159
+[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:256-280
+[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:46-56
 
-_Source: issue #288 contextual-retrieval research · Updated: 2026-07-24 · Supersedes: —_
+_Source: issue #288 contextual-retrieval research and PR #954 · Updated: 2026-12-15 · Supersedes: —_
 

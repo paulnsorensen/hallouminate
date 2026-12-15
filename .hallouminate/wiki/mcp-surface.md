@@ -119,6 +119,19 @@ retrieval already runs on footnote-stripped `search_text`, so `exclude` does
 not change which chunks come back, only what you are shown; `only` is the
 cheap way to pull a page's citation targets without reading the page.
 
+#### Page labels in `ground` results
+
+For hits and counts, `ground` shows the indexed page's `status` and
+`last_verified` when present, in both the outline and
+`structuredContent.docs`. These are page labels, not evidence of human
+approval. `last_verified` is display text. Check `stale` for index
+freshness and use `read_markdown` for the current page.[^page-labels]
+
+Paths output and unindexed fallback hits omit both labels. `ground`
+also omits `last_verified` over 512 bytes and can drop labels from both
+views to fit the reply limit. A missing label in search does not prove
+it is absent from the page.[^page-labels]
+
 #### `ground` defaults are 5 files and 2 chunks per file
 
 A `ground` request without `top_files` or `chunks_per_file` returns at most
@@ -236,7 +249,7 @@ and then take the whole-file write path, so the rest of the contract
 #### Advisory lints on write
 
 Every write runs four lints over the **composed** file — markdown
-structure, frontmatter, `<!--claim:-->` marks, and `[[wikilink]]`
+structure, frontmatter, inline [claim marks](./claim-provenance-marks.md), and `[[wikilink]]`
 resolution (`lint_markdown` / `lint_frontmatter` / `lint_claim_marks` /
 `lint_wikilinks`). They are advisory only: warnings ride back in the
 response and the write still lands verbatim. This is deliberate — a lint
@@ -415,7 +428,8 @@ that's exactly the multi-process race the daemon exists to prevent.
 
 [^ground-description]: crates/hallouminate/src/mcp/tools.rs (`ground` tool description and test `ground_description_stays_short_and_names_the_key_fields`); site/src/content/docs/mcp.md; PR #878
 [^ground-defaults]: crates/hallouminate-config/src/lib.rs (`DEFAULT_TOP_FILES`, `DEFAULT_CHUNKS_PER_FILE`, `merge_scalar`); crates/hallouminate/src/cli/config.rs test `default_template_leaves_file_and_chunk_caps_to_built_in_defaults`; PR #881; https://github.com/paulnsorensen/hallouminate/issues/893
+[^page-labels]: site/src/content/docs/mcp.md:86-94; PR #954
 [^paths-output]: crates/hallouminate/src/mcp/tools.rs::GroundParams (`output`); crates/hallouminate-domain/src/ground/orchestrate.rs::into_paths; PR #882
 [^consumer-loop]: crates/hallouminate/src/mcp/tools.rs::SERVER_INSTRUCTIONS and tests `server_instructions_fit_the_length_budget` and `consumer_loop_leads_server_instructions`; PR #879
 
-_Source: PR #561, issue #453, PR #586, and PRs #878, #879, #881, #882 · Updated: 2026-12-07 · Supersedes: singular-only markdown call documentation, first-root write wording, phrase matching on breadcrumb or summary text, and the 10-file, 3-chunk `ground` defaults_
+_Source: PR #561, issue #453, PR #586, and PRs #878, #879, #881, #882, #954 · Updated: 2026-12-15 · Supersedes: singular-only markdown call documentation, first-root write wording, phrase matching on breadcrumb or summary text, and the 10-file, 3-chunk `ground` defaults_

@@ -2438,6 +2438,49 @@ async fn markdown_batch_mcp(config: &Path, socket: &Path) -> Mcp {
     mcp
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_large_audit_insertion_preserves_the_full_match() {
+    let xdg = tempfile::tempdir().expect("config");
+    let corpus = tempfile::tempdir().expect("corpus");
+    let mut cfg = write_config_with_corpus(xdg.path(), "wiki", &corpus.path().to_string_lossy());
+    cfg.embeddings.enabled = false;
+    let harness = DaemonHarness::spawn(cfg).await;
+    let mut mcp = markdown_batch_mcp(xdg.path(), harness.socket()).await;
+
+    let path = corpus.path().join("ops.md");
+    let padding = " ".repeat(5 * 1024 * 1024 / 2);
+    let page = format!("# Operations\n\nFirst import ran offline.[^1]\n{padding}\n\n[^1]: notes\n");
+    std::fs::write(&path, &page).expect("seed readable page");
+    let read = json!({"name": "read_markdown", "arguments": {"corpus": "wiki", "path": "ops.md"}});
+    let before = mcp.rpc(2, "tools/call", read.clone()).await;
+    let original = before["result"]["structuredContent"]["content"]
+        .as_str()
+        .expect("read the original page");
+    assert!(original == page);
+    let note = "## Audit\n\n- René confirmed the first import ran offline.\n\n";
+    let proposed = original.replace("[^1]:", &format!("{note}[^1]:"));
+    let save = json!({"name": "add_markdown", "arguments": {
+        "corpus": "wiki", "path": "ops.md", "replace_match": original, "content": proposed
+    }});
+
+    let reply = mcp.rpc(3, "tools/call", save.clone()).await;
+    assert_eq!(
+        reply["result"]["structuredContent"]["path"], "ops.md",
+        "{reply}"
+    );
+    let after = mcp.rpc(4, "tools/call", read).await;
+    assert!(after["result"]["structuredContent"]["content"] == proposed);
+
+    let changed = page.replace("offline", "online");
+    std::fs::write(&path, &changed).expect("edit the statement far from the insertion");
+    let rejected = mcp.rpc(5, "tools/call", save).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(std::fs::read_to_string(path).expect("current page") == changed);
+
+    mcp.shutdown().await;
+    harness.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn mcp_markdown_batch_reads_keep_order_formatting_and_item_errors() {
     let xdg = tempfile::tempdir().expect("config");
