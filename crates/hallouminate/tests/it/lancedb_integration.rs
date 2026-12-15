@@ -27,6 +27,145 @@ async fn fresh_store() -> (tempfile::TempDir, LanceStore) {
     (dir, store)
 }
 
+#[tokio::test]
+async fn ground_lance_uses_indexed_page_labels_in_hits_and_counts() {
+    use hallouminate_domain::common::CorpusConfig;
+    use hallouminate_domain::ground::{
+        Format, GroundMatch, GroundOpts, GroundOutput, RenderOpts, ground, render,
+    };
+
+    let _guard = LANCE_WRITE_LOCK.lock().await;
+    let (_dir, store) = fresh_store().await;
+    let root = tempfile::tempdir().expect("corpus root");
+    let root_path = root.path().canonicalize().expect("canonical root");
+    let root_path = root_path.to_str().expect("UTF-8 root");
+    let corpus = CorpusConfig {
+        name: "docs".into(),
+        paths: vec![root_path.into()],
+        globs: vec!["**/*.md".into()],
+        exclude: vec![],
+        global: false,
+    };
+    let key = CorpusKey::from_configured_root("docs", root_path);
+    let cases = [
+        (
+            "both.md",
+            Some(
+                r#"{"status":"reviewed","last_verified":"before\nfake\r\u2028end","owner":"not-a-ground-field","confidence":false,"sources":["not-a-ground-field"]}"#,
+            ),
+            Some("reviewed"),
+            Some("before\nfake\r\u{2028}end"),
+        ),
+        (
+            "bad-date.md",
+            Some(r#"{"status":"draft","last_verified":42}"#),
+            Some("draft"),
+            None,
+        ),
+        (
+            "bad-status.md",
+            Some(r#"{"status":{"draft":true},"last_verified":"an informal date"}"#),
+            None,
+            Some("an informal date"),
+        ),
+        (
+            "object.md",
+            Some(r#"{"status":{"draft":null}}"#),
+            None,
+            None,
+        ),
+        ("invalid.md", Some("{"), None, None),
+        ("absent.md", None, None, None),
+    ];
+    let query = "manual index refreshes external edits";
+    let mut files = Vec::new();
+    for (name, frontmatter, _, _) in cases {
+        let path = std::path::Path::new(root_path).join(name);
+        let mut file = prepared_file_with_chunks(
+            path.to_str().expect("UTF-8 path"),
+            &key,
+            100,
+            "indexed-revision",
+            vec![query, query],
+        );
+        file.frontmatter = frontmatter.map(str::to_owned);
+        files.push(file);
+    }
+    store.apply_batch(files).await.expect("apply indexed files");
+    for (name, _, _, _) in cases {
+        std::fs::write(
+            root.path().join(name),
+            format!("---\nstatus: deprecated\nlast_verified: only-on-disk\n---\n# Current page\n\n{query}\n"),
+        )
+        .expect("write a different revision without indexing it");
+    }
+
+    for (match_mode, output) in [
+        (GroundMatch::Ranked, GroundOutput::Hits),
+        (GroundMatch::Phrase, GroundOutput::Hits),
+        (GroundMatch::Phrase, GroundOutput::Counts),
+    ] {
+        let response = ground(
+            query,
+            &corpus,
+            &store,
+            None,
+            GroundOpts {
+                top_files: cases.len(),
+                chunks_per_file: 2,
+                match_mode,
+                output,
+                ..GroundOpts::default()
+            },
+        )
+        .await
+        .expect("ground indexed files");
+        assert_eq!(response.docs.len(), cases.len());
+        assert_eq!(response.stats.hits, cases.len() * 2);
+
+        let json = serde_json::to_string(&response).expect("serialize response");
+        for value in ["only-on-disk", "deprecated", "not-a-ground-field"] {
+            assert!(!json.contains(value), "{json}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&json).expect("parse response");
+        for (name, _, status, last_verified) in cases {
+            let path = std::path::Path::new(root_path).join(name);
+            let path = path.to_str().expect("UTF-8 path");
+            let doc = &response.docs[path];
+            let wire = &json["docs"][path];
+            assert_eq!(
+                wire.get("status").and_then(serde_json::Value::as_str),
+                status,
+            );
+            assert_eq!(
+                wire.get("last_verified")
+                    .and_then(serde_json::Value::as_str),
+                last_verified,
+            );
+            assert_eq!(wire.get("status").is_some(), status.is_some());
+            assert_eq!(wire.get("last_verified").is_some(), last_verified.is_some());
+            match output {
+                GroundOutput::Hits => assert_eq!(doc.chunks.len(), 2),
+                GroundOutput::Counts => {
+                    assert!(doc.chunks.is_empty());
+                    assert_eq!(doc.coverage.expect("coverage").chunks, 2);
+                }
+                GroundOutput::Paths => unreachable!(),
+            }
+        }
+
+        let outline = render(&response, Format::Outline, &RenderOpts::default());
+        assert_eq!(outline.matches("\n  status: ").count(), 2, "{outline}");
+        assert_eq!(
+            outline.matches("\n  last_verified: ").count(),
+            2,
+            "{outline}",
+        );
+        assert!(outline.contains("  last_verified: before\\nfake\\r\\u{2028}end\n"));
+        assert!(!outline.contains("\nfake") && !outline.contains('\u{2028}'));
+    }
+}
+
 // ── Spec §8.1 #2: Shrunk-file orphan drop ────────────────────────────────
 
 #[tokio::test]

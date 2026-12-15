@@ -176,6 +176,106 @@ async fn cmd_ground_returns_targeted_file_as_top_hit() {
 }
 
 #[tokio::test]
+async fn cli_ground_page_labels_in_json_and_outline_but_not_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let corpus_root = dir.path().join("corpus");
+    fs::create_dir(&corpus_root).expect("corpus");
+    fs::write(
+        corpus_root.join("page.md"),
+        format!(
+            "---\nstatus: Reviewed\nlast_verified: not a timestamp\nowner: hidden-owner\n---\n\
+             # Index\n\nManual index refreshes external edits.\n\n## Details\n\n{}\n\n\
+             Manual index refreshes external edits.\n",
+            "Context. ".repeat(600)
+        ),
+    )
+    .expect("write page");
+    fs::create_dir(dir.path().join(".hallouminate")).expect("repo layer");
+    fs::write(dir.path().join(".hallouminate/config.toml"), "").expect("repo config");
+    let config = dir.path().join("config.toml");
+    write_config(
+        &config,
+        &corpus_root,
+        &dir.path().join("ground"),
+        &dir.path().join("cache"),
+    );
+    let mut cfg = load_config(&config);
+    cfg.embeddings.enabled = false;
+    let harness = DaemonHarness::spawn(cfg).await;
+
+    let cli = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hallouminate"));
+        command
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(harness.socket())
+            .current_dir(dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state-home"));
+        command
+    };
+    let indexed = cli(&["index"]).output().await.expect("index CLI");
+    assert!(indexed.status.success(), "{:?}", indexed);
+
+    let query = "manual index refreshes external edits";
+    for (output, format) in [("hits", "json"), ("counts", "outline"), ("paths", "json")] {
+        let grounded = cli(&[
+            "ground", query, "--corpus", "fixtures", "--match", "phrase", "--output", output,
+            "--format", format,
+        ])
+        .output()
+        .await
+        .expect("ground CLI");
+        assert!(grounded.status.success(), "{:?}", grounded);
+        let stdout = String::from_utf8(grounded.stdout).expect("UTF-8 output");
+        assert!(!stdout.contains("hidden-owner"), "{stdout}");
+        match (output, format) {
+            ("hits", "json") => {
+                let result: serde_json::Value = serde_json::from_str(&stdout).expect("ground JSON");
+                let docs = result["docs"].as_object().expect("docs");
+                assert_eq!(docs.len(), 1);
+                let doc = docs.values().next().expect("one page");
+                assert_eq!(doc["status"], "reviewed");
+                assert_eq!(doc["last_verified"], "not a timestamp");
+                assert_eq!(doc["stale"], false);
+                let chunks = doc["chunks"].as_array().expect("chunks");
+                assert_eq!(chunks.len(), 2, "{stdout}");
+                for chunk in chunks {
+                    assert!(chunk.get("status").is_none());
+                    assert!(chunk.get("last_verified").is_none());
+                }
+            }
+            ("counts", "outline") => {
+                assert!(stdout.contains("page.md") && stdout.contains("2 matched chunks"));
+                assert_eq!(
+                    stdout.matches("\n  status: reviewed\n").count(),
+                    1,
+                    "{stdout}",
+                );
+                assert_eq!(
+                    stdout
+                        .matches("\n  last_verified: not a timestamp\n")
+                        .count(),
+                    1,
+                    "{stdout}",
+                );
+            }
+            ("paths", "json") => {
+                let result: serde_json::Value = serde_json::from_str(&stdout).expect("paths JSON");
+                assert_eq!(result["docs"], serde_json::json!({}));
+                assert_eq!(result["files"][0]["path"], "page.md");
+                assert!(!stdout.contains("\"status\"") && !stdout.contains("\"last_verified\""));
+            }
+            (other_output, other_format) => {
+                panic!("unexpected case: {other_output}, {other_format}")
+            }
+        }
+    }
+    harness.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn run_ground_fails_loudly_when_daemon_unreachable() {
     // Spec contract: ground must surface a clear "daemon unavailable" error
     // pointing at `hallouminate daemon` when the socket is missing, instead

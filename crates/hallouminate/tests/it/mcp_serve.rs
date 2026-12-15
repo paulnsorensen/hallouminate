@@ -1143,6 +1143,102 @@ async fn mcp_tool_call_fails_loudly_when_daemon_unreachable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_ground_page_labels_in_hits_and_counts_but_not_paths() {
+    let xdg = tempfile::tempdir().expect("config");
+    let corpus = tempfile::tempdir().expect("corpus");
+    let ground = tempfile::tempdir().expect("ground");
+    let mut cfg = write_config_with_corpus_and_ground(
+        xdg.path(),
+        "wiki",
+        &corpus.path().to_string_lossy(),
+        ground.path(),
+    );
+    cfg.embeddings.enabled = false;
+    let harness = DaemonHarness::spawn(cfg).await;
+    let mut mcp = Mcp::spawn(xdg.path(), Some(harness.socket())).await;
+    mcp.rpc(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "ground-page-labels", "version": "0.0.0"}
+        }),
+    )
+    .await;
+    mcp.notify("notifications/initialized", json!({})).await;
+
+    let cwd = xdg.path().canonicalize().expect("cwd");
+    let call = mcp
+        .rpc(
+            2,
+            "tools/call",
+            json!({"name": "add_markdown", "arguments": {
+                "cwd": cwd, "corpus": "wiki", "path": "page.md",
+                "content": "---\nstatus: [reviewed]\nlast_verified: before release\nowner: hidden-owner\n---\n# Page\n\nManual index refreshes external edits.\n"
+            }}),
+        )
+        .await;
+    assert!(call.get("error").is_none(), "{call}");
+    assert_ne!(call["result"]["isError"], true, "{call}");
+    assert_eq!(
+        call["result"]["structuredContent"]["warnings"],
+        json!(["ignored mistyped fields in the frontmatter mapping"]),
+        "{call}",
+    );
+
+    for (id, mode, output) in [
+        (3, "ranked", "hits"),
+        (4, "phrase", "counts"),
+        (5, "phrase", "paths"),
+    ] {
+        let call = mcp
+            .rpc(
+                id,
+                "tools/call",
+                json!({"name": "ground", "arguments": {
+                    "cwd": cwd, "corpus": "wiki", "query": "manual index refreshes external edits",
+                    "match": mode, "output": output,
+                }}),
+            )
+            .await;
+        assert!(call.get("error").is_none(), "{call}");
+        let result = &call["result"];
+        let outline = result["content"][0]["text"].as_str().expect("outline");
+        let structured = &result["structuredContent"];
+        assert!(!result.to_string().contains("hidden-owner"), "{result}");
+        if output == "paths" {
+            assert_eq!(structured["docs"], json!({}));
+            let file = &structured["files"][0];
+            assert_eq!(file["path"], "page.md");
+            assert!(file.get("last_verified").is_none());
+            assert!(file.get("status").is_none());
+            assert!(!outline.contains("last_verified:") && !outline.contains("status:"));
+            continue;
+        }
+        let docs = structured["docs"].as_object().expect("docs");
+        assert_eq!(docs.len(), 1);
+        let doc = docs.values().next().expect("one page");
+        assert_eq!(doc["last_verified"], "before release");
+        assert!(doc.get("status").is_none());
+        assert_eq!(
+            outline
+                .matches("\n  last_verified: before release\n")
+                .count(),
+            1,
+            "{outline}",
+        );
+        assert!(!outline.contains("\n  status:"));
+        if output == "counts" {
+            assert_eq!(doc["coverage"]["chunks"], 1);
+            assert_eq!(doc["chunks"], json!([]));
+        }
+    }
+    mcp.shutdown().await;
+    harness.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the real embedder and may download a model on first run"]
 async fn mcp_add_markdown_writes_reindexes_and_rejects_unsafe_inputs() {
     // End-to-end coverage of the `add_markdown` JSON-RPC handler — write

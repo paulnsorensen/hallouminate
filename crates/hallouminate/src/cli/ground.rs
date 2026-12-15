@@ -233,6 +233,8 @@ mod tests {
                 DocFile {
                     summary: None,
                     keywords: Vec::new(),
+                    status: None,
+                    last_verified: None,
                     score: 1.0,
                     z_score: None,
                     mtime: String::new(),

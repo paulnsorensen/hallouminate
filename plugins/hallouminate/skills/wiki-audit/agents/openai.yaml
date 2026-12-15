@@ -1,0 +1,6 @@
+interface:
+  display_name: "Audit Wiki Claims"
+  short_description: "Check wiki claims against their original sources"
+  default_prompt: "Use $wiki-audit to check the wiki claims I specify against their original sources."
+policy:
+  allow_implicit_invocation: false

@@ -28,12 +28,14 @@ is weak or freshness matters.
 ## Filesystem is the source of truth; LanceDB is derived
 
 The on-disk markdown is canonical. LanceDB rows are derived state, refreshed
-after `add_markdown` / `delete_markdown`; `index` is the only way to pick up
-edits made outside hallouminate (`src/app/mcp/tools.rs:67-69`). The
+after `add_markdown` / `delete_markdown`. After an external edit, run `index`
+to refresh the rows without waiting for the watcher.[^external-edits] The
 consequence: the wiki stays human-readable and git-versionable, and the vector
 store can always be rebuilt from disk. A database-first design would be more
 transactional but less inspectable and less agent-friendly — re-derivability
 and provenance are the priority here.
+
+[^external-edits]: `crates/hallouminate/src/mcp/tools.rs:76-77`; `crates/hallouminate-daemon/src/watch/mod.rs:1909-1915`.
 
 ## Non-goals
 

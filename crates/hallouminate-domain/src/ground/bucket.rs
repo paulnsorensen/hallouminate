@@ -215,6 +215,19 @@ impl FileBucket {
             GroundOutput::Hits | GroundOutput::Paths => None,
             GroundOutput::Counts => Some(coverage_of(&self.chunks)),
         };
+        let mut status = None;
+        let mut last_verified = None;
+        if output != GroundOutput::Paths {
+            for hit in &self.chunks {
+                status = status.or(hit.status);
+                if last_verified.is_none() {
+                    last_verified.clone_from(&hit.last_verified);
+                }
+                if status.is_some() && last_verified.is_some() {
+                    break;
+                }
+            }
+        }
         let mut entries = match (output, group_by) {
             (GroundOutput::Counts, GroundGroupBy::Chunk | GroundGroupBy::Page) => Vec::new(),
             (GroundOutput::Hits, GroundGroupBy::Chunk)
@@ -268,6 +281,8 @@ impl FileBucket {
             DocFile {
                 summary,
                 keywords,
+                status,
+                last_verified,
                 score: self.score,
                 z_score: self.z_score,
                 mtime,
@@ -332,12 +347,61 @@ mod tests {
             search_text: format!("retrieval text for {file_ref}#{ord}"),
             summary: format!("summary of {file_ref}"),
             keywords: vec!["docs".into(), "test".into()],
+            status: None,
+            last_verified: None,
             score,
             mtime_ms: FIXTURE_MTIME_MS,
             claim_marks: vec![],
             structure: None,
             overlap_bytes: 0,
             z_score: None,
+        }
+    }
+
+    #[test]
+    fn rollup_page_labels_preserve_scores_chunks_and_coverage() {
+        use crate::corpus::LifecycleStatus;
+
+        let control = [
+            hit("/a.md", 0, 0.9),
+            hit("/a.md", 1, 0.5),
+            hit("/a.md", 2, 0.3),
+            hit("/b.md", 0, 0.7),
+        ];
+        let mut labeled = control.clone();
+        labeled[1].last_verified = Some("prior release".into());
+        labeled[2].status = Some(LifecycleStatus::Reviewed);
+        for output in [
+            GroundOutput::Hits,
+            GroundOutput::Counts,
+            GroundOutput::Paths,
+        ] {
+            let rollup = Rollup {
+                chunks_per_file: 1,
+                footnote_mode: FootnoteMode::Include,
+                match_mode: GroundMatch::Phrase,
+                group_by: GroundGroupBy::Chunk,
+                output,
+            };
+            let got = roll_up(&labeled, 2, rollup).expect("labeled results");
+            let plain = roll_up(&control, 2, rollup).expect("unlabeled results");
+            let doc = &got["/a.md"];
+            let mut got = serde_json::to_value(&got).expect("serialize labeled results");
+            let plain = serde_json::to_value(plain).expect("serialize unlabeled results");
+            match output {
+                GroundOutput::Hits | GroundOutput::Counts => {
+                    assert_eq!(doc.status, Some(LifecycleStatus::Reviewed));
+                    assert_eq!(doc.last_verified.as_deref(), Some("prior release"));
+                    let fields = got["/a.md"].as_object_mut().expect("page");
+                    assert!(fields.remove("status").is_some());
+                    assert!(fields.remove("last_verified").is_some());
+                }
+                GroundOutput::Paths => {
+                    assert_eq!(doc.status, None);
+                    assert_eq!(doc.last_verified, None);
+                }
+            }
+            assert_eq!(got, plain);
         }
     }
 
@@ -745,6 +809,8 @@ mod tests {
             search_text: String::new(),
             summary: String::new(),
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score,
             mtime_ms: FIXTURE_MTIME_MS,
             claim_marks: vec![],
@@ -932,6 +998,8 @@ mod tests {
         let file = super::super::types::DocFile {
             summary: None,
             keywords: vec![],
+            status: None,
+            last_verified: None,
             score: 0.5,
             z_score: None,
             mtime: "2026-01-01T00:00:00Z".into(),

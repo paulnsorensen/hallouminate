@@ -9,9 +9,22 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.14.0...HEAD)
 
+### Added
+
+- Skills: `wiki-audit` checks claims against original sources, reports citation problems without blocking writes, and records explicit owner answers on the same page
+- Ground: CLI and MCP page results show the indexed `status` and `last_verified` labels when present
+
 ### Changed
 
 - Skills: `wiki-ingest` no longer rolls back a topic page that misses its exact-title search; it merges a duplicate page into the older one and deletes the duplicate, or keeps the page with a retrieval warning, and it resolves a canonical-URL clash by merging true duplicates or giving each source a distinct URL
+- Skills: `wiki-ingest` requires an independent source check before publishing a delegated draft for a new source page
+- Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
+- Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
+
+### Upgrade notes
+
+- Index: v0.14.0 stores can retain mistyped lifecycle frontmatter as body text and omit a valid label from the same block. Incremental indexing skips unchanged sources. To rebuild, set baseline `[storage].ground_dir` to a new empty directory, restart the daemon, and run `hallouminate index --corpus <name>` from the relevant checkout for each intended corpus. Keep the old store intact; there is no automatic migration.
+- Rust API: Add `status: None` and `last_verified: None` to existing `DocFile` and `SearchHit` struct literals without lifecycle metadata. Bind the fields in exhaustive patterns or use `..`. Both fields remain optional on the wire.
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14
 

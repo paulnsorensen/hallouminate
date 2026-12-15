@@ -110,6 +110,12 @@ To curate local Claude Code or Codex memories into the current repo wiki, invoke
 Code also keeps it out of model context until invocation. It presents a redacted
 candidate review, then writes only the facts the user approves.
 
+To check wiki claims against their original sources, explicitly invoke
+`/hallouminate:wiki-audit <page or claim>` in Claude Code or
+`$wiki-audit <page or claim>` in Codex. Citation checks are advisory. The
+skill adds only the owner's explicit answers to the same page and leaves
+the original prose unchanged.
+
 ### Without the plugin: skills + MCP by hand
 
 The plugin is a convenience wrapper — both halves can be wired manually:

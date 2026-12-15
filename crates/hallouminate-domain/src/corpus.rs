@@ -36,6 +36,7 @@ pub use claim_marks::{
     ClaimMark, ClaimStatus, extract_claim_marks, lint_claim_marks, marks_to_canonical_json,
     strip_claim_marks,
 };
+pub(crate) use frontmatter::is_frontmatter_fence;
 pub use frontmatter::{Frontmatter, LifecycleStatus, lint_frontmatter, split_frontmatter};
 pub use hasher::{blake3_bytes, blake3_file};
 pub use index_md::{

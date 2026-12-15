@@ -19,13 +19,12 @@ write another worktree's wiki.
 - **Root = opus-tier** (the strongest model the harness offers). Runs the interview,
   holds the dialogue history, decides the page
   taxonomy, and extracts answers into structured slots. All reasoning lives here.
-- **Fan-out = haiku-tier** (the cheapest model). Once topics are captured, one
-  sub-agent per planned page drafts
-  the entry and calls `add_markdown`. Drafting is mechanical formatting of slots the
-  root already gathered — cheap, parallel, isolated.
+- **Fan-out = haiku-tier** (the cheapest model). Once the user approves the page
+  plan, one fresh, isolated sub-agent per topic drafts from paraphrased facts
+  and calls `add_markdown`. Writers do not inherit the interview conversation.
 
-The root interviews; it does not draft pages itself. Haiku drafts; it does not
-interview. Never invert.
+The root interviews and handles any approved interview source. Writers draft
+topic pages; they do not interview.
 
 ## Phase 1 — Interview (root / opus)
 
@@ -71,8 +70,8 @@ thread to deepen, park the others, come back. Stop an area when probes stop
 yielding new slots; stop the session when the user signals done or the task diagram's
 areas are all covered.
 
-After each exchange, extract what was said into a structured slot record (keep it in
-your working notes), separating *what was said* from *how it'll be written*.
+After each exchange, record the facts in paraphrased slots. Keep raw notes
+and candidate quotations separate in the root's context.
 
 ## Phase 2 — Plan the taxonomy (root / opus)
 
@@ -104,24 +103,40 @@ your working notes), separating *what was said* from *how it'll be written*.
   corpus-relative. Web URLs pass through; code is cited as `path:line` text,
   never linked or copied.
   Later skills (`wiki-ingest`) read all of this to stay consistent.
-- Pick the corpus: `repo:{name}:wiki` for the repo, or ask if ambiguous
-  (`list_corpora { cwd }`). Confirm the page list with the user before fanning out.
+- Pick the corpus: `repo:{name}:wiki` for the repo, or ask if ambiguous.
+  Confirm the page list before fanning out.
+- Suggest short, exact, non-sensitive excerpts only when the wording matters.
+  Call `list_corpora { cwd }`. Match the selected corpus by name and use its
+  single root from `corpora[].paths` to resolve the absolute source path.
+  Show each exact quote, linked topic and that path. Say whether the path is
+  in the checkout. State what is known about Git tracking and sharing, and
+  label unknowns. Omit excerpts if the destination cannot be resolved.
+- Ask for explicit quote selections separately from page-list approval. If
+  no quote is selected, draft paraphrased topics without a source or its links.
 
 ## Phase 3 — Fan out drafts (haiku, parallel)
 
-Spawn one haiku sub-agent per planned page, **in a single message**, each with:
+Spawn one haiku sub-agent per planned page in a single batch, using fresh
+contexts without inherited chat history. If the harness cannot isolate the
+writers, report the blocker instead of passing the interview along. Never include
+raw notes, transcripts or verbatim interview excerpts in any writer brief,
+including a redraft. Give each writer only:
 
-- the slug + path, the H1 title, and the slot record for that topic,
+- the selected `corpus` and the absolute path of the intended checkout,
+- the slug, path, H1 title, and paraphrased facts for that topic,
 - the `wiki-conventions.md` rules,
 - this contract:
 
 > Draft a one-topic markdown entry from these slots. First non-blank line is
-> `# <Title>`. Lead with the conclusion, ~50–150 lines, concrete over abstract,
+> `# <Title>`. Use paraphrased facts and leave interview sources and links to
+> the root. Lead with the conclusion, ~50–150 lines, concrete over abstract,
 > cite code as `path:line` where the slots name files. Link only corpus-relative
 > targets — if a slot names a local doc that should be linked, do not link it;
 > flag it in your return for the root to copy into the corpus. Add the provenance footer.
-> Then call `add_markdown { corpus, path, content, overwrite: false, cwd }` —
-> pass your own active checkout directory as `cwd`. The target
+> Check that your active checkout matches the supplied path. If it differs
+> or you cannot confirm it, stop and report the mismatch without writing.
+> Call `add_markdown { corpus, path, content, overwrite: false, cwd }` with
+> the selected corpus and your active checkout directory as `cwd`. The target
 > corpus must be single-root (`add_markdown` rejects multi-root corpora);
 > `repo:{name}:wiki` is single-root. Return the path written and any lint `warnings`
 > from the response. Do NOT interview the user.
@@ -135,6 +150,13 @@ automatically on write.
 
 - Collect the written paths and lint warnings; fix any flagged entry (heading jumps,
   empty links) with an `overwrite: true` redraft.
+- Before saving excerpts, resolve the destination again with `list_corpora`
+  from the same checkout. If it is ambiguous, omit excerpts. If it changed,
+  show the new destination and get fresh explicit consent or omit excerpts.
+  Save only agreed quotes for topics already written, verbatim and once, on
+  the agreed source page. After the source write succeeds, link it from those
+  topics without repeating the quotes. Do not save other excerpts, notes or
+  the transcript.
 - Copy any local docs the drafts flagged into the corpus (`add_markdown`, e.g.
   `sources/<slug>.md`) and add the corpus-relative links — no page ships a link
   that resolves outside the corpus.

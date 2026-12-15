@@ -5175,6 +5175,8 @@ mod tests {
             search_text: "test hit".into(),
             summary: String::new(),
             keywords: Vec::new(),
+            status: None,
+            last_verified: None,
             score,
             mtime_ms: 0,
             claim_marks: Vec::new(),

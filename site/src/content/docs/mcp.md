@@ -85,6 +85,13 @@ and `provenance.corpus` names the source corpus of the chunk.
   and `delete_markdown` reject a corpus that has more than one root.
 - `stale: true` means the file changed on disk after its last index, so the
   index can be stale.
+- For hits and counts, the outline and each `structuredContent.docs` entry
+  show the indexed page's `status` and `last_verified` when present.
+  `last_verified` is display text, separate from index freshness.
+  `ground` omits dates over 512 bytes. If the reply would exceed the
+  daemon's size limit, `ground` can omit page labels from both views to
+  keep the results. Unindexed fallback hits and `output: "paths"` omit
+  both labels.
 - `z_score` is `null` unless the cross-encoder ran and the query has at least
   five candidates with different scores. See [Score](#score).
 - `docs` is a map ordered by path, not by rank. Sort by `score` to rank files.

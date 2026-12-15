@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Lifecycle state of a wiki page. Parsed case-insensitively; an unrecognized
 /// value leaves [`Frontmatter::status`] `None` (E2 owns the "unknown status"
 /// advisory) rather than failing the whole block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleStatus {
     Draft,
@@ -54,7 +54,11 @@ pub struct Frontmatter {
     pub status: Option<LifecycleStatus>,
     /// Free-form owner (person/team). Stored as-is.
     pub owner: Option<String>,
-    /// ISO date the page was last verified. Stored verbatim; value-checked by E2.
+    /// Display text for the last verification.
+    ///
+    /// Direct deserialization accepts only a string or null. When
+    /// [`split_frontmatter`] recovers a page mapping, it drops other values.
+    #[serde(deserialize_with = "deserialize_label")]
     pub last_verified: Option<String>,
     /// Free-form confidence label for now; E2 may constrain it.
     pub confidence: Option<String>,
@@ -73,6 +77,19 @@ impl Frontmatter {
     }
 }
 
+fn deserialize_label<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(label) = value.as_str() else {
+        return Err(serde::de::Error::custom("expected a string or null"));
+    };
+    Ok(Some(label.to_owned()))
+}
 /// Custom deserializer for `status`: reads an optional raw string and maps it
 /// case-insensitively, yielding `None` for unknown values instead of erroring.
 fn deserialize_status<'de, D>(
@@ -81,8 +98,8 @@ fn deserialize_status<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(raw.and_then(|s| LifecycleStatus::from_str_ci(&s)))
+    let raw = deserialize_label(deserializer)?;
+    Ok(raw.as_deref().and_then(LifecycleStatus::from_str_ci))
 }
 
 /// Outcome of inspecting a body for a leading frontmatter block. Shared by
@@ -102,7 +119,44 @@ enum Block<'a> {
         fm: Frontmatter,
         rest: &'a str,
         lines: usize,
+        advisory: Option<&'static str>,
     },
+}
+
+pub(crate) fn is_frontmatter_fence(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n']) == "---"
+}
+
+// An invalid field in a valid mapping must not turn metadata into searchable text.
+fn recover_mapping(yaml: &str) -> Option<Frontmatter> {
+    let mut fields = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(yaml).ok()?;
+    for key in ["status", "last_verified", "owner", "confidence"] {
+        let Some(value) = fields.get(key) else {
+            continue;
+        };
+        if !value.is_null() && !value.is_string() {
+            fields.remove(key);
+        }
+    }
+    if fields
+        .get("sources")
+        .is_some_and(|value| !valid_sources(value))
+    {
+        fields.remove("sources");
+    }
+    serde_yaml_ng::from_value(serde_yaml_ng::Value::Mapping(fields)).ok()
+}
+
+fn valid_sources(value: &serde_yaml_ng::Value) -> bool {
+    let Some(items) = value.as_sequence() else {
+        return false;
+    };
+    for item in items {
+        if !item.is_string() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Detect and parse a leading frontmatter block.
@@ -117,7 +171,7 @@ fn parse_block(body: &str) -> Block<'_> {
     let Some(first) = parts.next() else {
         return Block::Absent;
     };
-    if first.trim_end_matches(['\r', '\n']) != "---" {
+    if !is_frontmatter_fence(first) {
         return Block::Absent;
     }
 
@@ -127,7 +181,7 @@ fn parse_block(body: &str) -> Block<'_> {
     let mut yaml_end = None;
     for line in parts {
         lines += 1;
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        if is_frontmatter_fence(line) {
             yaml_end = Some(offset);
             offset += line.len();
             break;
@@ -144,18 +198,27 @@ fn parse_block(body: &str) -> Block<'_> {
     let yaml = &body[yaml_start..yaml_end];
     let rest = &body[offset..];
 
-    // An empty block (`---\n---`) is valid frontmatter carrying no fields.
-    if yaml.trim().is_empty() {
-        return Block::Parsed {
-            fm: Frontmatter::default(),
-            rest,
-            lines,
-        };
-    }
-
-    match serde_yaml_ng::from_str::<Frontmatter>(yaml) {
-        Ok(fm) => Block::Parsed { fm, rest, lines },
-        Err(_) => Block::Malformed,
+    let (fm, advisory) = if yaml.trim().is_empty() {
+        (Frontmatter::default(), None)
+    } else {
+        match serde_yaml_ng::from_str::<Frontmatter>(yaml) {
+            Ok(fm) => (fm, None),
+            Err(_error) => {
+                let Some(fm) = recover_mapping(yaml) else {
+                    return Block::Malformed;
+                };
+                (
+                    fm,
+                    Some("ignored mistyped fields in the frontmatter mapping"),
+                )
+            }
+        }
+    };
+    Block::Parsed {
+        fm,
+        rest,
+        lines,
+        advisory,
     }
 }
 
@@ -171,18 +234,20 @@ fn parse_block(body: &str) -> Block<'_> {
 /// citations pointing at the correct on-disk source lines.
 pub fn split_frontmatter(body: &str) -> (Option<Frontmatter>, &str, usize) {
     match parse_block(body) {
-        Block::Parsed { fm, rest, lines } => (Some(fm), rest, lines),
+        Block::Parsed {
+            fm,
+            rest,
+            lines,
+            advisory: _,
+        } => (Some(fm), rest, lines),
         Block::Absent | Block::Malformed => (None, body, 0),
     }
 }
 
 /// Advisory lint over a body's frontmatter block.
 ///
-/// Stub seam for E2: returns exactly one advisory when a *delimited* `---…---`
-/// block is present but its contents are not valid YAML for the recognized
-/// schema. Well-formed, absent, or merely unterminated blocks add no warning.
-/// E2 extends this with value-level checks (unknown status, malformed date,
-/// unknown confidence).
+/// Warns when a delimited block is malformed or contains fields that had
+/// to be discarded. Absent and unterminated blocks add no warning.
 pub fn lint_frontmatter(body: &str) -> Vec<String> {
     match parse_block(body) {
         Block::Malformed => vec![
@@ -190,7 +255,16 @@ pub fn lint_frontmatter(body: &str) -> Vec<String> {
              (fix the leading `---` block or remove it)"
                 .to_string(),
         ],
-        Block::Absent | Block::Parsed { .. } => Vec::new(),
+        Block::Parsed {
+            fm: _,
+            rest: _,
+            lines: _,
+            advisory,
+        } => match advisory {
+            Some(message) => vec![message.to_owned()],
+            None => Vec::new(),
+        },
+        Block::Absent => Vec::new(),
     }
 }
 
@@ -263,6 +337,75 @@ mod tests {
         let fm = fm.expect("block parses despite unknown status");
         assert_eq!(fm.status, None);
         assert_eq!(fm.owner.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn page_labels_keep_valid_sibling_and_strip_unusable_date() {
+        let body = "---\nstatus: trusted\nlast_verified: [now]\nowner: hidden\n---\n# Title\n";
+        let (fm, rest, lines) = split_frontmatter(body);
+        let fm = fm.expect("a mistyped label is not malformed YAML");
+        assert_eq!(fm.status, Some(LifecycleStatus::Trusted));
+        assert_eq!(fm.last_verified, None);
+        assert_eq!(rest, "# Title\n");
+        assert_eq!(lines, 5);
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn page_labels_keep_valid_sibling_and_strip_unusable_status() {
+        let body =
+            "---\nstatus: [reviewed]\nlast_verified: yesterday\nowner: hidden\n---\n# Title\n";
+        let (fm, rest, lines) = split_frontmatter(body);
+        let fm = fm.expect("a mistyped label is not malformed YAML");
+        assert_eq!(fm.status, None);
+        assert_eq!(fm.last_verified.as_deref(), Some("yesterday"));
+        assert_eq!(fm.owner.as_deref(), Some("hidden"));
+        assert_eq!((rest, lines), ("# Title\n", 5));
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn multiple_mistyped_page_labels_share_one_advisory() {
+        let body = "---\nstatus: [reviewed]\nlast_verified: [now]\n---\n# Title\n";
+        let (fm, rest, lines) = split_frontmatter(body);
+        assert_eq!(fm, Some(Frontmatter::default()));
+        assert_eq!((rest, lines), ("# Title\n", 4));
+        assert_eq!(lint_frontmatter(body).len(), 1);
+    }
+
+    #[test]
+    fn absent_and_null_page_labels_leave_no_advisory() {
+        for fields in ["", "status: null\nlast_verified: null\n"] {
+            let body = format!("---\nowner: hidden\n{fields}---\n# Title\n");
+            let (fm, rest, _) = split_frontmatter(&body);
+            let fm = fm.expect("valid mapping");
+            assert_eq!(fm.status, None);
+            assert_eq!(fm.last_verified, None);
+            assert_eq!(fm.owner.as_deref(), Some("hidden"));
+            assert_eq!(rest, "# Title\n");
+            assert!(lint_frontmatter(&body).is_empty());
+        }
+    }
+
+    #[test]
+    fn page_labels_survive_mistyped_siblings_with_an_advisory() {
+        for field in [
+            "owner: [private]",
+            "sources: null",
+            "sources: [ok, [private]]",
+            "confidence: {level: high}",
+        ] {
+            let body =
+                format!("---\nstatus: reviewed\nlast_verified: yesterday\n{field}\n---\n# Page\n");
+            let (fm, rest, lines) = split_frontmatter(&body);
+            let fm = fm.expect("valid mapping");
+            assert_eq!(fm.status, Some(LifecycleStatus::Reviewed));
+            assert_eq!(fm.last_verified.as_deref(), Some("yesterday"));
+            assert_eq!((rest, lines), ("# Page\n", 5));
+            let warnings = lint_frontmatter(&body);
+            assert_eq!(warnings.len(), 1);
+            assert!(!warnings[0].contains("indexed as body"));
+        }
     }
 
     #[test]
