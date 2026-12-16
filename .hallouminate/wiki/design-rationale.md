@@ -59,6 +59,6 @@ summarised page.
 
 ## Audit
 
-- Under “Filesystem is the source of truth; LanceDB is derived” for “re-derivability and provenance are the priority here”: the responding owner confirmed that this meant keeping a reviewable Git history and a rebuildable index, even if search can lag a saved edit.
+- The responding owner confirmed why Markdown files are the source of truth: keeping a reviewable Git history and a rebuildable index took priority, even if search can lag a saved edit. This clarifies “re-derivability and provenance are the priority here” in “Filesystem is the source of truth; LanceDB is derived”.
 
 _Source: deep-research report "LLM Wikis After the Karpathy Surge" · Updated: 2026-06-30_
