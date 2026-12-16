@@ -57,4 +57,8 @@ preserves structure while losing exactness, which is also why high-stakes
 answers should stay quote-first against raw sources rather than trusting a
 summarised page.
 
+## Audit
+
+- Under “Filesystem is the source of truth; LanceDB is derived” for “re-derivability and provenance are the priority here”: the responding owner confirmed that this meant keeping a reviewable Git history and a rebuildable index, even if search can lag a saved edit.
+
 _Source: deep-research report "LLM Wikis After the Karpathy Surge" · Updated: 2026-06-30_
