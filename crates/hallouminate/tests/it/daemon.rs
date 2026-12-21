@@ -2821,8 +2821,12 @@ async fn watcher_counters(socket: &Path, cwd: &Path) -> WatcherCounters {
 
 // Exercise the native watcher on a runtime-discovered corpus. Disable the
 // periodic reconcile tick and use Status to observe direct reindexes before
-// calling Ground, which can also provoke catch-up. The rename leg checks
-// native event delivery and reads the index without calling Ground.
+// calling Ground, which can also provoke catch-up. Each path the watcher
+// handles also queues catch-up (`resolve_registration_config`), so after a
+// rename or atomic replace catch-up may index the destination first and the
+// watcher sheds its own event on the mtime gate. Those legs therefore check
+// native event delivery and read the index without calling Ground.
+// `reconcile_tick_repairs_dropped_remove_event` covers reconcile recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() {
     // Quality gate (Curd 3): the watcher handles edits and deletes first.
@@ -3111,51 +3115,47 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
         "watcher-triggered indexing must replace watched.md with renamed.md in the index"
     );
 
-    // ATOMIC REPLACE → the replacement event must reach storage without reconciliation.
+    // ATOMIC REPLACE → the replacement must reach storage without reconciliation.
+    // Same race as the rename leg: the `replacement.tmp` events can queue
+    // catch-up, which may index the new `renamed.md` before its own event.
     let replacement = corpus_root.join("replacement.tmp");
     std::fs::write(
         &replacement,
         "# Spice\n\nthe rarespiceword atomicreplacementverified flows here\n",
     )
     .expect("write replacement");
-    let replace_reindexes_before = watcher_reindexes(
-        connect_at(harness.socket()).await.expect("connect"),
-        repo_root.clone(),
-    )
-    .await;
+    tokio::time::sleep(WATCH_QUIESCE).await;
+    let replace_events_before = watcher_counters(harness.socket(), &repo_root).await.events;
     std::fs::rename(&replacement, &renamed).expect("replace renamed file atomically");
     tokio::time::sleep(WATCH_QUIESCE).await;
-    let reindexes = await_watcher_reindex(
-        harness.socket(),
-        &repo_root,
-        replace_reindexes_before,
-        Duration::from_secs(20),
-    )
-    .await;
-    assert!(
-        reindexes > replace_reindexes_before,
-        "native watcher must reindex the atomic replacement (counter stuck at {reindexes})"
-    );
+
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut replace_events = replace_events_before;
     let mut replaced = false;
     while std::time::Instant::now() < deadline {
-        let matches = ground_matches(
-            "atomicreplacementverified",
-            connect_at(harness.socket()).await.expect("connect"),
-            repo_root.clone(),
-        )
-        .await;
-        if matches.iter().any(|(path, snippet)| {
-            path.ends_with("renamed.md") && snippet.contains("atomicreplacementverified")
-        }) {
-            replaced = true;
-            break;
+        replace_events = watcher_counters(harness.socket(), &repo_root).await.events;
+        if replace_events > replace_events_before {
+            let hits = store
+                .retrieve_phrase(&corpus_key, "atomicreplacementverified", 10)
+                .await
+                .expect("read indexed replacement without triggering catch-up");
+            replaced = hits.iter().any(|hit| {
+                Path::new(&hit.file_ref).ends_with("renamed.md")
+                    && hit.text.contains("atomicreplacementverified")
+            });
+            if replaced {
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(WATCH_POLL_EVERY).await;
     }
     assert!(
+        replace_events > replace_events_before,
+        "native watcher must receive the atomic replacement event (event counter stuck at {replace_events})"
+    );
+    assert!(
         replaced,
-        "watcher must store the exact atomic replacement content"
+        "watcher-triggered indexing must store the exact atomic replacement content"
     );
 
     // DELETE → prune: remove the file and let the debounced watcher observe it.
