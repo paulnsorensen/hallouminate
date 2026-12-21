@@ -21,7 +21,7 @@ use hallouminate_daemon::{
     AddMarkdownRequest, BacklinksRequest, CorpusStatsResult, DaemonClient, DaemonRequest,
     DaemonRequestPayload, DaemonResponse, DaemonState, DeleteMarkdownRequest, ErrorKind,
     GroundRequest, GroundResult, IndexRequest, LineRange, ListFilesRequest, ListFilesResult,
-    Position, ReadMarkdownRequest, StatusReport, connect_at, serve,
+    Position, ReadMarkdownRequest, StatusReport, WatcherCounters, connect_at, serve,
 };
 use hallouminate_domain::common::CorpusKey;
 use hallouminate_domain::indexer::ChunkStore;
@@ -2796,17 +2796,7 @@ async fn await_watcher_reindex(
     let deadline = std::time::Instant::now() + timeout;
     let mut observed = before;
     while std::time::Instant::now() < deadline {
-        let value: serde_json::Value = connect_at(socket)
-            .await
-            .expect("connect")
-            .call(DaemonRequest::new(
-                cwd.to_path_buf(),
-                DaemonRequestPayload::Status,
-            ))
-            .await
-            .expect("status ok");
-        let report: StatusReport = serde_json::from_value(value).expect("status payload");
-        observed = report.watcher.reindexes;
+        observed = watcher_counters(socket, cwd).await.reindexes;
         if observed > before {
             return observed;
         }
@@ -2814,27 +2804,25 @@ async fn await_watcher_reindex(
     }
     observed
 }
+
+async fn watcher_counters(socket: &Path, cwd: &Path) -> WatcherCounters {
+    let report: StatusReport = connect_at(socket)
+        .await
+        .expect("connect")
+        .call(DaemonRequest::new(
+            cwd.to_path_buf(),
+            DaemonRequestPayload::Status,
+        ))
+        .await
+        .expect("status ok");
+    report.watcher
+}
 // ─── Curd 3: corpus watcher ──────────────────────────────────────────────
 
-// Exercises the LIVE native watcher across five sequential filesystem events
-// (create/edit/rename/atomic-replace/delete). Every stage asserts a
-// `report.watcher.reindexes` delta, which is what proves the *native* lane —
-// not a manual `index` and not the reconcile backstop — produced each
-// observable change. That attribution only holds when the native lane is the
-// only writer, so the periodic backstop is disarmed here
-// (`reconcile_interval_secs = 3600`) and each stage waits on the counter via
-// `await_watcher_reindex` (`Status` only) BEFORE it touches `ground`.
-//
-// Both of those matter for the same reason. The daemon has a second lane that
-// indexes a changed file: the registration catch-up pass, which the reconcile
-// tick schedules and which a `ground` request also provokes. When that lane
-// writes first, the watcher correctly sheds its own debounced event on the
-// stage-1 mtime gate (`hallouminate-daemon/src/watch/mod.rs:1027`) without
-// calling `record_watcher_reindex`. The rows still land, so the content
-// assertions pass — but the counter never moves, and a loop that polls
-// `ground` while waiting on the counter re-arms the very lane that steals the
-// event, so it can never converge. Reconciliation-based recovery is covered
-// separately by `reconcile_tick_repairs_dropped_remove_event`.
+// Exercise the native watcher on a runtime-discovered corpus. Disable the
+// periodic reconcile tick and use Status to observe direct reindexes before
+// calling Ground, which can also provoke catch-up. The rename leg checks
+// native event delivery and reads the index without calling Ground.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() {
     // Quality gate (Curd 3): the watcher handles edits and deletes first.
@@ -3077,46 +3065,50 @@ async fn watcher_reindexes_then_prunes_file_in_runtime_discovered_corpus_root() 
         "native watcher reindex must store watched.md with its exact content"
     );
 
-    // RENAME → reindex: move the file outside the watcher callback's original path.
+    // FSEvents can deliver the two paths in separate batches. The first can
+    // queue catch-up, which indexes the destination before its own event
+    // reaches the mtime check. In that case there is no direct reindex.
+    let corpus_key = CorpusKey {
+        name: "docs".into(),
+        canonical_root: corpus_root.canonicalize().expect("canonical corpus root"),
+    };
+    let store = harness.state().store();
     let renamed = corpus_root.join("renamed.md");
-    let rename_reindexes_before = watcher_reindexes(
-        connect_at(harness.socket()).await.expect("connect"),
-        repo_root.clone(),
-    )
-    .await;
+    let rename_events_before = watcher_counters(harness.socket(), &repo_root).await.events;
     std::fs::rename(&watched, &renamed).expect("rename watched file");
     tokio::time::sleep(WATCH_QUIESCE).await;
-    let reindexes = await_watcher_reindex(
-        harness.socket(),
-        &repo_root,
-        rename_reindexes_before,
-        Duration::from_secs(20),
-    )
-    .await;
-    assert!(
-        reindexes > rename_reindexes_before,
-        "native watcher must reindex the rename destination (counter stuck at {reindexes})"
-    );
+
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut rename_events = rename_events_before;
     let mut renamed_indexed = false;
     while std::time::Instant::now() < deadline {
-        let matches = ground_matches(
-            "rarespiceword",
-            connect_at(harness.socket()).await.expect("connect"),
-            repo_root.clone(),
-        )
-        .await;
-        let has_renamed = matches.iter().any(|(path, _)| path.ends_with("renamed.md"));
-        let has_old = matches.iter().any(|(path, _)| path.ends_with("watched.md"));
-        if has_renamed && !has_old {
-            renamed_indexed = true;
-            break;
+        rename_events = watcher_counters(harness.socket(), &repo_root).await.events;
+        if rename_events > rename_events_before {
+            let hits = store
+                .retrieve_phrase(&corpus_key, "rarespiceword", 10)
+                .await
+                .expect("read indexed rename without triggering catch-up");
+            let mut has_renamed = false;
+            let mut has_old = false;
+            for hit in hits {
+                let path = Path::new(&hit.file_ref);
+                has_renamed |= path.ends_with("renamed.md") && hit.text.contains("rarespiceword");
+                has_old |= path.ends_with("watched.md");
+            }
+            if has_renamed && !has_old {
+                renamed_indexed = true;
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(WATCH_POLL_EVERY).await;
     }
     assert!(
+        rename_events > rename_events_before,
+        "native watcher must receive a rename event (event counter stuck at {rename_events})"
+    );
+    assert!(
         renamed_indexed,
-        "watcher must replace the old indexed path with renamed.md"
+        "watcher-triggered indexing must replace watched.md with renamed.md in the index"
     );
 
     // ATOMIC REPLACE → the replacement event must reach storage without reconciliation.
