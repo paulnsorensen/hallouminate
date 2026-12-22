@@ -23,6 +23,7 @@ for each release window.
 
 ### Fixed
 
+- Releases: `prepare-release` and `release` now refresh the rolling `nightly` tag while still rejecting changed version tags.
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
 
 ### Upgrade notes

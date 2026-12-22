@@ -80,7 +80,7 @@ prepare-release version:
 
     git diff --quiet HEAD || { echo "working tree dirty — commit first" >&2; exit 1; }
     git diff --cached --quiet || { echo "index dirty — commit first" >&2; exit 1; }
-    git fetch origin main --tags
+    git fetch origin main '+refs/tags/nightly:refs/tags/nightly' --tags
 
     if [ "$(git branch --show-current)" != main ]; then
         echo "prepare-release must start from main" >&2
@@ -172,7 +172,7 @@ release version:
 
     git diff --quiet HEAD || { echo "working tree dirty — commit first" >&2; exit 1; }
     git diff --cached --quiet || { echo "index dirty — commit first" >&2; exit 1; }
-    git fetch origin main --tags
+    git fetch origin main '+refs/tags/nightly:refs/tags/nightly' --tags
 
     if [ "$(git branch --show-current)" != main ]; then
         echo "release must run from main after the release PR is merged" >&2
