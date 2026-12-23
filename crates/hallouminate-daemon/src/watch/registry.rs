@@ -4841,6 +4841,28 @@ mod tests {
         assert!(guard.queue.contains(&member), "member is requeued");
     }
 
+    /// One walk covers a root that the baseline and a repo layer share.
+    #[test]
+    fn a_rescan_walks_a_shared_root_once() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        let member_source = ConfigSource::RepoLayer(PathBuf::from("/repo-member"));
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg.clone(), vec![]);
+        registry.register(member_source.clone(), corpus("wiki"), cfg, vec![]);
+        let leader = baseline_id("wiki");
+        let member = RegistrationId {
+            source: member_source,
+            corpus_key: leader.corpus_key.clone(),
+        };
+        let first = registry.begin_next_catch_up(1).expect("first walk");
+        registry.finish_catch_up(&first, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), None);
+
+        registry.queue_full_walks([leader, member]);
+        let rescan = registry.begin_next_catch_up(1).expect("rescan walk");
+        registry.finish_catch_up(&rescan, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), None);
+    }
     #[test]
     fn successful_group_pass_clears_member_last_error() {
         let registry = WatchRegistry::new();

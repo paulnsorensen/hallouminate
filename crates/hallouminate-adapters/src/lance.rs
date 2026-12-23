@@ -177,8 +177,11 @@ async fn table_removable_bytes(table: &lancedb::Table, prune_grace: Duration) ->
     };
     let dataset = wrapper.get().await.map_err(map_lance_err)?;
     let grace = lancedb::table::Duration::seconds(prune_retention_secs(prune_grace));
+    // The same policy as the prune in `LanceStore::maintain`, which also
+    // deletes files that no version references.
     let policy = lance::dataset::cleanup::CleanupPolicyBuilder::default()
         .before_timestamp(chrono::Utc::now() - grace)
+        .delete_unverified(true)
         .build();
     let preview = dataset
         .cleanup(policy)
@@ -4298,7 +4301,9 @@ mod tests {
     /// keeps, or the daemon would block writes on debt it cannot pay.
     #[tokio::test]
     async fn debt_splits_superseded_versions_by_prune_grace() {
-        const GRACE: Duration = Duration::from_secs(3);
+        // The steps after the new write must end within the grace, also on a
+        // slow host, or its versions would age past it.
+        const GRACE: Duration = Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let store =
             LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
@@ -4410,10 +4415,28 @@ mod tests {
             store.removable_bytes(LONG_GRACE).await.expect("in grace"),
             0
         );
-        let removable = store
+        let mut removable = store
             .removable_bytes(Duration::ZERO)
             .await
             .expect("no grace");
+
+        // A crash during a write leaves files that no version references. The
+        // prune deletes them, so the preview must count them.
+        const ORPHAN: [u8; 1000] = [0; 1000];
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let data = entry.unwrap().path().join("data");
+            if data.is_dir() {
+                std::fs::write(data.join("orphan.lance"), ORPHAN).unwrap();
+                removable += ORPHAN.len() as u64;
+            }
+        }
+        assert_eq!(
+            store
+                .removable_bytes(Duration::ZERO)
+                .await
+                .expect("with orphans"),
+            removable
+        );
 
         let stats = store
             .maintain(MaintenanceOptions {
