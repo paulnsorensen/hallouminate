@@ -4259,7 +4259,9 @@ mod tests {
     /// keeps, or the daemon would block writes on debt it cannot pay.
     #[tokio::test]
     async fn debt_splits_superseded_versions_by_prune_grace() {
-        const GRACE: Duration = Duration::from_secs(3);
+        // The steps after the new write must end within the grace, also on a
+        // slow host, or its versions would age past it.
+        const GRACE: Duration = Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let store =
             LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
