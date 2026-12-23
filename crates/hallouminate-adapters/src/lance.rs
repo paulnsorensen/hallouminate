@@ -4297,6 +4297,42 @@ mod tests {
         assert_eq!(store.count_rows().await.unwrap(), 20);
     }
 
+    /// The slice bound must still hold once the first task ran. A small row
+    /// target makes Lance plan the backlog as several tasks.
+    #[tokio::test]
+    async fn a_compaction_slice_leaves_later_tasks_for_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..20 {
+            let pf = synthetic_prepared(&format!("/tmp/f{i}.md"), 1);
+            store.apply_batch(vec![pf]).await.expect("apply");
+        }
+
+        let mut removed = Vec::new();
+        for max_fragments in [Some(2), None] {
+            let mut options = compaction_options(max_fragments).expect("valid options");
+            options.target_rows_per_fragment = 4;
+            let stats = store
+                .table
+                .optimize(lancedb::table::OptimizeAction::Compact {
+                    options,
+                    remap_options: None,
+                })
+                .await
+                .expect("compact");
+            removed.push(stats.compaction.expect("compaction ran").fragments_removed);
+        }
+
+        assert!(removed[0] > 0, "the first task must run: {removed:?}");
+        assert!(
+            removed[1] > removed[0],
+            "the slice must leave most of the backlog behind: {removed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn maintain_compacts_fragments_covered_by_per_batch_ann_index_deltas() {
         // Issue #463: the daemon's per-batch `optimize(Index)` writes one
