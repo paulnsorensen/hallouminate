@@ -1593,6 +1593,12 @@ async fn run_pump(
                 continue;
             }
             _ = reconcile_tick.tick() => {
+                // Taken here and not on each wake, so a long event storm costs
+                // at most one walk of each root per tick.
+                let rescan = std::mem::take(
+                    &mut pending.lock().expect("watch pending-paths mutex").rescan,
+                );
+                queue_rescans(state.watch_registry(), &rescan);
                 run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
                 last_reconciled = state.watch_registry().generation();
                 state
@@ -1638,7 +1644,7 @@ async fn run_pump(
             last_reconciled = state.watch_registry().generation();
         }
         // Probe before the drain: paths left in `pending` keep coalescing with
-        // new events, and an overflow cannot trigger a rescan on every retry.
+        // new events.
         let has_pending = !pending
             .lock()
             .expect("watch pending-paths mutex")
@@ -1647,18 +1653,14 @@ async fn run_pump(
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }
-        let (paths, moved, rescan) = {
+        // `pending.rescan` stays: only the reconcile tick takes it.
+        let (paths, moved) = {
             let mut pending = pending.lock().expect("watch pending-paths mutex");
             (
                 pending.paths.drain().collect::<Vec<_>>(),
                 std::mem::take(&mut pending.moved),
-                std::mem::take(&mut pending.rescan),
             )
         };
-        if queue_rescans(state.watch_registry(), &rescan) {
-            pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
-            last_reconciled = state.watch_registry().generation();
-        }
         let paths = if paths.is_empty() {
             paths
         } else {
@@ -3272,6 +3274,15 @@ mod tests {
             .heartbeat()
             .epoch(crate::heartbeat::TaskName::WatcherPump);
         wake.notify_one();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pending.lock().expect("pending mutex").rescan,
+            RescanRequest::Everything,
+            "a rescan request must wait for the reconcile tick"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
         let mut overflow_processed = false;
         wait_for(|| {
             let pending_consumed =
@@ -3306,13 +3317,6 @@ mod tests {
             state.watch_registry().catch_up_state(&selected_extra_id),
             Some(registry::CatchUpState::Done)
         );
-        assert_eq!(
-            hook.lock().expect("hook mutex").attempts.get(&root),
-            Some(&1)
-        );
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        wait_for(|| hook.lock().expect("hook mutex").attempts.get(&root) == Some(&2)).await;
         assert_eq!(
             hook.lock().expect("hook mutex").attempts.get(&root),
             Some(&2)
@@ -6911,7 +6915,7 @@ body
             pending,
             TaskTracker::new(),
             PumpConfig {
-                reconcile_interval: Duration::from_secs(3600),
+                reconcile_interval: Duration::from_secs(1),
                 failure_reminder: Duration::ZERO,
                 churn_warn_at: u32::MAX,
                 churn_act_at: u32::MAX,
