@@ -844,24 +844,20 @@ fn native_update_paths(
     )))
 }
 
-/// Tells a directory from another one that later takes the same path. A file
-/// system can reuse an inode number, so the creation time counts too.
+/// Tells a directory from another one that later takes the same path. Unix can
+/// reuse an inode number, and Windows gives a directory that is created again
+/// within seconds its old creation time, so neither value is enough alone.
 #[derive(Debug, PartialEq, Eq)]
 struct DirectoryIdentity {
-    #[cfg(unix)]
-    device_and_inode: (u64, u64),
+    file_id: file_id::FileId,
     created: Option<std::time::SystemTime>,
 }
 
 impl DirectoryIdentity {
     fn of(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let meta = path.metadata().ok()?;
         Some(Self {
-            #[cfg(unix)]
-            device_and_inode: (meta.dev(), meta.ino()),
-            created: meta.created().ok(),
+            file_id: file_id::get_file_id(path).ok()?,
+            created: path.metadata().ok()?.created().ok(),
         })
     }
 }
