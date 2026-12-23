@@ -1893,7 +1893,7 @@ impl PendingChange<'_> {
 ///
 /// Beats the pump heartbeat after each finished group, so a long batch that
 /// makes progress stays alive and a stuck group still trips the watchdog.
-/// Stops at the first group refused for `Hard` debt and returns it with the
+/// Stops at the first group that maintenance refuses and returns it with the
 /// rest of the batch: the gate is daemon-wide, so the others would wait too.
 async fn process_change_batch(
     state: &DaemonState,
