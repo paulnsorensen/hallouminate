@@ -25,6 +25,7 @@ const DEFAULT_LIMIT: usize = 50;
 const DEFAULT_DEBOUNCE_MS: u64 = 500;
 const DEFAULT_FAILURE_REMINDER_SECS: u64 = 60;
 const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 60;
+const DEFAULT_FULL_SCAN_INTERVAL_SECS: u64 = 15 * 60;
 const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_LOG_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_OPERATIONS_MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
@@ -182,8 +183,10 @@ pub struct WatchConfig {
     /// `0` disables suppression.
     #[serde(default = "default_failure_reminder_secs")]
     pub failure_reminder_secs: u64,
-    /// Seconds between periodic reconciliation sweeps that recover missed
-    /// filesystem events (default `60`). Must be positive; `0` is rejected.
+    /// Seconds between checks of the watcher's own state (default `60`):
+    /// repository configs that changed, watches to install again, roots that
+    /// disappeared, and scans to retry. A root whose events may be incomplete
+    /// is scanned here too. Must be positive; `0` is rejected.
     ///
     /// Belongs to daemon startup configuration (the XDG baseline layer)
     /// only. A repository layer may restate the active startup value but
@@ -192,6 +195,16 @@ pub struct WatchConfig {
     /// error naming both source paths.
     #[serde(default)]
     pub reconcile_interval_secs: Option<u64>,
+    /// Seconds between full scans of a root for which no event asked for one
+    /// (default `900`). A change that the operating system never reported
+    /// stays unseen for up to this long. The daemon looks for due scans every
+    /// `reconcile_interval_secs`. Must be positive; `0` is rejected.
+    ///
+    /// Belongs to daemon startup configuration (the XDG baseline layer)
+    /// only, with the same inherit, no-op, and conflict rules as
+    /// `reconcile_interval_secs`.
+    #[serde(default)]
+    pub full_scan_interval_secs: Option<u64>,
     /// Registration catch-up passes the daemon runs at once (default `4`).
     /// Must be at least `1`; `0` is rejected.
     ///
@@ -208,6 +221,7 @@ impl Default for WatchConfig {
             debounce_ms: DEFAULT_DEBOUNCE_MS,
             failure_reminder_secs: DEFAULT_FAILURE_REMINDER_SECS,
             reconcile_interval_secs: None,
+            full_scan_interval_secs: None,
             catch_up_concurrency: None,
         }
     }
@@ -219,6 +233,13 @@ impl WatchConfig {
     pub fn effective_reconcile_interval_secs(&self) -> u64 {
         self.reconcile_interval_secs
             .unwrap_or(DEFAULT_RECONCILE_INTERVAL_SECS)
+    }
+
+    /// Resolved value after baseline-only merge; `None` on the raw layer
+    /// means "inherit", falling back to the default of `900` when unset.
+    pub fn effective_full_scan_interval_secs(&self) -> u64 {
+        self.full_scan_interval_secs
+            .unwrap_or(DEFAULT_FULL_SCAN_INTERVAL_SECS)
     }
 
     /// Resolved value after baseline-only merge; `None` on the raw layer
@@ -968,6 +989,14 @@ fn merge_layers_with_sources(
             baseline_path,
             repo_path,
         )?,
+        full_scan_interval_secs: merge_baseline_only(
+            "watch.full_scan_interval_secs",
+            baseline.watch.full_scan_interval_secs,
+            repo.watch.full_scan_interval_secs,
+            DEFAULT_FULL_SCAN_INTERVAL_SECS,
+            baseline_path,
+            repo_path,
+        )?,
         catch_up_concurrency: merge_baseline_only(
             "watch.catch_up_concurrency",
             baseline.watch.catch_up_concurrency,
@@ -1598,6 +1627,11 @@ fn validate(cfg: &Config) -> Result<()> {
     if cfg.watch.reconcile_interval_secs == Some(0) {
         return Err(HallouminateError::Config(
             "watch.reconcile_interval_secs must be greater than zero".to_string(),
+        ));
+    }
+    if cfg.watch.full_scan_interval_secs == Some(0) {
+        return Err(HallouminateError::Config(
+            "watch.full_scan_interval_secs must be greater than zero".to_string(),
         ));
     }
     if cfg.watch.catch_up_concurrency == Some(0) {
@@ -3534,6 +3568,31 @@ path = "/b"
         let at_cap = MAX_CATCH_UP_CONCURRENCY;
         parse(&format!("[watch]\ncatch_up_concurrency = {at_cap}\n"), None)
             .expect("the cap itself is accepted");
+    }
+
+    #[test]
+    fn full_scan_interval_secs_is_a_positive_baseline_setting() {
+        let default = parse("", None).expect("empty config parses");
+        assert_eq!(default.watch.effective_full_scan_interval_secs(), 900);
+
+        let baseline = parse("[watch]\nfull_scan_interval_secs = 120\n", None).expect("baseline");
+        let merged = merge_layers(&baseline, &default).expect("merge");
+        assert_eq!(merged.watch.effective_full_scan_interval_secs(), 120);
+
+        let repo = parse("[watch]\nfull_scan_interval_secs = 60\n", None).expect("repo");
+        for (case, error) in [
+            ("override", merge_layers(&baseline, &repo).err()),
+            (
+                "zero",
+                parse("[watch]\nfull_scan_interval_secs = 0\n", None).err(),
+            ),
+        ] {
+            let message = error.expect(case).to_string();
+            assert!(
+                message.contains("watch.full_scan_interval_secs"),
+                "{case}: {message}"
+            );
+        }
     }
 
     #[test]

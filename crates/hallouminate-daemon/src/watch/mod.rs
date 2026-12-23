@@ -24,6 +24,7 @@
 
 mod native;
 pub(crate) mod registry;
+mod triage;
 
 pub(crate) use registry::{ConfigSource, WatchRegistry};
 
@@ -388,7 +389,8 @@ const MISSING_ROOT_RETIRE_TICKS: u32 = 3;
 
 /// Runs the periodic reconcile tick: retires registrations whose root has
 /// been absent for `MISSING_ROOT_RETIRE_TICKS`, reloads every repo-layer
-/// source, marks every registration due, and reconciles the debouncer.
+/// source, queues each registration that needs a full walk, and reconciles
+/// the debouncer.
 fn run_reconcile_tick(
     state: &DaemonState,
     pump: &mut PumpState,
@@ -404,7 +406,15 @@ fn run_reconcile_tick(
     for registration in state.watch_registry().take_pending_cleanups() {
         spawn_retired_cleanup(state, tracker, registration);
     }
-    state.watch_registry().mark_reconcile_due_all();
+    pump.recheck_installed_watches(state.watch_registry());
+    let watch = &state.baseline().watch;
+    let tick = Duration::from_secs(watch.effective_reconcile_interval_secs());
+    let full_scan = Duration::from_secs(watch.effective_full_scan_interval_secs());
+    // A walk starts shortly after its tick. Half a tick of slack keeps the
+    // next one due at the intended tick instead of the one after.
+    state
+        .watch_registry()
+        .mark_walks_due(full_scan.saturating_sub(tick / 2));
     pump.reconcile(state, tracker, WatchRetry::ReconcileTick);
 }
 
@@ -834,6 +844,27 @@ fn native_update_paths(
     )))
 }
 
+/// Tells a directory from another one that later takes the same path. A file
+/// system can reuse an inode number, so the creation time counts too.
+#[derive(Debug, PartialEq, Eq)]
+struct DirectoryIdentity {
+    #[cfg(unix)]
+    device_and_inode: (u64, u64),
+    created: Option<std::time::SystemTime>,
+}
+
+impl DirectoryIdentity {
+    fn of(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().ok()?;
+        Some(Self {
+            #[cfg(unix)]
+            device_and_inode: (meta.dev(), meta.ino()),
+            created: meta.created().ok(),
+        })
+    }
+}
 /// Bundles the watcher pump's live-reconcile state: the optional
 /// debouncer, the set of paths currently `debouncer.watch()`'d, and the
 /// flattened current root list used by `process_change_batch`.
@@ -849,6 +880,8 @@ struct PumpState {
     watch_retries: HashMap<PathBuf, RecursiveMode>,
     /// Obsolete native removals that failed, keyed by their desired intent.
     unwatch_retries: HashMap<PathBuf, Option<RecursiveMode>>,
+    /// The directory that each installed watch was put on.
+    installed_identities: HashMap<PathBuf, DirectoryIdentity>,
     #[cfg(test)]
     native_watch_hook: Option<std::sync::Arc<std::sync::Mutex<NativeWatchHook>>>,
 }
@@ -1092,6 +1125,9 @@ impl PumpState {
                 OpOutcome::Applied => {
                     self.watch_retries.remove(&path);
                     self.installed.insert(path.clone(), mode);
+                    if let Some(identity) = DirectoryIdentity::of(&path) {
+                        self.installed_identities.insert(path.clone(), identity);
+                    }
                     for id in &ids {
                         registry.mark_watched(id);
                     }
@@ -1112,6 +1148,7 @@ impl PumpState {
             ReconcileOp::Unwatch { path, desired_mode } => match outcome {
                 OpOutcome::Applied => {
                     self.installed.remove(&path);
+                    self.installed_identities.remove(&path);
                     self.unwatch_retries.remove(&path);
                 }
                 OpOutcome::Failed(error) => {
@@ -1144,6 +1181,32 @@ impl PumpState {
         }
     }
 
+    /// Marks each installed watch whose directory is gone, or is now another
+    /// directory, so the coming reconcile tick installs it again. The native
+    /// watch may still follow the old directory and report nothing.
+    fn recheck_installed_watches(&mut self, registry: &registry::WatchRegistry) {
+        let mut replaced = Vec::new();
+        for (path, installed) in &self.installed_identities {
+            if let Some(mode) = self.installed.get(path)
+                && DirectoryIdentity::of(path).as_ref() != Some(installed)
+            {
+                replaced.push((path.clone(), *mode));
+            }
+        }
+        if replaced.is_empty() {
+            return;
+        }
+        let snapshot = registry.snapshot_roots();
+        for (path, mode) in replaced {
+            for (id, root) in &snapshot {
+                if root.watched == path {
+                    registry.mark_degraded(id, "watch root was replaced".to_owned());
+                }
+            }
+            self.note_watch_retry(path, mode);
+        }
+    }
+
     fn note_watch_retry(&mut self, path: PathBuf, mode: RecursiveMode) {
         self.watch_retries.insert(path, mode);
     }
@@ -1169,6 +1232,7 @@ impl PumpState {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         }
@@ -1412,6 +1476,8 @@ fn build_debouncer(
                             "watcher: notify backend error",
                         );
                     }
+                    // The backend does not say which changes it lost.
+                    state_for_debouncer.watch_registry().expire_all_walks();
                 }
             }
         },
@@ -1543,10 +1609,11 @@ async fn run_pump(
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }
-        let (paths, rescan) = {
+        let (paths, moved, rescan) = {
             let mut pending = pending.lock().expect("watch pending-paths mutex");
             (
                 pending.paths.drain().collect::<Vec<_>>(),
+                std::mem::take(&mut pending.moved),
                 std::mem::take(&mut pending.rescan),
             )
         };
@@ -1554,6 +1621,11 @@ async fn run_pump(
             pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
             last_reconciled = state.watch_registry().generation();
         }
+        let paths = if paths.is_empty() {
+            paths
+        } else {
+            triage::paths_to_reindex(&state, &pump.roots, paths, moved).await
+        };
         if !paths.is_empty() {
             let deferred =
                 process_change_batch(&state, &pump.roots, paths, &mut failures, &mut churn).await;
@@ -1646,9 +1718,13 @@ fn spawn_corpus_watcher_with(
         degraded_backend: HashSet::new(),
         watch_retries: HashMap::new(),
         unwatch_retries: HashMap::new(),
+        installed_identities: HashMap::new(),
         #[cfg(test)]
         native_watch_hook: None,
     };
+    // Changes from before the watches exist have no event, so a walk that
+    // already ran does not count.
+    state.watch_registry().expire_all_walks();
     pump.reconcile(state, &tracker, WatchRetry::ReconcileTick);
     let last_reconciled = state.watch_registry().generation();
     let pump_config = PumpConfig {
@@ -1679,6 +1755,8 @@ const MAX_PENDING_PATHS: usize = 4096;
 #[derive(Default)]
 struct PendingPaths {
     paths: std::collections::HashSet<PathBuf>,
+    /// The members of `paths` whose event can move a whole directory.
+    moved: std::collections::HashSet<PathBuf>,
     rescan: RescanRequest,
 }
 
@@ -1816,9 +1894,33 @@ fn record_pending(
         if matches!(event.kind, notify::EventKind::Access(_)) {
             continue;
         }
+        let moves_directories = can_move_directories(event.kind);
         for path in &event.paths {
             pending.insert_bounded(path.clone());
+            if moves_directories && pending.paths.contains(path) {
+                pending.moved.insert(path.clone());
+            }
         }
+    }
+}
+
+/// Whether an event of this kind can bring, take away, or rename a whole
+/// directory without an event for each file in it.
+fn can_move_directories(kind: notify::EventKind) -> bool {
+    use notify::EventKind;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+    match kind {
+        EventKind::Any
+        | EventKind::Other
+        | EventKind::Create(CreateKind::Any | CreateKind::Other)
+        | EventKind::Modify(ModifyKind::Name(_))
+        | EventKind::Remove(RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other) => true,
+        EventKind::Access(_)
+        | EventKind::Create(CreateKind::File | CreateKind::Folder)
+        | EventKind::Modify(
+            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
+        )
+        | EventKind::Remove(RemoveKind::File) => false,
     }
 }
 
@@ -1883,38 +1985,25 @@ fn watch_roots_for(corpus: &CorpusConfig) -> Vec<WatchRoot> {
         .collect()
 }
 
-/// Resolve the configuration a changed path is indexed under. Every
-/// registration sharing the owner's `WatchRoot` (e.g. a repo-layer
-/// registration overlapping the baseline's root) records the path as
-/// pending work; the first match supplies the retained configuration used
-/// to drive the reindex/prune. An unregistered owner, or a registration
-/// removed between the snapshot and this lookup, falls back to the boot
-/// baseline.
+/// Resolve the configuration a changed path is indexed under: the retained
+/// configuration of the first of `ids`, the registrations that share the
+/// owner's `WatchRoot`. An unregistered owner, or a registration removed
+/// between the snapshot and this lookup, falls back to the boot baseline.
 fn resolve_registration_config(
     state: &DaemonState,
     owner: &WatchRoot,
-    mut matches: Vec<RegistrationId>,
-    path: &Path,
+    ids: &[RegistrationId],
 ) -> (CorpusConfig, std::sync::Arc<hallouminate_config::Config>) {
-    matches.sort_by(|a, b| {
+    let first = ids.iter().min_by(|a, b| {
         a.source.cmp(&b.source).then_with(|| {
             a.corpus_key
                 .canonical_root
                 .cmp(&b.corpus_key.canonical_root)
         })
     });
-    let Some(first_id) = matches.first().cloned() else {
-        return (owner.corpus.clone(), state.baseline_arc());
-    };
-    for id in &matches {
-        state
-            .watch_registry()
-            .record_pending(id, [path.to_path_buf()]);
-    }
-    let Some(resolved) = state.watch_registry().config_for(&first_id) else {
-        return (owner.corpus.clone(), state.baseline_arc());
-    };
-    resolved
+    first
+        .and_then(|id| state.watch_registry().config_for(id))
+        .unwrap_or_else(|| (owner.corpus.clone(), state.baseline_arc()))
 }
 
 /// Most files that one watcher commit holds. Matches the batch size of
@@ -1928,7 +2017,7 @@ const MAX_COMMIT_BYTES: u64 = 512 * 1024;
 
 /// What one group of changed paths needs from the pump afterwards.
 enum GroupOutcome {
-    /// The attempt ended; the registry ledger owns any failed work.
+    /// The attempt ended; a walk retries any failed work.
     Handled(IdleClock),
     /// Maintenance debt is `Hard`. Nothing was written, so retry the paths.
     Deferred,
@@ -1940,6 +2029,7 @@ struct PendingChange<'r> {
     event: PathBuf,
     path: PathBuf,
     owner: &'r WatchRoot,
+    ids: Vec<RegistrationId>,
     corpus: CorpusConfig,
     store: std::sync::Arc<LanceStore>,
     lock_keys: Vec<CorpusKey>,
@@ -2050,12 +2140,21 @@ async fn next_commit_group<'r>(
     }
 }
 
+/// Queues a full walk of each registration that indexes `change`, because its
+/// direct reindex or prune failed.
+fn retry_with_walk(state: &DaemonState, change: &PendingChange<'_>) {
+    for id in &change.ids {
+        state
+            .watch_registry()
+            .record_pending(id, [change.path.clone()]);
+    }
+}
+
 /// Resolves the owning registration(s) of one event path once, or returns
 /// `None` when the path needs no write. More than one registration can share
 /// the same `WatchRoot` (e.g. a repo-layer registration overlapping the
-/// baseline's root); every such registration gets the path recorded as
-/// pending work, and the first match's resolved config drives the
-/// reindex/prune.
+/// baseline's root). They index the same corpus into the same store, so one
+/// reindex or prune covers them all.
 async fn pending_change<'r>(
     state: &DaemonState,
     roots: &'r [WatchRoot],
@@ -2063,12 +2162,15 @@ async fn pending_change<'r>(
 ) -> Option<PendingChange<'r>> {
     let path = canonical_event_path(roots, &event);
     let owner = owning_corpus(roots, &path)?;
-    let matches = state.watch_registry().registrations_for_root(owner);
-    let (corpus, cfg) = resolve_registration_config(state, owner, matches, &path);
+    let ids = state.watch_registry().registrations_for_root(owner);
+    let (corpus, cfg) = resolve_registration_config(state, owner, &ids);
     let resources = match state.resources_for(&cfg).await {
         Ok(resources) => resources,
         Err(error) => {
             tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: resources unavailable");
+            for id in &ids {
+                state.watch_registry().record_pending(id, [path.clone()]);
+            }
             return None;
         }
     };
@@ -2095,6 +2197,7 @@ async fn pending_change<'r>(
         event,
         path,
         owner,
+        ids,
         corpus,
         store,
         lock_keys,
@@ -2125,23 +2228,41 @@ async fn commit_group(
         Ok(None) => return GroupOutcome::Deferred,
         Err(e) => {
             tracing::warn!(target: "hallouminate::daemon", error = %e, "watcher: lock failed");
+            for change in group {
+                retry_with_walk(state, change);
+            }
             return GroupOutcome::Handled(IdleClock::Keep);
         }
     };
     let mut files: Vec<ChangedFile> = Vec::with_capacity(group.len());
+    let mut present: Vec<&PendingChange<'_>> = Vec::with_capacity(group.len());
     for change in group {
         if !change.path.is_file() {
-            prune_deleted_path(change).await;
+            if let Err(e) = prune_deleted_path(change).await {
+                tracing::warn!(
+                    target: "hallouminate::daemon",
+                    path = %change.path.display(),
+                    error = %e,
+                    "watcher: prune failed",
+                );
+                retry_with_walk(state, change);
+            }
             continue;
         }
         match read_changed_file(change) {
-            Ok(file) => files.push(file),
-            Err(e) => report_path_failure(
-                failures,
-                &change.path,
-                &format!("{e:?}"),
-                "watcher: skipping reindex, no-follow read failed",
-            ),
+            Ok(file) => {
+                files.push(file);
+                present.push(change);
+            }
+            Err(e) => {
+                report_path_failure(
+                    failures,
+                    &change.path,
+                    &format!("{e:?}"),
+                    "watcher: skipping reindex, no-follow read failed",
+                );
+                retry_with_walk(state, change);
+            }
         }
     }
     if files.is_empty() {
@@ -2162,6 +2283,7 @@ async fn commit_group(
                 &e.to_string(),
                 "watcher: reindex failed",
             );
+            retry_with_walk(state, present[0]);
         }
         Err(e) => {
             tracing::debug!(
@@ -2171,7 +2293,7 @@ async fn commit_group(
                 error = %e,
                 "watcher: group reindex failed, trying each file alone",
             );
-            for file in &files {
+            for (change, file) in present.iter().zip(&files) {
                 let ChangedFile { path, bytes, mtime } = file;
                 match index_single_file_with_content(store, &registry, corpus, path, bytes, *mtime)
                     .await
@@ -2186,12 +2308,15 @@ async fn commit_group(
                             stats.files_upserted,
                         );
                     }
-                    Err(e) => report_path_failure(
-                        failures,
-                        path,
-                        &e.to_string(),
-                        "watcher: reindex failed",
-                    ),
+                    Err(e) => {
+                        report_path_failure(
+                            failures,
+                            path,
+                            &e.to_string(),
+                            "watcher: reindex failed",
+                        );
+                        retry_with_walk(state, change);
+                    }
                 }
                 beat_pump(state);
             }
@@ -2235,7 +2360,10 @@ fn read_changed_file(
 /// symlink). Rebuild the key from the root we canonicalized at setup
 /// (`canonical_watched`) joined with the path's tail under the watched dir, so
 /// the prune matches regardless of symlinked ancestors.
-async fn prune_deleted_path(change: &PendingChange<'_>) {
+///
+/// The caller holds the corpus lock, so a scan cannot add the row between
+/// the lookup and the delete.
+async fn prune_deleted_path(change: &PendingChange<'_>) -> hallouminate_domain::common::Result<()> {
     let PendingChange {
         path,
         owner,
@@ -2252,16 +2380,19 @@ async fn prune_deleted_path(change: &PendingChange<'_>) {
         canonical_root: canonical_root.clone(),
     };
     let file_ref = delete_file_ref(owner, path);
-    if let Some(file_ref_str) = file_ref.as_path().to_str()
-        && let Err(e) = store.delete_file(&corpus_key, file_ref_str).await
+    let Some(file_ref) = file_ref.as_path().to_str() else {
+        return Ok(());
+    };
+    // A delete writes a new table version even when it matches no row.
+    if store
+        .get_file_snapshot(&corpus_key, file_ref)
+        .await?
+        .is_none()
     {
-        tracing::warn!(
-            target: "hallouminate::daemon",
-            path = %path.display(),
-            error = %e,
-            "watcher: prune failed",
-        );
+        return Ok(());
     }
+    store.delete_file(&corpus_key, file_ref).await?;
+    Ok(())
 }
 
 /// Counts one successful commit in the watcher counters and the churn ladder.
@@ -2992,6 +3123,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::ReconcileTick);
@@ -3305,6 +3437,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3365,6 +3498,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3434,6 +3568,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3515,6 +3650,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         (pump, hook)
@@ -4353,6 +4489,72 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_file_that_was_never_indexed_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let (root, paths) = seeded_wiki(&tmp, 20);
+        for path in &paths {
+            std::fs::remove_file(path).expect("remove page");
+        }
+        let before = superseded_versions(&state).await;
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        process_change_batch(&state, &[root], paths, &mut failures, &mut churn).await;
+
+        assert_eq!(superseded_versions(&state).await, before);
+    }
+
+    /// inotify follows the directory, not its path, so a watch on a root that
+    /// was deleted and created again would stay silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_root_gets_a_new_watch_and_a_walk_at_the_next_tick() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let wiki = tmp.path().canonicalize().expect("canonical").join("wiki");
+        std::fs::create_dir(&wiki).expect("create root");
+        let configured = corpus("wiki", wiki.to_str().unwrap(), &["**/*.md"]);
+        let registry = state.watch_registry();
+        registry.seed_baseline(
+            configured.clone(),
+            state.baseline_arc(),
+            watch_roots_for(&configured),
+        );
+        let (id, _) = registry.snapshot_roots().remove(0);
+        let mut pump = PumpState::test_default();
+        pump.installed
+            .insert(wiki.clone(), RecursiveMode::Recursive);
+        pump.installed_identities.insert(
+            wiki.clone(),
+            DirectoryIdentity::of(&wiki).expect("root exists"),
+        );
+
+        pump.recheck_installed_watches(registry);
+        assert_eq!(
+            registry.observation(&id),
+            Some(registry::Observation::Watched)
+        );
+        assert_eq!(pump.watch_retries, HashMap::new());
+
+        std::fs::rename(&wiki, tmp.path().join("old")).expect("move the root away");
+        std::fs::create_dir(&wiki).expect("create the root again");
+        pump.recheck_installed_watches(registry);
+        assert_eq!(
+            registry.observation(&id),
+            Some(registry::Observation::Degraded {
+                error: "watch root was replaced".to_owned(),
+                retrying: true,
+            })
+        );
+        assert_eq!(
+            pump.watch_retries,
+            HashMap::from([(wiki, RecursiveMode::Recursive)])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_unindexable_file_does_not_block_the_rest_of_its_group() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
@@ -4557,6 +4759,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -4686,6 +4889,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -4776,6 +4980,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -4900,6 +5105,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -4998,11 +5204,11 @@ mod tests {
         );
     }
 
-    /// #18: a path claimed by two registrations sharing the same `WatchRoot`
-    /// (e.g. a repo-layer registration overlapping the baseline's root) must
-    /// record pending work on both, not just the first match.
+    /// Two registrations can share one `WatchRoot` (e.g. a repo-layer
+    /// registration overlapping the baseline's root). One direct reindex
+    /// covers both, and a failed one queues a walk of both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn handle_changed_path_records_pending_on_every_registration_sharing_the_root() {
+    async fn a_direct_reindex_queues_a_walk_only_when_it_fails() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -5043,38 +5249,45 @@ body
             roots.clone(),
         );
 
-        let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
-
         let corpus_key = CorpusKey {
             name: "wiki".to_string(),
             canonical_root: corpus_dir.clone(),
         };
-        let baseline_id = RegistrationId {
-            source: registry::ConfigSource::Baseline,
-            corpus_key: corpus_key.clone(),
-        };
-        let repo_id = RegistrationId {
-            source: registry::ConfigSource::RepoLayer(corpus_dir),
-            corpus_key,
-        };
-        assert!(
-            !state
-                .watch_registry()
-                .pending(&baseline_id)
-                .expect("baseline registration must exist")
-                .is_idle(),
-            "the baseline registration sharing the root must also see the pending path"
-        );
-        assert!(
-            !state
-                .watch_registry()
-                .pending(&repo_id)
-                .expect("repo-layer registration must exist")
-                .is_idle(),
-            "the repo-layer registration sharing the root must see the pending path"
-        );
+        let ids = [
+            RegistrationId {
+                source: registry::ConfigSource::Baseline,
+                corpus_key: corpus_key.clone(),
+            },
+            RegistrationId {
+                source: registry::ConfigSource::RepoLayer(corpus_dir.clone()),
+                corpus_key,
+            },
+        ];
+
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        for id in &ids {
+            assert_eq!(
+                state.watch_registry().pending(id),
+                Some(registry::PendingWork::Idle),
+                "the reindex covered {id:?}, so no walk may follow"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = corpus_dir.join("link.md");
+            std::os::unix::fs::symlink(&note, &link).expect("create link");
+            handle_changed_path(&state, &roots, &link, &mut failures, &mut churn).await;
+            for id in &ids {
+                assert_eq!(
+                    state.watch_registry().pending(id),
+                    Some(registry::PendingWork::Paths(HashSet::from([link.clone()]))),
+                    "a walk must follow the refused read for {id:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5124,9 +5337,8 @@ body
             corpus_key,
         };
 
-        let path = corpus_dir.join("note.md");
         let (resolved_corpus, _resolved_cfg) =
-            resolve_registration_config(&state, &roots[0], vec![repo_id, baseline_id], &path);
+            resolve_registration_config(&state, &roots[0], &[repo_id, baseline_id]);
 
         assert_eq!(
             resolved_corpus.globs, baseline_corpus.globs,
@@ -6067,6 +6279,7 @@ body
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
+            installed_identities: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -6198,6 +6411,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
+                installed_identities: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6267,6 +6481,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
+                installed_identities: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6338,6 +6553,7 @@ body
             .seed_baseline(configured, std::sync::Arc::new(cfg.clone()), roots);
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths {
             paths: std::collections::HashSet::new(),
+            moved: std::collections::HashSet::new(),
             rescan: RescanRequest::Everything,
         }));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6352,6 +6568,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
+                installed_identities: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },

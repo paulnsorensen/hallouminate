@@ -61,5 +61,6 @@ pub use validate::{
     SlugResolution, find_wikilinks, lint_markdown, lint_wikilinks, normalize_slug, resolve_slug,
 };
 pub use walker::{
-    RuleKind, ScannedFile, SelectionWarning, missing_roots, scan, selection_warnings,
+    RuleKind, ScannedFile, SelectionWarning, missing_roots, reachable_paths, scan,
+    selection_warnings,
 };

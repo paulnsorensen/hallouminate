@@ -123,6 +123,7 @@ const KNOWN_WATCH_KEYS: &[&str] = &[
     "debounce_ms",
     "failure_reminder_secs",
     "reconcile_interval_secs",
+    "full_scan_interval_secs",
     "catch_up_concurrency",
 ];
 
@@ -696,6 +697,7 @@ mod tests {
     fn known_scalar_section_keys_match_config_fields() {
         let mut cfg = Config::default();
         cfg.watch.reconcile_interval_secs = Some(60);
+        cfg.watch.full_scan_interval_secs = Some(900);
         cfg.watch.catch_up_concurrency = Some(2);
         cfg.search.crossencoder = Some("jina-reranker-v1-turbo-en".to_string());
         let value = toml::Value::try_from(cfg).expect("serialize config");
