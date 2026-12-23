@@ -464,6 +464,10 @@ struct DaemonStateInner {
     /// maintenance loop must re-read debt. An idle daemon keeps it `false`
     /// and reads nothing.
     debt_unsettled: std::sync::atomic::AtomicBool,
+    /// Whether a maintenance pass holds the write lane now. A pass can hold it
+    /// for longer than `watchdog_stall_secs` and beats its own heartbeat, so
+    /// the watcher pump sets its work aside instead of waiting.
+    maintenance_in_lane: std::sync::atomic::AtomicBool,
     /// Watcher activity counters (events admitted, reindex passes
     /// completed, and reindexes that upserted nothing) -- additive storage
     /// for curd 9's status surface.
@@ -749,6 +753,7 @@ impl DaemonState {
                     defer_count: AtomicU32::new(0),
                     // An earlier run can leave versions to prune.
                     debt_unsettled: std::sync::atomic::AtomicBool::new(true),
+                    maintenance_in_lane: std::sync::atomic::AtomicBool::new(false),
                     watcher_counters: WatcherCounters::default(),
                     last_ladder_trip: std::sync::Mutex::new(None),
                     supervisor: Arc::new(super::supervisor::Supervisor::new(
@@ -1220,6 +1225,17 @@ impl DaemonState {
     /// requests another one.
     pub(super) fn take_debt_unsettled(&self) -> bool {
         self.inner.debt_unsettled.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn set_maintenance_in_lane(&self, holds_lane: bool) {
+        self.inner
+            .maintenance_in_lane
+            .store(holds_lane, Ordering::Release);
+    }
+
+    /// Whether a maintenance pass holds the write lane now.
+    pub(super) fn maintenance_in_lane(&self) -> bool {
+        self.inner.maintenance_in_lane.load(Ordering::Acquire)
     }
 
     /// Record `count` raw notify events admitted from one debounced batch.

@@ -12,6 +12,8 @@
 //! [`acquire_lane`] only takes the
 //! write-lane permit -- callers reaching it already cleared the gate and
 //! hold the corpus lock the catch-up split documents.
+//! The watcher pump must not wait for maintenance at all, so it calls
+//! [`acquire_or_defer`], which refuses the write instead.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,26 +45,12 @@ pub(super) async fn acquire(
     let debt_gate_wait = oplog::stage("debt_gate_wait");
     await_debt_gate(state).await?;
     drop(debt_gate_wait);
-    acquire_admitted(state, keys).await
-}
-
-/// The corpus lock, then the write-lane permit, for a caller that already
-/// passed the debt gate.
-async fn acquire_admitted(
-    state: &DaemonState,
-    keys: &[CorpusKey],
-) -> Result<MutationGuard, &'static str> {
     let corpus_lock_wait = oplog::stage("corpus_lock_wait");
     let corpus_guard = state.lock_corpus(keys).await;
     drop(corpus_lock_wait);
     let write_lane_wait = oplog::stage("write_lane_wait");
-    let permit = state
-        .write_lane()
-        .acquire_owned()
-        .await
-        .map_err(|_| "write lane closed")?;
+    let permit = acquire_lane(state).await?;
     drop(write_lane_wait);
-    state.mark_debt_unsettled();
     Ok(MutationGuard::new(permit, corpus_guard))
 }
 
@@ -89,11 +77,15 @@ pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
     Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
 }
 
-/// [`acquire`] for a caller that must not wait out `Hard` debt, such as the
+/// [`acquire`] for a caller that must not wait for maintenance, such as the
 /// watcher pump, whose one task also serves the reconcile tick and the
-/// watchdog heartbeat. `Ok(None)` means debt is `Hard` and nothing started;
-/// the caller keeps the work and retries. `Soft` still charges its delay.
-pub(super) async fn acquire_unless_hard(
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard` or a maintenance pass
+/// kept the write lane for a whole [`poll_interval`]. Nothing started; the
+/// caller keeps the work and retries. `Soft` still charges its delay.
+///
+/// The wait for any other lock holder has no bound, so a write that never
+/// ends still trips the watchdog.
+pub(super) async fn acquire_or_defer(
     state: &DaemonState,
     keys: &[CorpusKey],
 ) -> Result<Option<MutationGuard>, &'static str> {
@@ -110,13 +102,28 @@ pub(super) async fn acquire_unless_hard(
             return Ok(None);
         }
     }
-    acquire_admitted(state, keys).await.map(Some)
+    let corpus_guard = state.lock_corpus(keys).await;
+    let lane = acquire_lane(state);
+    tokio::pin!(lane);
+    loop {
+        tokio::select! {
+            biased;
+            permit = &mut lane => {
+                return Ok(Some(MutationGuard::new(permit?, corpus_guard)));
+            }
+            () = tokio::time::sleep(poll_interval(&state.baseline().daemon)) => {
+                if state.maintenance_in_lane() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
-/// Whether [`acquire_unless_hard`] would refuse a write now.
+/// Whether [`acquire_or_defer`] would refuse a write now.
 pub(super) async fn defers_writes(state: &DaemonState) -> bool {
     match admission_level(state).await {
-        DebtLevel::Ok | DebtLevel::Soft => false,
+        DebtLevel::Ok | DebtLevel::Soft => state.maintenance_in_lane(),
         DebtLevel::Hard => {
             warn_deferred();
             true
@@ -240,34 +247,54 @@ pub(super) async fn refresh_observed(state: &DaemonState) -> DebtLevel {
     }
 }
 
+/// Why maintenance should start before its interval ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PruneDue {
+    No,
+    /// The removable versions would soon reach the Hard limit and block writes.
+    Versions,
+    /// The removable versions are few but hold many bytes of the disk.
+    Bytes,
+}
+
 /// Whether the superseded versions that outlived `prune_grace` are many
-/// enough, or hold enough bytes, that maintenance should start before its
-/// interval ends. Waiting for the interval would let the versions reach the
-/// Hard limit and block the next write, and would let the bytes fill the disk.
-/// Reads the store only while an earlier write can still have versions to
-/// prune.
-pub(super) async fn prune_is_due(state: &DaemonState, prune_grace: Duration) -> bool {
+/// enough, or hold enough bytes, that a prune should not wait for the
+/// maintenance interval. Reads the store only while an earlier write can still
+/// have versions to prune.
+pub(super) async fn prune_due(state: &DaemonState, prune_grace: Duration) -> PruneDue {
     if !state.take_debt_unsettled() {
-        return false;
+        return PruneDue::No;
+    }
+    // A writer in the lane requested the check when it started, but it can
+    // commit more versions after this read.
+    if state.write_lane().available_permits() == 0 {
+        state.mark_debt_unsettled();
     }
     let Some(debt) = read_debt(state, prune_grace).await else {
         state.mark_debt_unsettled();
-        return false;
+        return PruneDue::No;
     };
     let daemon_cfg = &state.baseline().daemon;
     record_observed(&debt, daemon_cfg);
+    if debt::versions_need_prune(&debt, daemon_cfg) {
+        state.mark_debt_unsettled();
+        return PruneDue::Versions;
+    }
+    if debt.protected_versions > 0 {
+        state.mark_debt_unsettled();
+    }
     // The byte read opens every version: about 0.2 s for 250 versions and 10 s
     // for 2,500 in a debug build. A larger backlog soon meets the version
     // limit by itself, so it needs no byte read.
     let bytes_are_cheap_to_read = debt.removable_versions > 0
         && debt.removable_versions + debt.protected_versions <= daemon_cfg.debt_hard_stale_versions;
-    let due = debt.removable_versions >= daemon_cfg.debt_soft_stale_versions
-        || (bytes_are_cheap_to_read
-            && removable_bytes_are_due(state, prune_grace, daemon_cfg.debt_soft_stale_bytes).await);
-    if due || debt.protected_versions > 0 {
+    if bytes_are_cheap_to_read
+        && removable_bytes_are_due(state, prune_grace, daemon_cfg.debt_soft_stale_bytes).await
+    {
         state.mark_debt_unsettled();
+        return PruneDue::Bytes;
     }
-    due
+    PruneDue::No
 }
 
 async fn removable_bytes_are_due(state: &DaemonState, prune_grace: Duration, limit: u64) -> bool {
@@ -286,6 +313,7 @@ async fn removable_bytes_are_due(state: &DaemonState, prune_grace: Duration, lim
         }
         Err(error) => {
             warn_debt_read_failed(&error);
+            state.mark_debt_unsettled();
             false
         }
     }
@@ -445,6 +473,14 @@ mod tests {
             protected_versions: below,
         };
         assert_eq!(debt::classify(&mixed, &cfg), DebtLevel::Hard);
+    }
+
+    #[test]
+    fn a_prune_is_needed_from_the_soft_version_limit() {
+        let cfg = DaemonConfig::default();
+        let limit = cfg.debt_soft_stale_versions;
+        assert!(!debt::versions_need_prune(&signals(0, limit - 1), &cfg));
+        assert!(debt::versions_need_prune(&signals(0, limit), &cfg));
     }
 
     // -- DebtCache TTL semantics (injected clock) --
@@ -666,7 +702,7 @@ mod tests {
         assert_eq!(debt.removable_versions, 0);
         assert!(debt.protected_versions > 0, "a write supersedes versions");
         let admitted = state.acquire_mutation_guard(&[wiki_key()]).await.is_ok();
-        let due = prune_is_due(&state, PRUNE_GRACE).await;
+        let due = prune_due(&state, PRUNE_GRACE).await;
         let read_again_later = state.take_debt_unsettled();
 
         let at_ceiling = DaemonConfig {
@@ -678,7 +714,7 @@ mod tests {
         let refused = state.acquire_mutation_guard(&[wiki_key()]).await.err();
         debt::OBSERVED.record(DebtLevel::Ok);
         assert!(admitted, "maintenance cannot delete young versions");
-        assert!(!due, "an early pass would find nothing to delete");
+        assert_eq!(due, PruneDue::No, "an early pass would delete nothing");
         assert!(
             read_again_later,
             "the young versions become removable later"
@@ -686,26 +722,81 @@ mod tests {
         assert_eq!(refused, Some(RETRYABLE_HARD_DEBT));
     }
 
+    /// A store with more versions than the Hard limit gets no byte read, which
+    /// would take seconds there. Its versions make the prune due instead.
     #[tokio::test]
     async fn removable_bytes_make_a_prune_due_below_the_version_limit() {
-        let _coord = debt::OBSERVED_HARD_COORD.read().await;
-        for (limit, expected) in [(1, true), (u64::MAX, false), (0, false)] {
+        let _coord = debt::OBSERVED_HARD_COORD.write().await;
+        for (byte_limit, hard_versions, expected) in [
+            (1, 250, PruneDue::Bytes),
+            (u64::MAX, 250, PruneDue::No),
+            (0, 250, PruneDue::No),
+            (1, 1, PruneDue::No),
+        ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let daemon = DaemonConfig {
                 maintenance_interval_secs: 0,
-                debt_soft_stale_bytes: limit,
+                debt_soft_stale_bytes: byte_limit,
+                debt_hard_stale_versions: hard_versions,
                 ..DaemonConfig::default()
             };
             let state = state_with_young_versions(&tmp, daemon).await;
-            let due = prune_is_due(&state, Duration::ZERO).await;
-            assert_eq!(due, expected, "limit {limit}");
+            let due = prune_due(&state, Duration::ZERO).await;
+            let level = debt::level();
+            debt::OBSERVED.record(DebtLevel::Ok);
+            assert_eq!(due, expected, "limits {byte_limit} and {hard_versions}");
+            if due == PruneDue::Bytes {
+                assert_eq!(level, DebtLevel::Ok, "bytes never block a write");
+            }
             assert_eq!(
                 state.take_debt_unsettled(),
-                expected,
+                expected != PruneDue::No,
                 "a store with nothing left to prune is not read again"
             );
-            assert_ne!(debt::level(), DebtLevel::Hard, "bytes never block a write");
         }
+    }
+
+    /// The byte read fails on a version file that Lance cannot decode.
+    #[tokio::test]
+    async fn a_failed_byte_read_is_repeated() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_young_versions(&tmp, DaemonConfig::default()).await;
+        state.take_debt_unsettled();
+        for table in std::fs::read_dir(tmp.path()).expect("list tables") {
+            let versions = table.expect("table").path().join("_versions");
+            if !versions.is_dir() {
+                continue;
+            }
+            for version in std::fs::read_dir(versions).expect("list versions") {
+                std::fs::write(version.expect("version").path(), "damaged").expect("damage");
+            }
+        }
+        assert!(!removable_bytes_are_due(&state, Duration::ZERO, 1).await);
+        assert!(state.take_debt_unsettled());
+    }
+    /// during the run must not be the last one.
+    #[tokio::test]
+    async fn a_check_during_a_write_is_repeated_after_the_write() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let daemon = DaemonConfig {
+            maintenance_interval_secs: 0,
+            ..DaemonConfig::default()
+        };
+        let state = open_state(&tmp, daemon).await;
+        let guard = state
+            .acquire_mutation_guard(&[wiki_key()])
+            .await
+            .expect("admitted");
+        assert_eq!(prune_due(&state, Duration::ZERO).await, PruneDue::No);
+        assert_eq!(prune_due(&state, Duration::ZERO).await, PruneDue::No);
+        drop(guard);
+        assert!(state.take_debt_unsettled(), "the write can add versions");
+
+        state.mark_debt_unsettled();
+        assert_eq!(prune_due(&state, Duration::ZERO).await, PruneDue::No);
+        assert!(!state.take_debt_unsettled(), "an idle store is settled");
     }
 
     #[tokio::test]

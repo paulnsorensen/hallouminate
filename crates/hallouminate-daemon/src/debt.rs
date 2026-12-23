@@ -56,6 +56,12 @@ pub(super) fn classify(debt: &MaintenanceDebt, cfg: &DaemonConfig) -> DebtLevel 
     }
 }
 
+/// Whether enough versions wait for a prune that maintenance should start
+/// before its interval ends.
+pub(super) fn versions_need_prune(debt: &MaintenanceDebt, cfg: &DaemonConfig) -> bool {
+    debt.removable_versions >= cfg.debt_soft_stale_versions
+}
+
 /// A timestamped classification cache. A struct with an injectable clock
 /// (mirroring `maintenance_defer_reason_at`) so tests exercise instances
 /// without touching the process-wide [`OBSERVED`].
