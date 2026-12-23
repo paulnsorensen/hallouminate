@@ -297,8 +297,10 @@ pub struct DaemonConfig {
     /// caching.
     #[serde(default = "default_debt_cache_ttl_secs")]
     pub debt_cache_ttl_secs: u64,
-    /// Max fragments compacted per paced maintenance slice. Default: `8`
-    /// (small enough to release the write guard frequently under PSI).
+    /// Fragments compacted per paced maintenance slice. Default: `8` (small
+    /// enough to release the write guard frequently under PSI). Lance never
+    /// splits one of its compaction tasks, so a slice always runs at least
+    /// one whole task, even above this budget.
     #[serde(default = "default_paced_slice_budget")]
     pub paced_slice_budget: u64,
     /// Sleep between paced maintenance slices. Default: `500` (yields I/O

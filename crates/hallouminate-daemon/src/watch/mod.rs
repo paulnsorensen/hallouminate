@@ -4444,6 +4444,9 @@ mod tests {
         for name in ["alpha", "beta", "gamma"] {
             let root = tmp.path().join(name);
             std::fs::create_dir_all(&root).expect("mkdir root");
+            // Without work to write, a pass ends without the write lane, and
+            // the freed slot can admit the third root.
+            std::fs::write(root.join("page.md"), "# Page\n\nbody\n").expect("write page");
             let root = root.canonicalize().expect("canonicalize root");
             corpora.push(corpus(name, root.to_str().unwrap(), &["**/*.md"]));
         }
