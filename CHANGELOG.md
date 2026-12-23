@@ -28,6 +28,7 @@ for each release window.
 - Daemon: heavy maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
 - Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
 - Daemon: files that change together are indexed in groups of up to 16, one database commit for each group, so a burst leaves far fewer old index versions; when a group fails, each file is retried alone
+- Daemon: when the operating system drops file events, the watcher scans the affected corpus roots at once; before, it kept only the latest such request and waited for the next periodic scan
 
 ### Upgrade notes
 

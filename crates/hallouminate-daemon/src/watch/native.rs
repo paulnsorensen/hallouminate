@@ -1,15 +1,48 @@
 use std::path::Path;
 
+use notify::event::{AccessKind, EventKind};
 use notify::{
-    Config, ErrorKind, EventHandler, PathOp, RecommendedWatcher, RecursiveMode, Result,
+    Config, Event, EventHandler, PathOp, RecommendedWatcher, RecursiveMode, Result,
     UpdatePathsError, WatchPathConfig, WatchedPath, Watcher, WatcherKind,
 };
 
+/// Info text of a rescan request that [`QueueRescans`] turned into an
+/// ordinary event.
+pub(super) const RESCAN_INFO: &str = "hallouminate: rescan";
+
+/// The platform watcher, with two repairs for the debouncer in front of it:
+/// rescan requests survive it (see [`queueable_rescan`]), and on Linux a watch
+/// that the kernel already removed counts as unwatched.
 pub(super) struct NativeWatcher(RecommendedWatcher);
+
+/// Passes each event on as [`queueable_rescan`] returns it.
+pub(super) struct QueueRescans<F>(pub(super) F);
+
+impl<F: EventHandler> EventHandler for QueueRescans<F> {
+    fn handle_event(&mut self, event: Result<Event>) {
+        self.0.handle_event(event.map(queueable_rescan));
+    }
+}
+
+/// Turns a rescan request that names paths into an event that the debouncer
+/// queues for each path.
+///
+/// The debouncer keeps only the latest rescan request, so a second request
+/// for another directory would replace the first. A request without paths asks
+/// for a full rescan and stays as it is. The event kind is one that no backend
+/// reports, because the debouncer also merges queued events of equal kind.
+pub(super) fn queueable_rescan(event: Event) -> Event {
+    if !event.need_rescan() || event.paths.is_empty() {
+        return event;
+    }
+    let mut queueable = Event::new(EventKind::Access(AccessKind::Other)).set_info(RESCAN_INFO);
+    queueable.paths = event.paths;
+    queueable
+}
 
 impl Watcher for NativeWatcher {
     fn new<F: EventHandler>(handler: F, config: Config) -> Result<Self> {
-        RecommendedWatcher::new(handler, config).map(Self)
+        RecommendedWatcher::new(QueueRescans(handler), config).map(Self)
     }
 
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<()> {
@@ -24,13 +57,19 @@ impl Watcher for NativeWatcher {
         self.0.unwatch(path)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn update_paths(&mut self, ops: Vec<PathOp>) -> std::result::Result<(), UpdatePathsError> {
+        self.0.update_paths(ops)
+    }
+
+    #[cfg(target_os = "linux")]
     fn update_paths(&mut self, ops: Vec<PathOp>) -> std::result::Result<(), UpdatePathsError> {
         let mut result = self.0.update_paths(ops);
         loop {
             let Err(error) = result else {
                 return Ok(());
             };
-            let (Some(PathOp::Unwatch(_path)), ErrorKind::WatchNotFound) =
+            let (Some(PathOp::Unwatch(_path)), notify::ErrorKind::WatchNotFound) =
                 (&error.origin, &error.source.kind)
             else {
                 return Err(error);
