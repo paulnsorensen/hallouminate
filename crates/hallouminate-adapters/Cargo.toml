@@ -10,6 +10,9 @@ description = "Adapters layer for hallouminate."
 [dependencies]
 hallouminate-domain.workspace = true
 lancedb = "0.42"
+# lancedb does not re-export the cleanup preview types. Keep this on the lance
+# version that lancedb depends on, or the dataset types stop matching.
+lance = { version = "15", default-features = false }
 async-trait.workspace = true
 futures = "0.3"
 fastembed = "7.7"

@@ -20,6 +20,7 @@ for each release window.
 - Skills: `wiki-ingest` requires an independent source check before publishing a delegated draft for a new source page
 - Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
+- Daemon: maintenance starts before its interval when old index versions that it can delete hold 256 MiB or more; set `[daemon].debt_soft_stale_bytes` to change the limit, or to `0` to turn the check off. This limit never blocks a write
 
 ### Fixed
 
@@ -33,6 +34,7 @@ for each release window.
 - Index: v0.14.0 stores can retain mistyped lifecycle frontmatter as body text and omit a valid label from the same block. Incremental indexing skips unchanged sources. To rebuild, set baseline `[storage].ground_dir` to a new empty directory, restart the daemon, and run `hallouminate index --corpus <name>` from the relevant checkout for each intended corpus. Keep the old store intact; there is no automatic migration.
 - Rust API: Add `status: None` and `last_verified: None` to existing `DocFile` and `SearchHit` struct literals without lifecycle metadata. Bind the fields in exhaustive patterns or use `..`. Both fields remain optional on the wire.
 - Rust API: `LanceStore::debt` takes the prune grace and reports each table's removable and protected versions. Add `debt_version_ceiling` to `DaemonConfig` struct literals, or use `..`.
+- Rust API: `MaintenanceStats` has a new field `bytes_pruned`. Add `debt_soft_stale_bytes` to `DaemonConfig` struct literals, or use `..`.
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14
 

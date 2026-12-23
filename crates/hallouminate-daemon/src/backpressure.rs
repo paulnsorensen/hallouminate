@@ -16,14 +16,14 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use hallouminate_domain::common::CorpusKey;
+use hallouminate_domain::common::{CorpusKey, HallouminateError};
 use tokio::sync::OwnedSemaphorePermit;
 
 use hallouminate_adapters::LanceDebt;
 use hallouminate_config::DaemonConfig;
 
 use super::debt::{self, DebtLevel, MaintenanceDebt};
-use super::maintenance::MAINTENANCE_PRUNE_GRACE_SECS;
+use super::maintenance::PRUNE_GRACE;
 use super::oplog;
 use super::state::{DaemonState, MutationGuard};
 
@@ -234,30 +234,71 @@ static HARD_DEBT_DEFER_WARN: WarnThrottle = WarnThrottle::new();
 /// read fails OPEN (`Ok`, logged): a broken stats call must not stall the
 /// write path -- the write itself surfaces real store errors.
 pub(super) async fn refresh_observed(state: &DaemonState) -> DebtLevel {
-    match read_debt(state).await {
+    match read_debt(state, PRUNE_GRACE).await {
         Some(debt) => record_observed(&debt, &state.baseline().daemon),
         None => DebtLevel::Ok,
     }
 }
 
-/// Whether enough superseded versions outlived the prune grace that
-/// maintenance should start before its interval ends. Waiting for the interval
-/// would let them reach the Hard limit and block the next write. Reads the
-/// store only while an earlier write can still have versions to prune.
-pub(super) async fn prune_is_due(state: &DaemonState) -> bool {
+/// Whether the superseded versions that outlived `prune_grace` are many
+/// enough, or hold enough bytes, that maintenance should start before its
+/// interval ends. Waiting for the interval would let the versions reach the
+/// Hard limit and block the next write, and would let the bytes fill the disk.
+/// Reads the store only while an earlier write can still have versions to
+/// prune.
+pub(super) async fn prune_is_due(state: &DaemonState, prune_grace: Duration) -> bool {
     if !state.take_debt_unsettled() {
         return false;
     }
-    let Some(debt) = read_debt(state).await else {
+    let Some(debt) = read_debt(state, prune_grace).await else {
         state.mark_debt_unsettled();
         return false;
     };
     let daemon_cfg = &state.baseline().daemon;
     record_observed(&debt, daemon_cfg);
-    if debt.superseded_versions() >= daemon_cfg.debt_soft_stale_versions {
+    // The byte read opens every version: about 0.2 s for 250 versions and 10 s
+    // for 2,500 in a debug build. A larger backlog soon meets the version
+    // limit by itself, so it needs no byte read.
+    let bytes_are_cheap_to_read = debt.removable_versions > 0
+        && debt.removable_versions + debt.protected_versions <= daemon_cfg.debt_hard_stale_versions;
+    let due = debt.removable_versions >= daemon_cfg.debt_soft_stale_versions
+        || (bytes_are_cheap_to_read
+            && removable_bytes_are_due(state, prune_grace, daemon_cfg.debt_soft_stale_bytes).await);
+    if due || debt.protected_versions > 0 {
         state.mark_debt_unsettled();
     }
-    debt.removable_versions >= daemon_cfg.debt_soft_stale_versions
+    due
+}
+
+async fn removable_bytes_are_due(state: &DaemonState, prune_grace: Duration, limit: u64) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    match state.store().removable_bytes(prune_grace).await {
+        Ok(removable_bytes) => {
+            tracing::debug!(
+                target: "hallouminate::daemon",
+                removable_bytes,
+                debt_soft_stale_bytes = limit,
+                "measured the bytes that a prune would delete",
+            );
+            removable_bytes >= limit
+        }
+        Err(error) => {
+            warn_debt_read_failed(&error);
+            false
+        }
+    }
+}
+
+fn warn_debt_read_failed(error: &HallouminateError) {
+    if DEBT_READ_FAILURE_WARN.should_log() {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            error = %error,
+            "debt read failed; falling open on this observation",
+        );
+    }
 }
 
 fn record_observed(debt: &MaintenanceDebt, daemon_cfg: &DaemonConfig) -> DebtLevel {
@@ -267,22 +308,15 @@ fn record_observed(debt: &MaintenanceDebt, daemon_cfg: &DaemonConfig) -> DebtLev
 }
 
 /// Real debt summed over both tables, or `None` (logged) when the read fails.
-async fn read_debt(state: &DaemonState) -> Option<MaintenanceDebt> {
-    let grace = Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS);
-    match state.store().debt(grace).await {
+async fn read_debt(state: &DaemonState, prune_grace: Duration) -> Option<MaintenanceDebt> {
+    match state.store().debt(prune_grace).await {
         Ok(LanceDebt { content, files }) => Some(MaintenanceDebt {
             fragments: content.fragments + files.fragments,
             removable_versions: content.removable_versions + files.removable_versions,
             protected_versions: content.protected_versions + files.protected_versions,
         }),
         Err(error) => {
-            if DEBT_READ_FAILURE_WARN.should_log() {
-                tracing::warn!(
-                    target: "hallouminate::daemon",
-                    error = %error,
-                    "debt read failed; falling open on this observation",
-                );
-            }
+            warn_debt_read_failed(&error);
             None
         }
     }
@@ -628,11 +662,11 @@ mod tests {
         };
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = state_with_young_versions(&tmp, no_removable_allowed).await;
-        let debt = read_debt(&state).await.expect("debt");
+        let debt = read_debt(&state, PRUNE_GRACE).await.expect("debt");
         assert_eq!(debt.removable_versions, 0);
         assert!(debt.protected_versions > 0, "a write supersedes versions");
         let admitted = state.acquire_mutation_guard(&[wiki_key()]).await.is_ok();
-        let due = prune_is_due(&state).await;
+        let due = prune_is_due(&state, PRUNE_GRACE).await;
         let read_again_later = state.take_debt_unsettled();
 
         let at_ceiling = DaemonConfig {
@@ -650,6 +684,28 @@ mod tests {
             "the young versions become removable later"
         );
         assert_eq!(refused, Some(RETRYABLE_HARD_DEBT));
+    }
+
+    #[tokio::test]
+    async fn removable_bytes_make_a_prune_due_below_the_version_limit() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        for (limit, expected) in [(1, true), (u64::MAX, false), (0, false)] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let daemon = DaemonConfig {
+                maintenance_interval_secs: 0,
+                debt_soft_stale_bytes: limit,
+                ..DaemonConfig::default()
+            };
+            let state = state_with_young_versions(&tmp, daemon).await;
+            let due = prune_is_due(&state, Duration::ZERO).await;
+            assert_eq!(due, expected, "limit {limit}");
+            assert_eq!(
+                state.take_debt_unsettled(),
+                expected,
+                "a store with nothing left to prune is not read again"
+            );
+            assert_ne!(debt::level(), DebtLevel::Hard, "bytes never block a write");
+        }
     }
 
     #[tokio::test]

@@ -93,6 +93,8 @@ pub struct MaintenanceStats {
     pub fragments_removed: Option<usize>,
     pub fragments_added: Option<usize>,
     pub old_versions_pruned: Option<u64>,
+    /// Size of the files that the content-table prune deleted.
+    pub bytes_pruned: Option<u64>,
 }
 
 /// Real backlog signals read from LanceDB metadata, feeding the daemon's
@@ -164,6 +166,27 @@ async fn table_debt(table: &lancedb::Table, prune_grace: Duration) -> Result<Tab
         removable_versions: removable as u64,
         protected_versions: (superseded.len() - removable) as u64,
     })
+}
+
+/// Size of the files that a prune with this grace would delete from `table`.
+async fn table_removable_bytes(table: &lancedb::Table, prune_grace: Duration) -> Result<u64> {
+    let Some(wrapper) = table.dataset() else {
+        return Err(HallouminateError::Indexer(
+            "removable bytes: the store table is not a local LanceDB table".into(),
+        ));
+    };
+    let dataset = wrapper.get().await.map_err(map_lance_err)?;
+    let grace = lancedb::table::Duration::seconds(prune_retention_secs(prune_grace));
+    let policy = lance::dataset::cleanup::CleanupPolicyBuilder::default()
+        .before_timestamp(chrono::Utc::now() - grace)
+        .build();
+    let preview = dataset
+        .cleanup(policy)
+        .with_max_candidate_files(0)
+        .explain()
+        .await
+        .map_err(map_lance_err)?;
+    Ok(preview.stats.bytes_removed)
 }
 
 /// Stable, deterministic chunk identifier derived from (file_ref, ord).
@@ -1601,12 +1624,12 @@ impl LanceStore {
     /// snapshotted a version just before this call runs does not hold the
     /// write lane, so a zero-duration prune could delete files out from
     /// under it mid-scan. Passing a grace window (e.g. the daemon's
-    /// `MAINTENANCE_PRUNE_GRACE_SECS`) leaves recently-superseded versions
+    /// `PRUNE_GRACE`) leaves recently-superseded versions
     /// in place long enough for such in-flight queries to drain.
     ///
-    /// LanceDB's optimize result reports fragment and version counts but no
-    /// reliable bytes-read or bytes-written counters, so maintenance events
-    /// intentionally omit byte fields rather than report estimates.
+    /// LanceDB reports the bytes a prune deletes, but no reliable bytes-read or
+    /// bytes-written counters for compaction, so maintenance events omit those
+    /// two rather than report estimates.
     ///
     /// # Errors
     ///
@@ -1703,6 +1726,7 @@ impl LanceStore {
                     maintenance_id = options.maintenance_id,
                     outcome = "success",
                     old_versions_pruned = prune.prune.as_ref().map(|stats| stats.old_versions),
+                    bytes_pruned = prune.prune.as_ref().map(|stats| stats.bytes_removed),
                     "LanceDB maintenance prune completed",
                 );
                 prune
@@ -1729,6 +1753,7 @@ impl LanceStore {
                 .map(|stats| stats.fragments_removed),
             fragments_added: stats.compaction.as_ref().map(|stats| stats.fragments_added),
             old_versions_pruned: stats.prune.as_ref().map(|stats| stats.old_versions),
+            bytes_pruned: stats.prune.as_ref().map(|stats| stats.bytes_removed),
         })
     }
 
@@ -1880,6 +1905,20 @@ impl LanceStore {
             content: table_debt(&self.table, prune_grace).await?,
             files: table_debt(&self.files, prune_grace).await?,
         })
+    }
+
+    /// Size of the files in both tables that a [`LanceStore::maintain`] prune
+    /// with `prune_grace` would delete. Deletes nothing.
+    ///
+    /// Lists every file of the store and reads every version, so it costs more
+    /// than [`LanceStore::debt`]. Do not call it for each write.
+    ///
+    /// # Errors
+    /// Returns an error if LanceDB cannot list the files or read a version.
+    pub async fn removable_bytes(&self, prune_grace: Duration) -> Result<u64> {
+        let content = table_removable_bytes(&self.table, prune_grace).await?;
+        let files = table_removable_bytes(&self.files, prune_grace).await?;
+        Ok(content + files)
     }
 
     pub async fn corpus_chunk_stats(&self, corpus_key: &CorpusKey) -> Result<CorpusChunkStats> {
@@ -4340,6 +4379,62 @@ mod tests {
         assert!(
             after.files.fragments < before.files.fragments,
             "maintain must compact file-map fragments: {before:?} -> {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn removable_bytes_reports_what_a_prune_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..10 {
+            store
+                .apply_batch(vec![synthetic_prepared(&format!("/tmp/f{i}.md"), 1)])
+                .await
+                .expect("apply");
+        }
+        // Compaction supersedes the ten small data files. The long grace
+        // keeps them on disk.
+        const LONG_GRACE: Duration = Duration::from_secs(3600);
+        store
+            .maintain(MaintenanceOptions {
+                maintenance_id: 1,
+                prune_older_than: LONG_GRACE,
+                max_fragments_per_slice: None,
+            })
+            .await
+            .expect("compact");
+        assert_eq!(
+            store.removable_bytes(LONG_GRACE).await.expect("in grace"),
+            0
+        );
+        let removable = store
+            .removable_bytes(Duration::ZERO)
+            .await
+            .expect("no grace");
+
+        let stats = store
+            .maintain(MaintenanceOptions {
+                maintenance_id: 2,
+                prune_older_than: Duration::ZERO,
+                max_fragments_per_slice: None,
+            })
+            .await
+            .expect("prune");
+        let pruned = stats.bytes_pruned.expect("prune reports bytes");
+        assert!(pruned > 0);
+        assert!(
+            removable >= pruned,
+            "both tables hold {removable}, the content prune removed {pruned}"
+        );
+        assert_eq!(
+            store
+                .removable_bytes(Duration::ZERO)
+                .await
+                .expect("after prune"),
+            0
         );
     }
 

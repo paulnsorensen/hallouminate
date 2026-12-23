@@ -25,7 +25,7 @@ use hallouminate_domain::indexer::ChunkStore;
 /// version's files can be deleted. Queries don't hold the write lane, so
 /// this is the only thing protecting them from a maintenance tick's version
 /// prune.
-pub(super) const MAINTENANCE_PRUNE_GRACE_SECS: u64 = 300;
+pub(super) const PRUNE_GRACE: Duration = Duration::from_secs(300);
 
 /// How long a deferred pass waits before rechecking the defer gates. The
 /// final recheck is shortened so the forced pass lands exactly on the defer
@@ -151,6 +151,7 @@ impl MaintenanceLifecycle {
             fragments_removed = stats.fragments_removed,
             fragments_added = stats.fragments_added,
             old_versions_pruned = stats.old_versions_pruned,
+            bytes_pruned = stats.bytes_pruned,
             "periodic LanceDB maintenance completed",
         );
         self.finished = true;
@@ -253,7 +254,7 @@ async fn sleep_with_heartbeat(state: &DaemonState, total: Duration, early_prune:
         state
             .heartbeat()
             .bump(super::heartbeat::TaskName::Maintenance);
-        let prune_due = backpressure::prune_is_due(state).await;
+        let prune_due = backpressure::prune_is_due(state, PRUNE_GRACE).await;
         if debt::level() == DebtLevel::Hard {
             return;
         }
@@ -371,7 +372,7 @@ pub(super) async fn maintenance_loop(
         if tick == MaintenanceTick::Stop {
             break;
         }
-        early_prune = if backpressure::prune_is_due(&state).await {
+        early_prune = if backpressure::prune_is_due(&state, PRUNE_GRACE).await {
             EarlyPrune::Suspended
         } else {
             EarlyPrune::Allowed
@@ -421,7 +422,7 @@ impl DaemonState {
                     store
                         .maintain(MaintenanceOptions {
                             maintenance_id,
-                            prune_older_than: Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS),
+                            prune_older_than: PRUNE_GRACE,
                             max_fragments_per_slice,
                         })
                         .await
@@ -960,6 +961,7 @@ pub(super) mod tests {
             fragments_removed,
             fragments_added: Some(1),
             old_versions_pruned: Some(0),
+            bytes_pruned: Some(0),
         }
     }
 

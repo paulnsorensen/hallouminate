@@ -2888,6 +2888,7 @@ dependencies = [
  "fastembed",
  "futures",
  "hallouminate-domain",
+ "lance",
  "lancedb",
  "openssl",
  "ort",
