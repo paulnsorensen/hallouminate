@@ -2921,7 +2921,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "fastrand",
- "file-id",
  "futures-util",
  "hallouminate-adapters",
  "hallouminate-config",

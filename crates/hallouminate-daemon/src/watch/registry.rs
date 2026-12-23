@@ -1266,6 +1266,32 @@ impl WatchRegistry {
         }
     }
 
+    /// Marks each registration degraded that has a watch at or above one of
+    /// `paths`, or every registration when no watch matches, because the
+    /// system refused to watch those paths.
+    pub(crate) fn mark_watches_lost(&self, paths: &[PathBuf], error: &str) {
+        let mut guard = self.lock();
+        let mut affected = Vec::new();
+        for (id, reg) in &guard.regs {
+            let covers =
+                |root: &WatchRoot| paths.iter().any(|path| path.starts_with(&root.watched));
+            if reg.roots.iter().any(covers) {
+                affected.push(id.clone());
+            }
+        }
+        if affected.is_empty() {
+            affected.extend(guard.regs.keys().cloned());
+        }
+        for id in &affected {
+            if let Some(reg) = guard.regs.get_mut(id) {
+                reg.observation = Observation::Degraded {
+                    error: error.to_owned(),
+                    retrying: true,
+                };
+            }
+        }
+    }
+
     /// Marks `id` degraded because the native watcher backend never
     /// initialized. Unlike [`WatchRegistry::mark_degraded`], this state
     /// never clears itself on a retry: recovery needs a daemon restart.
@@ -1892,10 +1918,11 @@ impl WatchRegistry {
     }
 
     /// Queues a full walk for each registration that needs one at this
-    /// reconcile tick: its last pass failed, its root has no working watch,
-    /// something happened that only a walk can repair (see `expire_walks`),
-    /// or `interval` passed since its last walk started. That last case finds
-    /// a change that the system never reported.
+    /// reconcile tick: its last pass failed, no working watch covers its
+    /// files, something happened that only a walk can repair (see
+    /// `expire_walks`), or `interval` passed since its last walk started. That
+    /// last case finds a change that the system never reported. A registration
+    /// whose walk still runs stays due until a later tick can queue it.
     pub(crate) fn mark_walks_due(&self, interval: std::time::Duration) {
         let mut guard = self.lock();
         let mut due: Vec<RegistrationId> = Vec::new();
@@ -1905,13 +1932,14 @@ impl WatchRegistry {
             }
             let unobserved = match reg.observation {
                 Observation::Degraded { .. } => true,
-                Observation::Watched => false,
+                Observation::Watched => !reg.roots.iter().all(WatchRoot::watch_covers_files),
             };
             let expired = reg
                 .last_full_walk
                 .is_none_or(|started| started.elapsed() >= interval);
             if reg.retry_on_tick || unobserved || expired {
                 reg.retry_on_tick = false;
+                reg.last_full_walk = None;
                 due.push(id.clone());
             }
         }
@@ -1938,6 +1966,22 @@ impl WatchRegistry {
                 reg.last_full_walk = None;
             }
         }
+    }
+
+    /// Whether a walk of one of `ids` runs now, so the index may still get
+    /// rows for files that the walk saw earlier.
+    pub(crate) fn walk_in_flight(&self, ids: &[RegistrationId]) -> bool {
+        let guard = self.lock();
+        for id in ids {
+            if guard
+                .regs
+                .get(id)
+                .is_some_and(|reg| reg.catch_up == CatchUpState::InFlight)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Makes a full walk of every registration due at the next reconcile
@@ -5182,5 +5226,42 @@ mod tests {
 
         tokio::time::advance(INTERVAL).await;
         assert_eq!(walk(Ok(())), ["a", "b"], "the interval passed");
+
+        registry.expire_all_walks();
+        registry.mark_walks_due(INTERVAL);
+        let running = registry.begin_next_catch_up(1).expect("a walk starts");
+        registry.mark_degraded(&running, "watch root was replaced".into());
+        registry.mark_walks_due(INTERVAL);
+        registry.mark_watched(&running);
+        registry.finish_catch_up(&running, Ok(()));
+        let rest = registry.begin_next_catch_up(1).expect("the other walk");
+        registry.finish_catch_up(&rest, Ok(()));
+        assert_eq!(
+            walk(Ok(())),
+            [running.corpus_key.name],
+            "one tick repaired the watch while the walk ran"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_root_that_names_a_file_elsewhere_gets_a_walk_at_each_tick() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        for (name, target) in [("plain", "/home/page.md"), ("linked", "/dotfiles/page.md")] {
+            let mut file_root = root("/home", corpus(name));
+            file_root.canonical_file_root = Some(PathBuf::from(target));
+            file_root.mode = notify::RecursiveMode::NonRecursive;
+            registry.seed_baseline(corpus(name), cfg.clone(), vec![file_root]);
+        }
+        for expected in [vec!["linked", "plain"], vec!["linked"], vec!["linked"]] {
+            registry.mark_walks_due(std::time::Duration::from_secs(900));
+            let mut names = Vec::new();
+            while let Some(id) = registry.begin_next_catch_up(1) {
+                names.push(id.corpus_key.name.clone());
+                registry.finish_catch_up(&id, Ok(()));
+            }
+            names.sort();
+            assert_eq!(names, expected);
+        }
     }
 }

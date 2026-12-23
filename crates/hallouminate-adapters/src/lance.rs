@@ -574,6 +574,8 @@ fn build_files_batch(
 
 /// Content-key lookups and deletes batch this many keys per predicate.
 const KEY_LOOKUP_CHUNK: usize = 512;
+/// A lookup of files below directories checks this many directories at once.
+const PREFIX_LOOKUP_CHUNK: usize = 64;
 /// A content scan prefilters on at most this many content keys. A larger map
 /// runs one exact scan per key group and merges the results by score.
 const SCOPE_KEY_GROUP: usize = 1024;
@@ -2622,6 +2624,44 @@ impl LanceStore {
         Ok(snapshots.into_iter().next())
     }
 
+    /// Whether the root's map holds a file below one of `directories`, given
+    /// in the form of the stored file refs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LanceDB query fails.
+    pub async fn has_files_below(
+        &self,
+        corpus_key: &CorpusKey,
+        directories: &[String],
+    ) -> Result<bool> {
+        // The character after the separator ends the range of the prefix.
+        let after_separator = char::from(std::path::MAIN_SEPARATOR as u8 + 1);
+        let scope = corpus_key_filter(corpus_key)?;
+        for group in directories.chunks(PREFIX_LOOKUP_CHUNK) {
+            let mut ranges = Vec::with_capacity(group.len());
+            for directory in group {
+                let directory = escape_sql_str(directory);
+                ranges.push(format!(
+                    "(file_ref >= '{directory}{}' AND file_ref < '{directory}{after_separator}')",
+                    std::path::MAIN_SEPARATOR
+                ));
+            }
+            let batches = scan_columns(
+                &self.files,
+                "has_files_below",
+                Some(format!("{scope} AND ({})", ranges.join(" OR "))),
+                &["file_ref"],
+                Some(1),
+            )
+            .await?;
+            if batches.iter().any(|batch| batch.num_rows() > 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Returns one `FileSnapshot` per file the root's map references.
     ///
     /// # Errors
@@ -4111,6 +4151,40 @@ mod tests {
         assert_eq!(empty.last_indexed_ms, None);
     }
 
+    #[tokio::test]
+    async fn has_files_below_matches_whole_directory_names_of_one_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        let path = |parts: &[&str]| parts.join(std::path::MAIN_SEPARATOR_STR);
+        let page = path(&["", "tmp", "it's", "deep", "page.md"]);
+        store
+            .apply_batch(vec![synthetic_prepared(&page, 1)])
+            .await
+            .expect("apply");
+        let mut others = Vec::new();
+        for index in 0..PREFIX_LOOKUP_CHUNK {
+            others.push(path(&["", "tmp", &format!("gone-{index}")]));
+        }
+        for sibling in ["it", "it's-more", "IT'S"] {
+            others.push(path(&["", "tmp", sibling]));
+        }
+        others.push(page.clone());
+        let held = async |key: &CorpusKey, directories: &[String]| {
+            store
+                .has_files_below(key, directories)
+                .await
+                .expect("lookup")
+        };
+
+        assert!(!held(&docs_key(), &others).await);
+        others.push(path(&["", "tmp", "it's"]));
+        assert!(held(&docs_key(), &others).await);
+        assert!(!held(&corpus_key("docs", "/other"), &others).await);
+        assert!(!held(&docs_key(), &[]).await);
+    }
     #[tokio::test]
     async fn maintain_prunes_versions_and_preserves_query_correctness() {
         // Every apply_batch (merge_insert) and delete_file (delete) commits a

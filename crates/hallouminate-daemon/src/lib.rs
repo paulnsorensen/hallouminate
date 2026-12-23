@@ -23,6 +23,7 @@ mod bootstrap;
 mod churn;
 mod client;
 mod debt;
+mod directory_identity;
 mod dispatch;
 mod failure_log;
 mod framing;

@@ -16,7 +16,6 @@ tokio-util = { version = "0.7", features = ["codec", "rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 notify = "=9.0.0"
 notify-debouncer-full = "=0.8.0"
-file-id = "0.2.3"
 rustix.workspace = true
 strsim.workspace = true
 libc = "0.2"

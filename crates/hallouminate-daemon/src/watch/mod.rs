@@ -47,6 +47,7 @@ use hallouminate_domain::common::{
 use hallouminate_domain::corpus::ensure_corpus_allows_relative;
 
 use super::churn::{ChurnTracker, ReindexEffect};
+use super::directory_identity::{DirectoryIdentity, directory_metadata};
 use super::dispatch::{ChangedFile, index_changed_files, index_single_file_with_content};
 use super::ladder::LadderOutcome;
 use super::state::{DaemonState, IdleClock, WorkClass, corpus_lock_keys, path_lock_keys};
@@ -100,6 +101,18 @@ pub(crate) struct WatchRoot {
     /// without flooding `owning_corpus` with events for an unrelated subtree
     /// it would only discard.
     mode: RecursiveMode,
+}
+
+impl WatchRoot {
+    /// Whether the watch reports an edit of each file of this root. The watch
+    /// of a file root covers the directory of the declared path, so it misses
+    /// the edits of a file that a declared symlink names elsewhere.
+    fn watch_covers_files(&self) -> bool {
+        match &self.canonical_file_root {
+            Some(file) => file.parent() == Some(self.canonical_watched.as_path()),
+            None => true,
+        }
+    }
 }
 
 const MAX_FAILURE_SIGNATURES: usize = 256;
@@ -845,20 +858,24 @@ fn native_update_paths(
     )))
 }
 
-/// Tells a directory from another one that later takes the same path. Unix can
-/// reuse an inode number, and Windows gives a directory that is created again
-/// within seconds its old creation time, so neither value is enough alone.
+/// Tells the directory of an installed watch from another one that later takes
+/// the same path. Unix can reuse an inode number, and Windows gives a directory
+/// that is created again within seconds its old creation time, so neither value
+/// is enough alone.
 #[derive(Debug, PartialEq, Eq)]
-struct DirectoryIdentity {
-    file_id: file_id::FileId,
+struct WatchedDirectory {
+    identity: DirectoryIdentity,
     created: Option<std::time::SystemTime>,
 }
 
-impl DirectoryIdentity {
+impl WatchedDirectory {
+    /// Resolves a symlink at `path` first, because the native watch does too.
     fn of(path: &Path) -> Option<Self> {
+        let target = path.canonicalize().ok()?;
+        let (metadata, identity) = directory_metadata(&target).ok()?;
         Some(Self {
-            file_id: file_id::get_file_id(path).ok()?,
-            created: path.metadata().ok()?.created().ok(),
+            identity,
+            created: metadata.created().ok(),
         })
     }
 }
@@ -877,8 +894,9 @@ struct PumpState {
     watch_retries: HashMap<PathBuf, RecursiveMode>,
     /// Obsolete native removals that failed, keyed by their desired intent.
     unwatch_retries: HashMap<PathBuf, Option<RecursiveMode>>,
-    /// The directory that each installed watch was put on.
-    installed_identities: HashMap<PathBuf, DirectoryIdentity>,
+    /// The directory that each installed watch was put on. A watch without an
+    /// entry is installed again at the next reconcile tick.
+    watched_directories: HashMap<PathBuf, WatchedDirectory>,
     #[cfg(test)]
     native_watch_hook: Option<std::sync::Arc<std::sync::Mutex<NativeWatchHook>>>,
 }
@@ -1122,8 +1140,13 @@ impl PumpState {
                 OpOutcome::Applied => {
                     self.watch_retries.remove(&path);
                     self.installed.insert(path.clone(), mode);
-                    if let Some(identity) = DirectoryIdentity::of(&path) {
-                        self.installed_identities.insert(path.clone(), identity);
+                    match WatchedDirectory::of(&path) {
+                        Some(directory) => {
+                            self.watched_directories.insert(path.clone(), directory);
+                        }
+                        None => {
+                            self.watched_directories.remove(&path);
+                        }
                     }
                     for id in &ids {
                         registry.mark_watched(id);
@@ -1145,7 +1168,7 @@ impl PumpState {
             ReconcileOp::Unwatch { path, desired_mode } => match outcome {
                 OpOutcome::Applied => {
                     self.installed.remove(&path);
-                    self.installed_identities.remove(&path);
+                    self.watched_directories.remove(&path);
                     self.unwatch_retries.remove(&path);
                 }
                 OpOutcome::Failed(error) => {
@@ -1178,28 +1201,35 @@ impl PumpState {
         }
     }
 
-    /// Marks each installed watch whose directory is gone, or is now another
-    /// directory, so the coming reconcile tick installs it again. The native
-    /// watch may still follow the old directory and report nothing.
+    /// Marks each installed watch that needs a new installation, so the coming
+    /// reconcile tick does it: its directory is gone or is now another one, or
+    /// the backend reported that the watch lost coverage. A native watch may
+    /// still follow the old directory and report nothing.
     fn recheck_installed_watches(&mut self, registry: &registry::WatchRegistry) {
-        let mut replaced = Vec::new();
-        for (path, installed) in &self.installed_identities {
-            if let Some(mode) = self.installed.get(path)
-                && DirectoryIdentity::of(path).as_ref() != Some(installed)
-            {
-                replaced.push((path.clone(), *mode));
+        let snapshot = registry.snapshot_roots();
+        let mut degraded = HashSet::new();
+        for (id, root) in &snapshot {
+            if let Some(registry::Observation::Degraded { .. }) = registry.observation(id) {
+                degraded.insert(root.watched.clone());
             }
         }
-        if replaced.is_empty() {
-            return;
-        }
-        let snapshot = registry.snapshot_roots();
-        for (path, mode) in replaced {
+        let mut retries = Vec::new();
+        for (path, mode) in &self.installed {
+            let current = WatchedDirectory::of(path);
+            if current.is_some() && current.as_ref() == self.watched_directories.get(path) {
+                if degraded.contains(path) {
+                    retries.push((path.clone(), *mode));
+                }
+                continue;
+            }
             for (id, root) in &snapshot {
-                if root.watched == path {
+                if root.watched == *path {
                     registry.mark_degraded(id, "watch root was replaced".to_owned());
                 }
             }
+            retries.push((path.clone(), *mode));
+        }
+        for (path, mode) in retries {
             self.note_watch_retry(path, mode);
         }
     }
@@ -1229,7 +1259,7 @@ impl PumpState {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         }
@@ -1468,15 +1498,7 @@ fn build_debouncer(
                     wake_for_debouncer.notify_one();
                 }
                 Err(errors) => {
-                    for err in errors {
-                        tracing::warn!(
-                            target: "hallouminate::daemon",
-                            error = %err,
-                            "watcher: notify backend error",
-                        );
-                    }
-                    // The backend does not say which changes it lost.
-                    state_for_debouncer.watch_registry().expire_all_walks();
+                    report_watch_errors(state_for_debouncer.watch_registry(), &errors);
                 }
             }
         },
@@ -1494,6 +1516,23 @@ fn build_debouncer(
             None
         }
     }
+}
+
+/// Logs the errors of the native backend and lets the next reconcile tick
+/// repair what they cost.
+fn report_watch_errors(registry: &registry::WatchRegistry, errors: &[notify::Error]) {
+    for error in errors {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            error = %error,
+            "watcher: notify backend error",
+        );
+        if let notify::ErrorKind::MaxFilesWatch = error.kind {
+            registry.mark_watches_lost(&error.paths, &error.to_string());
+        }
+    }
+    // The backend does not say which changes it lost.
+    registry.expire_all_walks();
 }
 
 /// Timing and churn-classification knobs for `run_pump`, bundled so the
@@ -1717,7 +1756,7 @@ fn spawn_corpus_watcher_with(
         degraded_backend: HashSet::new(),
         watch_retries: HashMap::new(),
         unwatch_retries: HashMap::new(),
-        installed_identities: HashMap::new(),
+        watched_directories: HashMap::new(),
         #[cfg(test)]
         native_watch_hook: None,
     };
@@ -1856,10 +1895,11 @@ impl std::ops::DerefMut for PendingPaths {
     }
 }
 
-/// Insert every markdown path from one debounced batch into the shared
+/// Insert every changed path from one debounced batch into the shared
 /// pending set, coalescing duplicates within *and across* batches — a burst
 /// that touches one file many times (or arrives in several batches before the
-/// consumer next drains) still reindexes it once per drain.
+/// consumer next drains) still reindexes it once per drain. A path whose event
+/// can move a whole directory also goes into `moved`.
 ///
 /// Filters by event *kind* first, as the watcher's own mask does: a read of
 /// a corpus file can surface as `EventKind::Access(_)`, and the reads that
@@ -1906,18 +1946,19 @@ fn record_pending(
 }
 
 /// Whether an event of this kind can bring, take away, or rename a whole
-/// directory without an event for each file in it.
+/// directory without an event for each file in it. A new directory counts:
+/// Linux reports no file that was written into it before its watch existed.
 fn can_move_directories(kind: notify::EventKind) -> bool {
     use notify::EventKind;
     use notify::event::{CreateKind, ModifyKind, RemoveKind};
     match kind {
         EventKind::Any
         | EventKind::Other
-        | EventKind::Create(CreateKind::Any | CreateKind::Other)
+        | EventKind::Create(CreateKind::Any | CreateKind::Folder | CreateKind::Other)
         | EventKind::Modify(ModifyKind::Name(_))
         | EventKind::Remove(RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other) => true,
         EventKind::Access(_)
-        | EventKind::Create(CreateKind::File | CreateKind::Folder)
+        | EventKind::Create(CreateKind::File)
         | EventKind::Modify(
             ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
         )
@@ -2141,13 +2182,13 @@ async fn next_commit_group<'r>(
     }
 }
 
-/// Queues a full walk of each registration that indexes `change`, because its
-/// direct reindex or prune failed.
-fn retry_with_walk(state: &DaemonState, change: &PendingChange<'_>) {
-    for id in &change.ids {
+/// Queues a full walk of each registration in `ids`, because the direct
+/// reindex or prune of `path` failed.
+fn retry_with_walk(state: &DaemonState, ids: &[RegistrationId], path: &Path) {
+    for id in ids {
         state
             .watch_registry()
-            .record_pending(id, [change.path.clone()]);
+            .record_pending(id, [path.to_path_buf()]);
     }
 }
 
@@ -2169,9 +2210,7 @@ async fn pending_change<'r>(
         Ok(resources) => resources,
         Err(error) => {
             tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: resources unavailable");
-            for id in &ids {
-                state.watch_registry().record_pending(id, [path.clone()]);
-            }
+            retry_with_walk(state, &ids, &path);
             return None;
         }
     };
@@ -2230,7 +2269,7 @@ async fn commit_group(
         Err(e) => {
             tracing::warn!(target: "hallouminate::daemon", error = %e, "watcher: lock failed");
             for change in group {
-                retry_with_walk(state, change);
+                retry_with_walk(state, &change.ids, &change.path);
             }
             return GroupOutcome::Handled(IdleClock::Keep);
         }
@@ -2246,7 +2285,7 @@ async fn commit_group(
                     error = %e,
                     "watcher: prune failed",
                 );
-                retry_with_walk(state, change);
+                retry_with_walk(state, &change.ids, &change.path);
             }
             continue;
         }
@@ -2262,7 +2301,7 @@ async fn commit_group(
                     &format!("{e:?}"),
                     "watcher: skipping reindex, no-follow read failed",
                 );
-                retry_with_walk(state, change);
+                retry_with_walk(state, &change.ids, &change.path);
             }
         }
     }
@@ -2284,7 +2323,7 @@ async fn commit_group(
                 &e.to_string(),
                 "watcher: reindex failed",
             );
-            retry_with_walk(state, present[0]);
+            retry_with_walk(state, &present[0].ids, &present[0].path);
         }
         Err(e) => {
             tracing::debug!(
@@ -2316,7 +2355,7 @@ async fn commit_group(
                             &e.to_string(),
                             "watcher: reindex failed",
                         );
-                        retry_with_walk(state, change);
+                        retry_with_walk(state, &change.ids, &change.path);
                     }
                 }
                 beat_pump(state);
@@ -2555,13 +2594,22 @@ fn canonical_event_path(roots: &[WatchRoot], path: &Path) -> PathBuf {
 /// parent) accepts only the exact declared file — never a sibling `.md` under
 /// the same parent, which `scan` would never index.
 fn owning_corpus<'r>(roots: &'r [WatchRoot], path: &Path) -> Option<&'r WatchRoot> {
-    // Select the deepest geometric owner first. A rejected nested root must not
-    // fall back to a broader root that would claim the same event.
-    let mut owner: Option<(usize, &WatchRoot)> = None;
+    let root = deepest_root(roots, path)?;
+    let relative = path.strip_prefix(&root.canonical_watched).ok()?;
+    ensure_corpus_allows_relative(&root.corpus, relative).ok()?;
+    Some(root)
+}
+
+/// The deepest root that contains `path`, whatever its patterns say. A nested
+/// root that rejects the path must not fall back to a broader root that would
+/// claim the same event.
+fn deepest_root<'r>(roots: &'r [WatchRoot], path: &Path) -> Option<&'r WatchRoot> {
+    let mut deepest: Option<(usize, &WatchRoot)> = None;
     for root in roots {
         if !path.starts_with(&root.canonical_watched) {
             continue;
         }
+        // A file-path root watches its parent, but owns only its declared file.
         if root
             .canonical_file_root
             .as_ref()
@@ -2574,21 +2622,12 @@ fn owning_corpus<'r>(roots: &'r [WatchRoot], path: &Path) -> Option<&'r WatchRoo
             .as_ref()
             .unwrap_or(&root.canonical_watched);
         let depth = configured_root.components().count();
-        if owner.as_ref().is_none_or(|(current, _)| depth > *current) {
-            owner = Some((depth, root));
+        if deepest.as_ref().is_none_or(|(current, _)| depth > *current) {
+            deepest = Some((depth, root));
         }
     }
-    let (_, root) = owner?;
-
-    match &root.canonical_file_root {
-        // A file-path root watches its parent, but owns only its declared file.
-        Some(file) if file != path => None,
-        Some(_) | None => {
-            let relative = path.strip_prefix(&root.canonical_watched).ok()?;
-            ensure_corpus_allows_relative(&root.corpus, relative).ok()?;
-            Some(root)
-        }
-    }
+    let (_, root) = deepest?;
+    Some(root)
 }
 
 /// Canonical `file_ref` to prune for a now-deleted `path`, matching the key the
@@ -3124,7 +3163,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::ReconcileTick);
@@ -3438,7 +3477,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3499,7 +3538,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3569,7 +3608,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3651,7 +3690,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         (pump, hook)
@@ -4589,52 +4628,207 @@ mod tests {
         assert_eq!(superseded_versions(&state).await, before);
     }
 
+    /// A pump with a native watch on each of its corpora, driven by hand.
+    struct TickedPump {
+        state: DaemonState,
+        pump: PumpState,
+        hook: std::sync::Arc<std::sync::Mutex<NativeWatchHook>>,
+        tracker: TaskTracker,
+    }
+
+    impl TickedPump {
+        async fn start(
+            tmp: &tempfile::TempDir,
+            watch: hallouminate_config::WatchConfig,
+            directories: &[&Path],
+        ) -> Self {
+            let mut cfg = hallouminate_config::Config::default();
+            cfg.embeddings.enabled = false;
+            cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+            cfg.daemon.maintenance_interval_secs = 0;
+            cfg.daemon.idle_exit_secs = 0;
+            cfg.watch = watch;
+            let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+            for directory in directories {
+                let name = directory.file_name().expect("name").to_string_lossy();
+                let configured = corpus(&name, directory.to_str().unwrap(), &["**/*.md"]);
+                state.watch_registry().seed_baseline(
+                    configured.clone(),
+                    state.baseline_arc(),
+                    watch_roots_for(&configured),
+                );
+            }
+            let hook = std::sync::Arc::new(std::sync::Mutex::new(NativeWatchHook {
+                attempts: HashMap::new(),
+                failures: HashSet::new(),
+                native_restarts: 0,
+                batches: Vec::new(),
+                registered: HashMap::new(),
+                restart_failure: false,
+            }));
+            let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
+            let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+            let mut pump = PumpState::test_default();
+            pump.debouncer = build_debouncer(&cfg, &state, wake, pending, false);
+            pump.native_watch_hook = Some(hook.clone());
+            let mut ticked = Self {
+                state,
+                pump,
+                hook,
+                tracker: TaskTracker::new(),
+            };
+            ticked.tick();
+            ticked.finish_walks().await;
+            ticked
+        }
+
+        /// Runs one reconcile tick and returns the directories whose walk
+        /// it started. A walk cannot run before the test yields.
+        fn tick(&mut self) -> Vec<PathBuf> {
+            run_reconcile_tick(
+                &self.state,
+                &mut self.pump,
+                &self.tracker,
+                &mut ReloadFailureMemo::new(),
+            );
+            self.unfinished()
+        }
+
+        fn unfinished(&self) -> Vec<PathBuf> {
+            let registry = self.state.watch_registry();
+            let mut directories = Vec::new();
+            for (id, root) in registry.snapshot_roots() {
+                if registry.catch_up_state(&id) != Some(registry::CatchUpState::Done) {
+                    directories.push(root.watched);
+                }
+            }
+            directories.sort();
+            directories
+        }
+
+        /// Yields instead of sleeping, so a paused clock does not advance.
+        async fn finish_walks(&mut self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.unfinished().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "walks did not finish");
+                self.pump
+                    .reconcile(&self.state, &self.tracker, WatchRetry::RegistryChange);
+                tokio::task::yield_now().await;
+            }
+        }
+
+        fn watch_attempts(&self, directory: &Path) -> usize {
+            let hook = self.hook.lock().expect("hook mutex");
+            hook.attempts.get(directory).copied().unwrap_or(0)
+        }
+
+        fn observation(&self, directory: &Path) -> registry::Observation {
+            let registry = self.state.watch_registry();
+            for (id, root) in registry.snapshot_roots() {
+                if root.watched == directory {
+                    return registry.observation(&id).expect("registered");
+                }
+            }
+            panic!("{} has no registration", directory.display());
+        }
+    }
+
+    fn corpus_directory(tmp: &tempfile::TempDir, name: &str) -> PathBuf {
+        let directory = tmp.path().canonicalize().expect("canonical").join(name);
+        std::fs::create_dir(&directory).expect("create root");
+        directory
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_full_scan_setting_decides_which_tick_walks_an_unchanged_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let wiki = corpus_directory(&tmp, "wiki");
+        let watch = hallouminate_config::WatchConfig {
+            reconcile_interval_secs: Some(60),
+            full_scan_interval_secs: Some(300),
+            ..Default::default()
+        };
+        let mut ticked = TickedPump::start(&tmp, watch, &[&wiki]).await;
+
+        for minute in 1..=10 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let expected = if minute % 5 == 0 {
+                vec![wiki.clone()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(ticked.tick(), expected, "minute {minute}");
+            ticked.finish_walks().await;
+        }
+    }
+
     /// inotify follows the directory, not its path, so a watch on a root that
     /// was deleted and created again would stay silent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_replaced_root_gets_a_new_watch_and_a_walk_at_the_next_tick() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
-        let state = open_without_embeddings(&tmp, "ground").await;
-        let wiki = tmp.path().canonicalize().expect("canonical").join("wiki");
-        std::fs::create_dir(&wiki).expect("create root");
-        let configured = corpus("wiki", wiki.to_str().unwrap(), &["**/*.md"]);
-        let registry = state.watch_registry();
-        registry.seed_baseline(
-            configured.clone(),
-            state.baseline_arc(),
-            watch_roots_for(&configured),
-        );
-        let (id, _) = registry.snapshot_roots().remove(0);
-        let mut pump = PumpState::test_default();
-        pump.installed
-            .insert(wiki.clone(), RecursiveMode::Recursive);
-        pump.installed_identities.insert(
-            wiki.clone(),
-            DirectoryIdentity::of(&wiki).expect("root exists"),
-        );
-
-        pump.recheck_installed_watches(registry);
-        assert_eq!(
-            registry.observation(&id),
-            Some(registry::Observation::Watched)
-        );
-        assert_eq!(pump.watch_retries, HashMap::new());
+        let wiki = corpus_directory(&tmp, "wiki");
+        let other = corpus_directory(&tmp, "other");
+        let mut ticked = TickedPump::start(&tmp, Default::default(), &[&wiki, &other]).await;
+        assert_eq!(ticked.tick(), Vec::<PathBuf>::new());
+        assert_eq!(ticked.watch_attempts(&wiki), 1);
 
         std::fs::rename(&wiki, tmp.path().join("old")).expect("move the root away");
         std::fs::create_dir(&wiki).expect("create the root again");
-        pump.recheck_installed_watches(registry);
-        assert_eq!(
-            registry.observation(&id),
-            Some(registry::Observation::Degraded {
-                error: "watch root was replaced".to_owned(),
-                retrying: true,
-            })
+
+        assert_eq!(ticked.tick(), std::slice::from_ref(&wiki));
+        assert_eq!(ticked.watch_attempts(&wiki), 2);
+        assert_eq!(ticked.watch_attempts(&other), 1);
+        assert_eq!(ticked.observation(&wiki), registry::Observation::Watched);
+        ticked.finish_walks().await;
+        assert_eq!(ticked.tick(), Vec::<PathBuf>::new());
+        assert_eq!(ticked.watch_attempts(&wiki), 2);
+
+        // The directory was gone when the last installation read it.
+        ticked.pump.watched_directories.remove(&wiki);
+        assert_eq!(ticked.tick(), std::slice::from_ref(&wiki));
+        assert_eq!(ticked.watch_attempts(&wiki), 3);
+    }
+
+    /// On Linux a new directory can hit the limit of the system after the
+    /// watch on its root was installed.
+    #[tokio::test]
+    async fn a_root_that_hits_the_watch_limit_is_watched_and_walked_at_each_tick() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let wiki = corpus_directory(&tmp, "wiki");
+        let other = corpus_directory(&tmp, "other");
+        let mut ticked = TickedPump::start(&tmp, Default::default(), &[&wiki, &other]).await;
+        let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        let watched = registry::Observation::Watched;
+
+        report_watch_errors(
+            ticked.state.watch_registry(),
+            &[limit.add_path(wiki.join("new"))],
         );
-        assert_eq!(
-            pump.watch_retries,
-            HashMap::from([(wiki, RecursiveMode::Recursive)])
-        );
+        ticked
+            .hook
+            .lock()
+            .expect("hook mutex")
+            .failures
+            .insert(wiki.clone());
+        assert_ne!(ticked.observation(&wiki), watched);
+        assert_eq!(ticked.observation(&other), watched);
+
+        // The error may hide other lost changes, so both roots get a walk.
+        assert_eq!(ticked.tick(), [other.clone(), wiki.clone()]);
+        assert_eq!(ticked.watch_attempts(&wiki), 2);
+        assert_ne!(ticked.observation(&wiki), watched, "the limit still holds");
+        ticked.finish_walks().await;
+
+        assert_eq!(ticked.tick(), std::slice::from_ref(&wiki));
+        assert_eq!(ticked.watch_attempts(&wiki), 3);
+        assert_eq!(ticked.watch_attempts(&other), 1);
+        assert_eq!(ticked.observation(&wiki), watched);
+        ticked.finish_walks().await;
+        assert_eq!(ticked.tick(), Vec::<PathBuf>::new());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4842,7 +5036,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -4972,7 +5166,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -5063,7 +5257,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -5188,7 +5382,7 @@ mod tests {
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -6053,6 +6247,50 @@ body
         );
     }
 
+    /// The kinds that Linux and macOS report for a directory that arrives,
+    /// leaves, or changes its name must reach `moved`; an edit must not.
+    #[test]
+    fn record_pending_marks_the_paths_that_can_be_moved_directories() {
+        use notify::EventKind;
+        use notify::event::{
+            CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+        };
+        for (kind, expected) in [
+            (EventKind::Any, true),
+            (EventKind::Other, true),
+            (EventKind::Create(CreateKind::Any), true),
+            (EventKind::Create(CreateKind::Folder), true),
+            (EventKind::Create(CreateKind::File), false),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::From)), true),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), true),
+            (
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                false,
+            ),
+            (
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                false,
+            ),
+            (EventKind::Modify(ModifyKind::Any), false),
+            (EventKind::Remove(RemoveKind::Any), true),
+            (EventKind::Remove(RemoveKind::Folder), true),
+            (EventKind::Remove(RemoveKind::File), false),
+        ] {
+            let path = PathBuf::from("/srv/wiki/guide");
+            let pending = std::sync::Mutex::new(PendingPaths::default());
+            let event = notify_debouncer_full::DebouncedEvent::new(
+                notify::Event::new(kind).add_path(path.clone()),
+                std::time::Instant::now(),
+            );
+
+            record_pending(&pending, &[event]);
+
+            let pending = pending.lock().expect("pending mutex");
+            assert_eq!(pending.paths, HashSet::from([path.clone()]), "{kind:?}");
+            assert_eq!(pending.moved.contains(&path), expected, "{kind:?}");
+        }
+    }
     #[test]
     fn failure_coalescer_reports_suppresses_reminds_and_distinguishes() {
         let start = Instant::now();
@@ -6373,7 +6611,7 @@ body
             degraded_backend: HashSet::new(),
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
-            installed_identities: HashMap::new(),
+            watched_directories: HashMap::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -6505,7 +6743,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
-                installed_identities: HashMap::new(),
+                watched_directories: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6575,7 +6813,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
-                installed_identities: HashMap::new(),
+                watched_directories: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6662,7 +6900,7 @@ body
                 degraded_backend: HashSet::new(),
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
-                installed_identities: HashMap::new(),
+                watched_directories: HashMap::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },

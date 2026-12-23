@@ -239,9 +239,10 @@ fn walk_owned_entries(
 /// directory that holds them.
 ///
 /// A path that no longer exists counts as reachable when its nearest existing
-/// ancestor is, so a deletion in an ignored directory is dropped too. Include
-/// patterns do not matter here. If the directories cannot be read, every path
-/// counts as reachable.
+/// ancestor is. So a deletion below an ignored directory is dropped while that
+/// directory exists, and counts as reachable once the directory itself is gone.
+/// Include patterns do not matter here. If the directories cannot be read,
+/// every path counts as reachable.
 pub fn reachable_paths(
     corpus: &CorpusConfig,
     configured_path: &Path,

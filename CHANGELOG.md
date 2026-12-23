@@ -21,7 +21,7 @@ for each release window.
 - Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
 - Daemon: maintenance starts before its interval when old index versions that it can delete hold 256 MiB or more; set `[daemon].debt_soft_stale_bytes` to change the limit, or to `0` to turn the check off. This limit starts at most one early run in each interval and never blocks a write
-- Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
+- Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a new or moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
 
 ### Fixed
 
@@ -39,7 +39,7 @@ for each release window.
 - Config: `[daemon].debt_version_ceiling` (default 2500) now also blocks writes. If you raised `debt_hard_stale_versions` above 2500, raise the ceiling too, or the ceiling decides first.
 - Rust API: `LanceStore::debt` takes the prune grace and reports each table's removable and protected versions. Add `debt_version_ceiling` to `DaemonConfig` struct literals, or use `..`.
 - Rust API: `MaintenanceStats` has a new field `bytes_pruned`. Add `debt_soft_stale_bytes` to `DaemonConfig` struct literals, or use `..`.
-- Daemon: a change that the operating system never reports can now stay out of the index for 15 minutes instead of 1 minute. For a network file system without file events, set `[watch].full_scan_interval_secs = 60`.
+- Daemon: a change that the operating system never reports can now stay out of the index for 15 minutes instead of 1 minute. The same applies to a file that changes but keeps its modification time. For a network file system without file events, set `[watch].full_scan_interval_secs = 60`.
 - Rust API: add `full_scan_interval_secs: None` to `WatchConfig` struct literals, or use `..`.
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14

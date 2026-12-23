@@ -9,10 +9,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use hallouminate_domain::common::CorpusKey;
-use hallouminate_domain::corpus::{ensure_corpus_allows_relative, reachable_paths};
-use hallouminate_domain::indexer::ChunkStore as _;
+use hallouminate_domain::corpus::{CorpusPatterns, reachable_paths};
 
-use super::{WatchRoot, canonical_event_path, owning_corpus, resolve_registration_config};
+use super::{
+    RegistrationId, WatchRoot, canonical_event_path, deepest_root, resolve_registration_config,
+};
 use crate::state::DaemonState;
 
 /// Names of the files that change which other files a scan visits.
@@ -35,13 +36,38 @@ struct Change {
     moved: bool,
 }
 
+impl Change {
+    /// The directory whose scan this change can alter through ignore rules, or
+    /// `None` for a path that holds no rules. Git applies a repository's rules
+    /// only while its `.git` exists.
+    fn ignore_rules_scope(&self) -> Option<&Path> {
+        let name = self.canonical.file_name()?;
+        let parent = self.canonical.parent()?;
+        if IGNORE_FILES.iter().any(|file| name == *file) {
+            return Some(parent);
+        }
+        if name == ".git" {
+            return match self.on_disk {
+                // Most Git commands touch this directory without moving it.
+                OnDisk::Directory => self.moved.then_some(parent),
+                OnDisk::Leaf | OnDisk::Vanished => Some(parent),
+            };
+        }
+        if self.canonical.ends_with(".git/info/exclude") {
+            return parent.parent()?.parent();
+        }
+        None
+    }
+}
+
 /// The result of the file system checks for one drain.
 #[derive(Default)]
 struct Verdicts {
     reindex: Vec<PathBuf>,
     walk: Vec<WatchRoot>,
-    /// Paths that may have been directories, for each root that contained them.
-    vanished: Vec<(WatchRoot, HashSet<PathBuf>)>,
+    /// Paths that may have been directories before, for each root that
+    /// contains them.
+    former_directories: Vec<(WatchRoot, HashSet<PathBuf>)>,
 }
 
 /// Returns the paths that need a direct reindex or prune, and makes a walk due
@@ -58,7 +84,7 @@ pub(super) async fn paths_to_reindex(
     let Verdicts {
         reindex,
         walk,
-        vanished,
+        former_directories,
     } = match checked {
         Ok(verdicts) => verdicts,
         Err(error) => {
@@ -74,9 +100,15 @@ pub(super) async fn paths_to_reindex(
     for root in &walk {
         registry.expire_walks(registry.registrations_for_root(root));
     }
-    for (root, paths) in &vanished {
-        if !walk.contains(root) && held_indexed_files(state, root, paths).await {
-            registry.expire_walks(registry.registrations_for_root(root));
+    for (root, paths) in &former_directories {
+        if walk.contains(root) {
+            continue;
+        }
+        let ids = registry.registrations_for_root(root);
+        // A running walk can still add rows below a directory that is gone, so
+        // look for one before the index lookup.
+        if registry.walk_in_flight(&ids) || held_indexed_files(state, root, &ids, paths).await {
+            registry.expire_walks(ids);
         }
     }
     reindex
@@ -107,103 +139,146 @@ fn inspect(roots: &[WatchRoot], paths: Vec<PathBuf>, moved: &HashSet<PathBuf>) -
 
     let mut verdicts = Verdicts::default();
     for root in distinct {
-        inspect_root(roots, root, &changes, &mut verdicts);
+        match &root.canonical_file_root {
+            Some(file) => inspect_file_root(roots, root, file, &changes, &mut verdicts),
+            None => inspect_directory_root(roots, root, &changes, &mut verdicts),
+        }
     }
     verdicts
 }
 
-fn inspect_root(
+/// The declared file of a file root is indexed whatever ignore rules say.
+fn inspect_file_root(
+    roots: &[WatchRoot],
+    root: &WatchRoot,
+    file: &Path,
+    changes: &[Change],
+    verdicts: &mut Verdicts,
+) {
+    let Ok(patterns) = CorpusPatterns::compile(&root.corpus) else {
+        return;
+    };
+    for change in changes {
+        let Ok(relative) = change.canonical.strip_prefix(&root.canonical_watched) else {
+            continue;
+        };
+        if change.canonical != file || patterns.check(relative).is_err() {
+            continue;
+        }
+        match change.on_disk {
+            OnDisk::Directory => {}
+            OnDisk::Leaf | OnDisk::Vanished => {
+                if reindexes_directly(roots, root, change) {
+                    verdicts.reindex.push(change.event.clone());
+                } else {
+                    verdicts.walk.push(root.clone());
+                }
+            }
+        }
+    }
+}
+
+fn inspect_directory_root(
     roots: &[WatchRoot],
     root: &WatchRoot,
     changes: &[Change],
     verdicts: &mut Verdicts,
 ) {
-    let is_directory_root = root.canonical_file_root.is_none();
+    // Nothing is indexed for a corpus with an invalid pattern.
+    let Ok(patterns) = CorpusPatterns::compile(&root.corpus) else {
+        return;
+    };
+    let mut needs_walk = false;
     let mut relevant = Vec::new();
+    let mut rule_scopes = Vec::new();
+    let mut probes = HashSet::new();
     for change in changes {
+        if let Some(scope) = change.ignore_rules_scope() {
+            match scope.strip_prefix(&root.canonical_watched) {
+                // Ask about the directory: a rule file can hide itself.
+                Ok(relative) if !relative.as_os_str().is_empty() => {
+                    probes.insert(relative.to_path_buf());
+                    rule_scopes.push(relative);
+                }
+                Ok(_) => needs_walk = true,
+                Err(_) => needs_walk |= root.canonical_watched.starts_with(scope),
+            }
+        }
         let Ok(relative) = change.canonical.strip_prefix(&root.canonical_watched) else {
             continue;
         };
         if relative.as_os_str().is_empty() {
+            // The root moved away or back, with changes that nothing reported.
+            needs_walk |= change.moved;
             continue;
         }
-        let accepted = accepts(root, &change.canonical, relative);
-        let may_affect_other_files = is_directory_root
-            && (is_ignore_file(relative)
-                || match change.on_disk {
-                    OnDisk::Directory | OnDisk::Vanished => change.moved,
-                    OnDisk::Leaf => false,
-                });
-        if accepted || may_affect_other_files {
-            relevant.push((change, relative.to_path_buf(), accepted));
+        let accepted = patterns.check(relative).is_ok();
+        if accepted || change.moved {
+            probes.insert(relative.to_path_buf());
+            relevant.push((change, relative, accepted));
         }
     }
-    if relevant.is_empty() {
-        return;
-    }
-    let mut relative_paths = HashSet::new();
-    for (_, relative, _) in &relevant {
-        relative_paths.insert(relative.clone());
-    }
-    // The declared file of a file root is reachable whatever ignore rules say.
-    let reachable = match &root.canonical_file_root {
-        Some(_) => relative_paths,
-        None => reachable_paths(&root.corpus, &root.watched, relative_paths),
+    let reachable = if probes.is_empty() {
+        probes
+    } else {
+        reachable_paths(&root.corpus, &root.watched, probes)
     };
+    for scope in rule_scopes {
+        needs_walk |= reachable.contains(scope);
+    }
 
-    let mut needs_walk = false;
-    let mut vanished = HashSet::new();
+    let mut former_directories = HashSet::new();
     for (change, relative, accepted) in relevant {
-        if !reachable.contains(&relative) {
+        if !reachable.contains(relative) {
+            // Where names ignore case, the old name of a page that changed
+            // only its case still opens the page, but no scan returns it.
+            needs_walk |= accepted && change.moved && has_another_name(&change.canonical);
             continue;
         }
-        needs_walk |= is_directory_root && is_ignore_file(&relative);
         match change.on_disk {
             OnDisk::Directory => {
-                needs_walk |= is_directory_root && change.moved;
+                needs_walk |= change.moved;
                 continue;
             }
-            OnDisk::Vanished if is_directory_root && change.moved => {
-                vanished.insert(change.canonical.clone());
+            // A file or symlink can replace a directory that moved away.
+            OnDisk::Leaf | OnDisk::Vanished => {
+                if change.moved {
+                    former_directories.insert(change.canonical.clone());
+                }
             }
-            OnDisk::Vanished | OnDisk::Leaf => {}
         }
         if !accepted {
             continue;
         }
-        if owning_corpus(roots, &change.canonical) == Some(root) {
+        if reindexes_directly(roots, root, change) {
             verdicts.reindex.push(change.event.clone());
         } else {
-            // Only the deepest root gets a direct reindex, so an overlapping
-            // corpus that also holds the file needs a walk.
             needs_walk = true;
         }
     }
     if needs_walk {
         verdicts.walk.push(root.clone());
     }
-    if !vanished.is_empty() {
-        verdicts.vanished.push((root.clone(), vanished));
+    if !former_directories.is_empty() {
+        verdicts
+            .former_directories
+            .push((root.clone(), former_directories));
     }
 }
 
-/// Whether a scan of `root` would index a file at `path`, as far as the
-/// corpus patterns decide.
-fn accepts(root: &WatchRoot, path: &Path, relative: &Path) -> bool {
-    if root
-        .canonical_file_root
-        .as_ref()
-        .is_some_and(|file| file != path)
-    {
+/// Whether a direct reindex of the change writes to the corpus of `root`. It
+/// writes only to the deepest root, so an overlapping corpus that also holds
+/// the file needs a walk.
+fn reindexes_directly(roots: &[WatchRoot], root: &WatchRoot, change: &Change) -> bool {
+    deepest_root(roots, &change.canonical) == Some(root)
+}
+
+/// Whether the file at `path` is stored under a name with other letter case.
+fn has_another_name(path: &Path) -> bool {
+    let Ok(stored) = path.canonicalize() else {
         return false;
-    }
-    ensure_corpus_allows_relative(&root.corpus, relative).is_ok()
-}
-
-fn is_ignore_file(relative: &Path) -> bool {
-    relative
-        .file_name()
-        .is_some_and(|name| IGNORE_FILES.iter().any(|ignore_file| name == *ignore_file))
+    };
+    stored.file_name() != path.file_name()
 }
 
 /// Whether the index has a file below one of `paths`. The events of a removed
@@ -211,10 +286,10 @@ fn is_ignore_file(relative: &Path) -> bool {
 async fn held_indexed_files(
     state: &DaemonState,
     root: &WatchRoot,
+    ids: &[RegistrationId],
     paths: &HashSet<PathBuf>,
 ) -> bool {
-    let ids = state.watch_registry().registrations_for_root(root);
-    let (corpus, cfg) = resolve_registration_config(state, root, &ids);
+    let (corpus, cfg) = resolve_registration_config(state, root, ids);
     let resources = match state.resources_for(&cfg).await {
         Ok(resources) => resources,
         Err(error) => {
@@ -226,21 +301,24 @@ async fn held_indexed_files(
         name: corpus.name,
         canonical_root: root.canonical_watched.clone(),
     };
-    let files = match resources.store.list_files(&corpus_key).await {
-        Ok(files) => files,
-        Err(error) => {
-            tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: could not list indexed files");
-            return true;
-        }
-    };
-    for file in files {
-        for ancestor in Path::new(&file.file_ref).ancestors().skip(1) {
-            if paths.contains(ancestor) {
-                return true;
-            }
+    let mut directories = Vec::with_capacity(paths.len());
+    for path in paths {
+        // The index holds no file whose path is not UTF-8.
+        if let Some(path) = path.to_str() {
+            directories.push(path.to_owned());
         }
     }
-    false
+    match resources
+        .store
+        .has_files_below(&corpus_key, &directories)
+        .await
+    {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: could not look up indexed files");
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +382,20 @@ mod tests {
             path
         }
 
+        async fn index(&self, page: PathBuf) {
+            let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+            let mut failures = crate::watch::FailureCoalescer::new(Duration::ZERO, 1);
+            let mut churn = crate::churn::ChurnTracker::new(u32::MAX, u32::MAX);
+            crate::watch::process_change_batch(
+                &self.state,
+                &self.roots,
+                vec![page],
+                &mut failures,
+                &mut churn,
+            )
+            .await;
+        }
+
         async fn sort(&self, paths: &[PathBuf], moved: &[PathBuf]) -> Vec<PathBuf> {
             let moved = moved.iter().cloned().collect();
             let mut reindex =
@@ -352,6 +444,12 @@ mod tests {
             Vec::<PathBuf>::new()
         );
         assert_eq!(fixture.take_due_walks(), Vec::<String>::new());
+
+        // Nothing shows any more that rules hid the files, so each one gets a
+        // lookup. None has a row, so there is nothing to delete or walk.
+        std::fs::remove_dir_all(fixture.base.join("repo/target")).expect("remove target");
+        assert_eq!(fixture.sort(&changed, &changed).await.len(), 2500);
+        assert_eq!(fixture.take_due_walks(), Vec::<String>::new());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -394,16 +492,7 @@ mod tests {
         );
         assert_eq!(fixture.take_due_walks(), ["docs"], "the directory moved in");
 
-        let mut failures = crate::watch::FailureCoalescer::new(Duration::ZERO, 1);
-        let mut churn = crate::churn::ChurnTracker::new(u32::MAX, u32::MAX);
-        crate::watch::process_change_batch(
-            &fixture.state,
-            &fixture.roots,
-            vec![page],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        fixture.index(page).await;
         std::fs::rename(&guide, fixture.base.join("away")).expect("move the directory out");
         assert_eq!(
             fixture
@@ -418,15 +507,120 @@ mod tests {
         );
     }
 
+    /// The sort sees one drain, so a file or directory can already be back at
+    /// the path when it looks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_replaces_an_indexed_directory_makes_a_walk_due() {
+        let fixture = Fixture::open(&[("docs", "repo")]).await;
+        let page = fixture.write("repo/guide/page.md");
+        fixture.index(page).await;
+        let guide = fixture.base.join("repo/guide");
+        std::fs::rename(&guide, fixture.base.join("away")).expect("move the directory out");
+        std::fs::write(&guide, "text").expect("write a file at the same path");
+
+        fixture
+            .sort(std::slice::from_ref(&guide), std::slice::from_ref(&guide))
+            .await;
+
+        assert_eq!(fixture.take_due_walks(), ["docs"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_root_that_moves_away_and_back_gets_a_walk() {
+        let fixture = Fixture::open(&[("docs", "repo"), ("other", "elsewhere")]).await;
+        let root = fixture.base.join("repo");
+
+        fixture.sort(std::slice::from_ref(&root), &[]).await;
+        assert_eq!(fixture.take_due_walks(), Vec::<String>::new());
+
+        fixture
+            .sort(std::slice::from_ref(&root), std::slice::from_ref(&root))
+            .await;
+        assert_eq!(fixture.take_due_walks(), ["docs"]);
+    }
+
+    /// The walk listed the files of the directory before it went away and adds
+    /// their rows after the lookup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_directory_that_leaves_during_a_walk_makes_another_walk_due() {
+        let fixture = Fixture::open(&[("docs", "repo")]).await;
+        let registry = fixture.state.watch_registry();
+        registry.expire_all_walks();
+        registry.mark_walks_due(Duration::from_secs(3600));
+        let running = registry.begin_next_catch_up(1).expect("a walk starts");
+        let gone = fixture.base.join("repo/guide");
+
+        fixture
+            .sort(std::slice::from_ref(&gone), std::slice::from_ref(&gone))
+            .await;
+        registry.finish_catch_up(&running, Ok(()));
+
+        assert_eq!(fixture.take_due_walks(), ["docs"]);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rename_that_changes_only_the_case_makes_a_walk_due() {
+        let fixture = Fixture::open(&[("docs", "repo")]).await;
+        let old = fixture.write("repo/page.md");
+        let new = fixture.base.join("repo/Page.md");
+        std::fs::rename(&old, &new).expect("rename the page");
+        let changed = [old, new.clone()];
+
+        assert_eq!(fixture.sort(&changed, &changed).await, [new]);
+        assert_eq!(fixture.take_due_walks(), ["docs"]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changed_ignore_rules_make_a_walk_due() {
-        let fixture = Fixture::open(&[("docs", "repo"), ("other", "elsewhere")]).await;
-        for name in IGNORE_FILES {
-            let rules = fixture.base.join("repo").join(name);
-            std::fs::write(&rules, "drafts/\n").expect("write rules");
-            assert_eq!(fixture.sort(&[rules], &[]).await, Vec::<PathBuf>::new());
-            assert_eq!(fixture.take_due_walks(), ["docs"], "{name}");
+        let fixture = Fixture::open(&[
+            ("inner", "repo/notes/wiki"),
+            ("other", "elsewhere"),
+            ("outer", "repo"),
+        ])
+        .await;
+        fixture.write("repo/target/page.md");
+        std::fs::create_dir_all(fixture.base.join("repo/.git/info")).expect("create info");
+        // The last pattern makes each rule file hide itself.
+        let rules = "target/\n.*\n";
+        for (path, expected) in [
+            ("repo/.gitignore", vec!["inner", "outer"]),
+            ("repo/.ignore", vec!["inner", "outer"]),
+            ("repo/.git/info/exclude", vec!["inner", "outer"]),
+            ("repo/notes/.gitignore", vec!["inner", "outer"]),
+            ("repo/notes/wiki/.gitignore", vec!["inner", "outer"]),
+            ("repo/target/.gitignore", vec![]),
+        ] {
+            let path = fixture.base.join(path);
+            std::fs::write(&path, rules).expect("write rules");
+            assert_eq!(
+                fixture.sort(std::slice::from_ref(&path), &[]).await,
+                Vec::<PathBuf>::new()
+            );
+            assert_eq!(fixture.take_due_walks(), expected, "{}", path.display());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repository_that_appears_or_disappears_makes_a_walk_due() {
+        let fixture = Fixture::open(&[("docs", "repo")]).await;
+        let git = fixture.base.join("repo/.git");
+
+        fixture.sort(std::slice::from_ref(&git), &[]).await;
+        assert_eq!(
+            fixture.take_due_walks(),
+            Vec::<String>::new(),
+            "a Git command changed the directory"
+        );
+        fixture
+            .sort(std::slice::from_ref(&git), std::slice::from_ref(&git))
+            .await;
+        assert_eq!(fixture.take_due_walks(), ["docs"], "git init");
+        std::fs::remove_dir_all(&git).expect("remove the repository");
+        fixture
+            .sort(std::slice::from_ref(&git), std::slice::from_ref(&git))
+            .await;
+        assert_eq!(fixture.take_due_walks(), ["docs"], "removed");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
