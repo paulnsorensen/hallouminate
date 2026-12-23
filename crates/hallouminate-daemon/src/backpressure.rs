@@ -12,6 +12,8 @@
 //! [`acquire_lane`] only takes the
 //! write-lane permit -- callers reaching it already cleared the gate and
 //! hold the corpus lock the catch-up split documents.
+//! The watcher pump must not wait for maintenance at all, so it calls
+//! [`acquire_or_defer`], which refuses the write instead.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,26 +45,12 @@ pub(super) async fn acquire(
     let debt_gate_wait = oplog::stage("debt_gate_wait");
     await_debt_gate(state).await?;
     drop(debt_gate_wait);
-    acquire_admitted(state, keys).await
-}
-
-/// The corpus lock, then the write-lane permit, for a caller that already
-/// passed the debt gate.
-async fn acquire_admitted(
-    state: &DaemonState,
-    keys: &[CorpusKey],
-) -> Result<MutationGuard, &'static str> {
     let corpus_lock_wait = oplog::stage("corpus_lock_wait");
     let corpus_guard = state.lock_corpus(keys).await;
     drop(corpus_lock_wait);
     let write_lane_wait = oplog::stage("write_lane_wait");
-    let permit = state
-        .write_lane()
-        .acquire_owned()
-        .await
-        .map_err(|_| "write lane closed")?;
+    let permit = acquire_lane(state).await?;
     drop(write_lane_wait);
-    state.mark_debt_unsettled();
     Ok(MutationGuard::new(permit, corpus_guard))
 }
 
@@ -89,11 +77,15 @@ pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
     Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
 }
 
-/// [`acquire`] for a caller that must not wait out `Hard` debt, such as the
+/// [`acquire`] for a caller that must not wait for maintenance, such as the
 /// watcher pump, whose one task also serves the reconcile tick and the
-/// watchdog heartbeat. `Ok(None)` means debt is `Hard` and nothing started;
-/// the caller keeps the work and retries. `Soft` still charges its delay.
-pub(super) async fn acquire_unless_hard(
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard` or a maintenance pass
+/// kept the write lane for a whole [`poll_interval`]. Nothing started; the
+/// caller keeps the work and retries. `Soft` still charges its delay.
+///
+/// The wait for any other lock holder has no bound, so a write that never
+/// ends still trips the watchdog.
+pub(super) async fn acquire_or_defer(
     state: &DaemonState,
     keys: &[CorpusKey],
 ) -> Result<Option<MutationGuard>, &'static str> {
@@ -110,13 +102,28 @@ pub(super) async fn acquire_unless_hard(
             return Ok(None);
         }
     }
-    acquire_admitted(state, keys).await.map(Some)
+    let corpus_guard = state.lock_corpus(keys).await;
+    let lane = acquire_lane(state);
+    tokio::pin!(lane);
+    loop {
+        tokio::select! {
+            biased;
+            permit = &mut lane => {
+                return Ok(Some(MutationGuard::new(permit?, corpus_guard)));
+            }
+            () = tokio::time::sleep(poll_interval(&state.baseline().daemon)) => {
+                if state.maintenance_in_lane() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
-/// Whether [`acquire_unless_hard`] would refuse a write now.
+/// Whether [`acquire_or_defer`] would refuse a write now.
 pub(super) async fn defers_writes(state: &DaemonState) -> bool {
     match admission_level(state).await {
-        DebtLevel::Ok | DebtLevel::Soft => false,
+        DebtLevel::Ok | DebtLevel::Soft => state.maintenance_in_lane(),
         DebtLevel::Hard => {
             warn_deferred();
             true
@@ -248,6 +255,11 @@ pub(super) async fn prune_is_due(state: &DaemonState) -> bool {
     if !state.take_debt_unsettled() {
         return false;
     }
+    // A writer in the lane requested the check when it started, but it can
+    // commit more versions after this read.
+    if state.write_lane().available_permits() == 0 {
+        state.mark_debt_unsettled();
+    }
     let Some(debt) = read_debt(state).await else {
         state.mark_debt_unsettled();
         return false;
@@ -257,7 +269,7 @@ pub(super) async fn prune_is_due(state: &DaemonState) -> bool {
     if debt.superseded_versions() >= daemon_cfg.debt_soft_stale_versions {
         state.mark_debt_unsettled();
     }
-    debt.removable_versions >= daemon_cfg.debt_soft_stale_versions
+    debt::versions_need_prune(&debt, daemon_cfg)
 }
 
 fn record_observed(debt: &MaintenanceDebt, daemon_cfg: &DaemonConfig) -> DebtLevel {
@@ -411,6 +423,14 @@ mod tests {
             protected_versions: below,
         };
         assert_eq!(debt::classify(&mixed, &cfg), DebtLevel::Hard);
+    }
+
+    #[test]
+    fn a_prune_is_needed_from_the_soft_version_limit() {
+        let cfg = DaemonConfig::default();
+        let limit = cfg.debt_soft_stale_versions;
+        assert!(!debt::versions_need_prune(&signals(0, limit - 1), &cfg));
+        assert!(debt::versions_need_prune(&signals(0, limit), &cfg));
     }
 
     // -- DebtCache TTL semantics (injected clock) --
@@ -650,6 +670,31 @@ mod tests {
             "the young versions become removable later"
         );
         assert_eq!(refused, Some(RETRYABLE_HARD_DEBT));
+    }
+
+    /// One index run holds the write lane across many commits, so a check
+    /// during the run must not be the last one.
+    #[tokio::test]
+    async fn a_check_during_a_write_is_repeated_after_the_write() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let daemon = DaemonConfig {
+            maintenance_interval_secs: 0,
+            ..DaemonConfig::default()
+        };
+        let state = open_state(&tmp, daemon).await;
+        let guard = state
+            .acquire_mutation_guard(&[wiki_key()])
+            .await
+            .expect("admitted");
+        assert!(!prune_is_due(&state).await);
+        assert!(!prune_is_due(&state).await);
+        drop(guard);
+        assert!(state.take_debt_unsettled(), "the write can add versions");
+
+        state.mark_debt_unsettled();
+        assert!(!prune_is_due(&state).await);
+        assert!(!state.take_debt_unsettled(), "an idle store is settled");
     }
 
     #[tokio::test]
