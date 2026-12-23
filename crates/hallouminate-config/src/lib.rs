@@ -299,11 +299,6 @@ pub struct DaemonConfig {
     /// maintenance cannot delete anything yet. Default: `2500`.
     #[serde(default = "default_debt_version_ceiling")]
     pub debt_version_ceiling: u64,
-    /// Bytes held only by removable stale versions that start maintenance
-    /// before its interval. Never slows or blocks a write. Default:
-    /// `268435456` (256 MiB). `0` disables the check.
-    #[serde(default = "default_debt_soft_stale_bytes")]
-    pub debt_soft_stale_bytes: u64,
     /// Bounded wait for a mutation blocked under `DebtLevel::Hard` before it
     /// fails with a retryable error. Default: `30` (a client-visible stall
     /// longer than this should fail fast and retry).
@@ -323,8 +318,10 @@ pub struct DaemonConfig {
     /// caching.
     #[serde(default = "default_debt_cache_ttl_secs")]
     pub debt_cache_ttl_secs: u64,
-    /// Max fragments compacted per paced maintenance slice. Default: `8`
-    /// (small enough to release the write guard frequently under PSI).
+    /// Fragments compacted per paced maintenance slice. Default: `8` (small
+    /// enough to release the write guard frequently under PSI). Lance never
+    /// splits one of its compaction tasks, so a slice always runs at least
+    /// one whole task, even above this budget.
     #[serde(default = "default_paced_slice_budget")]
     pub paced_slice_budget: u64,
     /// Sleep between paced maintenance slices. Default: `500` (yields I/O
@@ -371,7 +368,6 @@ impl Default for DaemonConfig {
             debt_soft_stale_versions: default_debt_soft_stale_versions(),
             debt_hard_stale_versions: default_debt_hard_stale_versions(),
             debt_version_ceiling: default_debt_version_ceiling(),
-            debt_soft_stale_bytes: default_debt_soft_stale_bytes(),
             hard_block_wait_secs: default_hard_block_wait_secs(),
             debt_soft_delay_ms: default_debt_soft_delay_ms(),
             debt_cache_ttl_secs: default_debt_cache_ttl_secs(),
@@ -1080,14 +1076,6 @@ fn merge_layers_with_sources(
             baseline.daemon.debt_version_ceiling,
             repo.daemon.debt_version_ceiling,
             defaults.daemon.debt_version_ceiling,
-            baseline_path,
-            repo_path,
-        )?,
-        debt_soft_stale_bytes: merge_scalar(
-            "daemon.debt_soft_stale_bytes",
-            baseline.daemon.debt_soft_stale_bytes,
-            repo.daemon.debt_soft_stale_bytes,
-            defaults.daemon.debt_soft_stale_bytes,
             baseline_path,
             repo_path,
         )?,
@@ -1815,9 +1803,6 @@ fn default_debt_hard_stale_versions() -> u64 {
 fn default_debt_version_ceiling() -> u64 {
     2500
 }
-fn default_debt_soft_stale_bytes() -> u64 {
-    256 * 1024 * 1024
-}
 fn default_hard_block_wait_secs() -> u64 {
     30
 }
@@ -2268,7 +2253,6 @@ ground_dir = "~/.local/share/hallouminate/ground"
         assert_eq!(cfg.debt_soft_stale_versions, 50);
         assert_eq!(cfg.debt_hard_stale_versions, 250);
         assert_eq!(cfg.debt_version_ceiling, 2500);
-        assert_eq!(cfg.debt_soft_stale_bytes, 268_435_456);
         assert_eq!(cfg.hard_block_wait_secs, 30);
         assert_eq!(cfg.debt_soft_delay_ms, 250);
         assert_eq!(cfg.debt_cache_ttl_secs, 5);
@@ -2299,7 +2283,6 @@ debt_hard_fragments = 900
 debt_soft_stale_versions = 75
 debt_hard_stale_versions = 400
 debt_version_ceiling = 4000
-debt_soft_stale_bytes = 1048576
 hard_block_wait_secs = 45
 debt_soft_delay_ms = 100
 debt_cache_ttl_secs = 10
@@ -2320,7 +2303,6 @@ boot_backoff_cap_secs = 600
         assert_eq!(cfg.daemon.debt_soft_stale_versions, 75);
         assert_eq!(cfg.daemon.debt_hard_stale_versions, 400);
         assert_eq!(cfg.daemon.debt_version_ceiling, 4000);
-        assert_eq!(cfg.daemon.debt_soft_stale_bytes, 1_048_576);
         assert_eq!(cfg.daemon.hard_block_wait_secs, 45);
         assert_eq!(cfg.daemon.debt_soft_delay_ms, 100);
         assert_eq!(cfg.daemon.debt_cache_ttl_secs, 10);

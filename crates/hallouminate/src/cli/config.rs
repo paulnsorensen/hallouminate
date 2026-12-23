@@ -104,7 +104,6 @@ const KNOWN_DAEMON_KEYS: &[&str] = &[
     "debt_soft_stale_versions",
     "debt_hard_stale_versions",
     "debt_version_ceiling",
-    "debt_soft_stale_bytes",
     "hard_block_wait_secs",
     "debt_soft_delay_ms",
     "debt_cache_ttl_secs",

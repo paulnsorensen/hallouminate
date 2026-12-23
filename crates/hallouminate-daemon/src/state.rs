@@ -2798,7 +2798,6 @@ mod tests {
             "fragments_removed",
             "fragments_added",
             "old_versions_pruned",
-            "bytes_pruned",
         ] {
             assert!(
                 terminal.numbers.contains_key(field),
@@ -2940,7 +2939,6 @@ mod tests {
                         fragments_removed: None,
                         fragments_added: None,
                         old_versions_pruned: None,
-                        bytes_pruned: None,
                     })
                 })
                 .await
