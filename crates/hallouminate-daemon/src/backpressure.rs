@@ -77,11 +77,17 @@ pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
     Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
 }
 
+/// How long [`acquire_or_defer`] waits before it checks whether maintenance is
+/// what it waits for. Far below any useful watchdog limit.
+const LANE_CHECK: Duration = Duration::from_secs(1);
+
 /// [`acquire`] for a caller that must not wait for maintenance, such as the
 /// watcher pump, whose one task also serves the reconcile tick and the
-/// watchdog heartbeat. `Ok(None)` means debt is `Hard` or a maintenance pass
-/// kept the write lane for a whole [`poll_interval`]. Nothing started; the
-/// caller keeps the work and retries. `Soft` still charges its delay.
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard`, or a maintenance pass
+/// holds the write lane after a whole [`LANE_CHECK`]. That pass can also be
+/// the reason for a held corpus lock, because another write keeps it while
+/// waiting for the lane. Nothing started; the caller keeps the work and
+/// retries. `Soft` still charges its delay.
 ///
 /// The wait for any other lock holder has no bound, so a write that never
 /// ends still trips the watchdog.
@@ -102,16 +108,18 @@ pub(super) async fn acquire_or_defer(
             return Ok(None);
         }
     }
-    let corpus_guard = state.lock_corpus(keys).await;
-    let lane = acquire_lane(state);
-    tokio::pin!(lane);
+    // Dropping this future gives up both waits and any lock it already holds.
+    let admission = async {
+        let corpus_guard = state.lock_corpus(keys).await;
+        let permit = acquire_lane(state).await?;
+        Ok(MutationGuard::new(permit, corpus_guard))
+    };
+    tokio::pin!(admission);
     loop {
         tokio::select! {
             biased;
-            permit = &mut lane => {
-                return Ok(Some(MutationGuard::new(permit?, corpus_guard)));
-            }
-            () = tokio::time::sleep(poll_interval(&state.baseline().daemon)) => {
+            guard = &mut admission => return guard.map(Some),
+            () = tokio::time::sleep(LANE_CHECK) => {
                 if state.maintenance_in_lane() {
                     return Ok(None);
                 }
@@ -542,6 +550,40 @@ mod tests {
         let level = debt::level();
         debt::OBSERVED.record(DebtLevel::Ok);
         assert_eq!(level, DebtLevel::Soft);
+    }
+
+    /// Another write of the same corpus can wait for the lane and hold the
+    /// corpus lock meanwhile. The debt-cache TTL must not set the wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferring_caller_waits_for_maintenance_at_neither_lock() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        cfg.daemon.maintenance_interval_secs = 0;
+        cfg.daemon.idle_exit_secs = 0;
+        cfg.daemon.debt_cache_ttl_secs = 3600;
+        let state = DaemonState::open(cfg, None).await.expect("open");
+        let key = [CorpusKey::from_configured_root("wiki", "/wiki")];
+        let lane = state
+            .acquire_maintenance_lane(state.shutdown_token())
+            .await
+            .expect("maintenance lane");
+        let is_deferred = async || {
+            tokio::time::timeout(Duration::from_secs(10), acquire_or_defer(&state, &key))
+                .await
+                .expect("the caller must not wait for the pass")
+                .expect("the lane is open")
+                .is_none()
+        };
+
+        assert!(is_deferred().await, "maintenance holds the lane");
+        let other_write = state.lock_corpus(&key).await;
+        assert!(is_deferred().await, "a waiting write holds the corpus");
+        drop(lane);
+        drop(other_write);
+        assert!(!is_deferred().await, "both locks are free");
     }
 
     // -- gate: graduated behavior under a paused clock --
