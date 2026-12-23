@@ -26,6 +26,8 @@ for each release window.
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
 - Daemon: heavy or long maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
 - Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
+- Daemon: `daemon status` answers from any directory, without repository discovery, so a large workspace or a repository without Hallouminate config no longer delays or fails it
+- Daemon: Maintenance under I/O pressure now compacts the index; before, it could finish without removing any fragment
 
 ### Upgrade notes
 
