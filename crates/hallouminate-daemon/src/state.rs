@@ -460,6 +460,10 @@ struct DaemonStateInner {
     /// pass via `reset_defer_count`; the observable WARN-at-11 behaviour is
     /// unchanged, only the storage moved.
     defer_count: AtomicU32,
+    /// Whether superseded store versions may still await a prune, so the
+    /// maintenance loop must re-read debt. An idle daemon keeps it `false`
+    /// and reads nothing.
+    debt_unsettled: std::sync::atomic::AtomicBool,
     /// Watcher activity counters (events admitted, reindex passes
     /// completed, and reindexes that upserted nothing) -- additive storage
     /// for curd 9's status surface.
@@ -743,6 +747,8 @@ impl DaemonState {
                     active_external_connections: Arc::new(AtomicUsize::new(0)),
                     active_internal_connections: Arc::new(AtomicUsize::new(0)),
                     defer_count: AtomicU32::new(0),
+                    // An earlier run can leave versions to prune.
+                    debt_unsettled: std::sync::atomic::AtomicBool::new(true),
                     watcher_counters: WatcherCounters::default(),
                     last_ladder_trip: std::sync::Mutex::new(None),
                     supervisor: Arc::new(super::supervisor::Supervisor::new(
@@ -1202,6 +1208,18 @@ impl DaemonState {
     /// Increment the consecutive-defer streak and return the new value.
     pub(super) fn increment_defer_count(&self) -> u32 {
         self.inner.defer_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Makes the maintenance loop re-read debt at its next check.
+    pub(super) fn mark_debt_unsettled(&self) {
+        self.inner.debt_unsettled.store(true, Ordering::Release);
+    }
+
+    /// Clears the re-read request and returns whether one was pending.
+    /// Callers clear it before they read debt, so a write during the read
+    /// requests another one.
+    pub(super) fn take_debt_unsettled(&self) -> bool {
+        self.inner.debt_unsettled.swap(false, Ordering::AcqRel)
     }
 
     /// Record `count` raw notify events admitted from one debounced batch.
@@ -4891,6 +4909,8 @@ mod tests {
         // test would skip the defer path this test asserts on.
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let state = test_state().await;
+        // The paused clock cannot wait for the loop's real debt read.
+        state.take_debt_unsettled();
         let _conn = state.enter_connection(WorkClass::External);
         let capture = EventCapture::default();
         let subscriber = Registry::default().with(capture.clone());

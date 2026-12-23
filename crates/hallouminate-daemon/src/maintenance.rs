@@ -25,7 +25,7 @@ use hallouminate_domain::indexer::ChunkStore;
 /// version's files can be deleted. Queries don't hold the write lane, so
 /// this is the only thing protecting them from a maintenance tick's version
 /// prune.
-const MAINTENANCE_PRUNE_GRACE_SECS: u64 = 300;
+pub(super) const MAINTENANCE_PRUNE_GRACE_SECS: u64 = 300;
 
 /// How long a deferred pass waits before rechecking the defer gates. The
 /// final recheck is shortened so the forced pass lands exactly on the defer
@@ -232,10 +232,20 @@ impl Drop for MaintenanceLifecycle {
     }
 }
 
+/// Whether superseded versions may end an interval sleep early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EarlyPrune {
+    Allowed,
+    /// The last pass left a prune due, so another early pass would only
+    /// repeat it.
+    Suspended,
+}
+
 /// Sleeps `total`, bumping the Maintenance heartbeat every <= 60s so the
 /// self-armed watchdog's stall window can't trip while a single long
-/// interval sleep is in flight.
-async fn sleep_with_heartbeat(state: &DaemonState, total: Duration) {
+/// interval sleep is in flight. Returns early once maintenance has reason to
+/// run before the interval ends: Hard debt, or versions due for a prune.
+async fn sleep_with_heartbeat(state: &DaemonState, total: Duration, early_prune: EarlyPrune) {
     const CHUNK: Duration = Duration::from_secs(60);
     let mut remaining = total;
     while remaining > CHUNK {
@@ -243,8 +253,13 @@ async fn sleep_with_heartbeat(state: &DaemonState, total: Duration) {
         state
             .heartbeat()
             .bump(super::heartbeat::TaskName::Maintenance);
+        let prune_due = backpressure::prune_is_due(state).await;
         if debt::level() == DebtLevel::Hard {
             return;
+        }
+        match early_prune {
+            EarlyPrune::Allowed if prune_due => return,
+            EarlyPrune::Allowed | EarlyPrune::Suspended => {}
         }
         remaining -= CHUNK;
     }
@@ -261,11 +276,13 @@ pub(super) async fn maintenance_loop(
     interval: Duration,
     probe: Arc<dyn IoPressureProbe>,
 ) {
+    let mut early_prune = EarlyPrune::Allowed;
     loop {
+        let sleep = Duration::from_secs(jittered_sleep_secs(interval.as_secs()));
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = sleep_with_heartbeat(&state, Duration::from_secs(jittered_sleep_secs(interval.as_secs()))) => {}
+            _ = sleep_with_heartbeat(&state, sleep, early_prune) => {}
         }
         let due_since = tokio::time::Instant::now();
         let defer_bound = Duration::from_secs(state.baseline().daemon.defer_bound_secs);
@@ -354,6 +371,11 @@ pub(super) async fn maintenance_loop(
         if tick == MaintenanceTick::Stop {
             break;
         }
+        early_prune = if backpressure::prune_is_due(&state).await {
+            EarlyPrune::Suspended
+        } else {
+            EarlyPrune::Allowed
+        };
     }
 }
 
@@ -824,7 +846,7 @@ pub(super) struct GcStats {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hallouminate_config::Config;
     use std::collections::HashMap;
@@ -928,6 +950,8 @@ mod tests {
         cfg.daemon.maintenance_interval_secs = 0;
         configure(&mut cfg);
         let state = DaemonState::open(cfg, None).await.expect("open");
+        // Paused-clock tests cannot wait for the loop's real debt read.
+        state.take_debt_unsettled();
         (state, ground)
     }
 
@@ -1164,6 +1188,64 @@ mod tests {
 
         cancel.cancel();
         task.await.expect("maintenance_loop task");
+    }
+
+    /// Versions due for a prune end the interval sleep at the next chunk. A
+    /// pass that leaves them due must not repeat before the next interval.
+    #[tokio::test(start_paused = true)]
+    async fn due_prune_starts_one_pass_before_the_interval() {
+        // Exclusive OBSERVED slot: the loop records Soft (see
+        // debt::OBSERVED_HARD_COORD).
+        let _coord = debt::OBSERVED_HARD_COORD.write().await;
+        let (state, _ground) = test_state(|cfg| {
+            cfg.daemon.defer_bound_secs = 0;
+            // Zero keeps a prune due whatever a pass removes.
+            cfg.daemon.debt_soft_stale_versions = 0;
+        })
+        .await;
+        state.mark_debt_unsettled();
+        let capture = EventCapture::default();
+        let subscriber = Registry::default().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let cancel = CancellationToken::new();
+        let interval = Duration::from_secs(1_000_000);
+        let task = tokio::spawn(maintenance_loop(
+            state.clone(),
+            cancel.clone(),
+            interval,
+            Arc::new(TestProbe::new(false)),
+        ));
+        let started = tokio::time::Instant::now();
+        let epoch = || {
+            state
+                .heartbeat()
+                .epoch(super::super::heartbeat::TaskName::Maintenance)
+        };
+        while !capture.maintenance_started() && started.elapsed() < interval {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            capture.maintenance_started(),
+            "a due prune must start maintenance before the interval ends"
+        );
+
+        // Ten beats outlast the pass itself and cover several sleep chunks,
+        // each of which re-reads the still-due debt.
+        let after_start = epoch();
+        while epoch() < after_start + 10 && started.elapsed() < interval {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(epoch() >= after_start + 10, "the loop must keep beating");
+        assert_eq!(
+            capture.maintenance_started_count(),
+            1,
+            "a pass that leaves the prune due must wait for the interval"
+        );
+
+        cancel.cancel();
+        task.await.expect("maintenance_loop task");
+        debt::OBSERVED.record(DebtLevel::Ok);
     }
 
     #[test]
@@ -1555,7 +1637,7 @@ mod tests {
         task.await.expect("maintenance_loop task");
     }
 
-    fn prepared_file(
+    pub(crate) fn prepared_file(
         corpus_key: &hallouminate_domain::common::CorpusKey,
         file_ref: &str,
     ) -> hallouminate_domain::indexer::PreparedFile {

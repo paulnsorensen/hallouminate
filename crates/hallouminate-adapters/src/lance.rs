@@ -97,16 +97,24 @@ pub struct MaintenanceStats {
 
 /// Real backlog signals read from LanceDB metadata, feeding the daemon's
 /// maintenance-debt ladder (ADR daemon-rework-001). Cheap: table stats +
-/// version list, no compaction/prune.
+/// version metadata, no compaction/prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanceDebt {
+    pub content: TableDebt,
+    /// The file-map table, which map-only writes grow without touching the
+    /// content table.
+    pub files: TableDebt,
+}
+
+/// Backlog of one table. Superseded versions are split by age, because
+/// maintenance deletes only those older than its prune grace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableDebt {
     pub fragments: u64,
-    pub stale_versions: u64,
-    /// Fragments in the file-map table, which map-only writes grow without
-    /// touching the content table.
-    pub files_fragments: u64,
-    /// Superseded versions of the file-map table.
-    pub files_stale_versions: u64,
+    /// Superseded versions older than the prune grace.
+    pub removable_versions: u64,
+    /// Superseded versions that a prune still keeps for in-flight readers.
+    pub protected_versions: u64,
 }
 
 /// Rounds a prune-retention `Duration` to whole seconds for LanceDB's
@@ -116,6 +124,46 @@ pub struct LanceDebt {
 fn prune_retention_secs(d: Duration) -> i64 {
     let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
     i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+async fn table_debt(table: &lancedb::Table, prune_grace: Duration) -> Result<TableDebt> {
+    let stats = table.stats().await.map_err(map_lance_err)?;
+    let Some(wrapper) = table.dataset() else {
+        return Err(HallouminateError::Indexer(
+            "debt: the store table is not a local LanceDB table".into(),
+        ));
+    };
+    let dataset = wrapper.get().await.map_err(map_lance_err)?;
+    let versions = dataset.version_refs().await.map_err(map_lance_err)?;
+    // The newest version is the live one, so it is never debt.
+    let superseded = match versions.split_last() {
+        Some((_live, superseded)) => superseded,
+        None => &[],
+    };
+
+    // Version timestamps rise with the version number, so a binary search
+    // finds the age boundary without reading every manifest.
+    let grace = lancedb::table::Duration::seconds(prune_retention_secs(prune_grace));
+    let cutoff = chrono::Utc::now() - grace;
+    let mut removable = 0;
+    let mut unknown_end = superseded.len();
+    while removable < unknown_end {
+        let middle = removable + (unknown_end - removable) / 2;
+        let snapshot = dataset
+            .checkout_version(superseded[middle].version)
+            .await
+            .map_err(map_lance_err)?;
+        if snapshot.version().timestamp < cutoff {
+            removable = middle + 1;
+        } else {
+            unknown_end = middle;
+        }
+    }
+    Ok(TableDebt {
+        fragments: stats.fragment_stats.num_fragments as u64,
+        removable_versions: removable as u64,
+        protected_versions: (superseded.len() - removable) as u64,
+    })
 }
 
 /// Stable, deterministic chunk identifier derived from (file_ref, ord).
@@ -1819,22 +1867,18 @@ impl LanceStore {
     }
 
     /// Reads real backlog signals used by the daemon's maintenance-debt ladder
-    /// (ADR daemon-rework-001): fragment count from table statistics, and stale
-    /// (superseded) dataset version count from version history. Cheap relative
-    /// to a full maintenance pass -- no compaction or pruning runs.
+    /// (ADR daemon-rework-001): fragment count from table statistics, and
+    /// superseded dataset versions from version history. `prune_grace` is the
+    /// `prune_older_than` of the maintenance pass that would remove them.
+    /// Cheap relative to a full maintenance pass -- no compaction or pruning
+    /// runs.
     ///
     /// # Errors
     /// Returns an error if the LanceDB stats or version-listing call fails.
-    pub async fn debt(&self) -> Result<LanceDebt> {
-        let stats = self.table.stats().await.map_err(map_lance_err)?;
-        let versions = self.table.list_versions().await.map_err(map_lance_err)?;
-        let files_stats = self.files.stats().await.map_err(map_lance_err)?;
-        let files_versions = self.files.list_versions().await.map_err(map_lance_err)?;
+    pub async fn debt(&self, prune_grace: Duration) -> Result<LanceDebt> {
         Ok(LanceDebt {
-            fragments: stats.fragment_stats.num_fragments as u64,
-            stale_versions: versions.len().saturating_sub(1) as u64,
-            files_fragments: files_stats.fragment_stats.num_fragments as u64,
-            files_stale_versions: files_versions.len().saturating_sub(1) as u64,
+            content: table_debt(&self.table, prune_grace).await?,
+            files: table_debt(&self.files, prune_grace).await?,
         })
     }
 
@@ -4132,16 +4176,16 @@ mod tests {
             .await
             .expect("list_versions")
             .len() as u64;
-        let debt_before = store.debt().await.expect("debt");
+        let debt_before = store.debt(Duration::ZERO).await.expect("debt").content;
         assert!(
             debt_before.fragments >= 1,
             "expected at least one fragment: {:?}",
             debt_before
         );
         assert_eq!(
-            debt_before.stale_versions,
+            debt_before.removable_versions,
             versions_before - 1,
-            "stale_versions must equal the retained-version count minus the current version"
+            "every retained version except the current one is stale"
         );
 
         store
@@ -4153,12 +4197,12 @@ mod tests {
             .await
             .expect("maintain");
 
-        let debt_after = store.debt().await.expect("debt");
+        let debt_after = store.debt(Duration::ZERO).await.expect("debt").content;
         assert!(
-            debt_after.stale_versions < debt_before.stale_versions,
-            "maintain must reduce debt's stale_versions count: before {}, after {}",
-            debt_before.stale_versions,
-            debt_after.stale_versions
+            debt_after.removable_versions < debt_before.removable_versions,
+            "maintain must reduce debt's stale version count: before {}, after {}",
+            debt_before.removable_versions,
+            debt_after.removable_versions
         );
     }
 
@@ -4181,7 +4225,7 @@ mod tests {
             )])
             .await
             .expect("apply");
-        let before = store.debt().await.expect("debt before");
+        let before = store.debt(Duration::ZERO).await.expect("debt before");
         for i in 1..6 {
             let key = corpus_key("docs", &format!("/tmp/map-only-root-{i}"));
             store
@@ -4196,19 +4240,78 @@ mod tests {
                 .await
                 .expect("apply map-only");
         }
-        let after = store.debt().await.expect("debt after");
+        let after = store.debt(Duration::ZERO).await.expect("debt after");
         assert_eq!(
-            after.stale_versions, before.stale_versions,
+            after.content.removable_versions, before.content.removable_versions,
             "same-content writes must leave the content table untouched"
         );
         assert!(
-            after.files_fragments > before.files_fragments,
+            after.files.fragments > before.files.fragments,
             "map-only writes must raise file-map fragment debt: {before:?} -> {after:?}"
         );
         assert!(
-            after.files_stale_versions > before.files_stale_versions,
+            after.files.removable_versions > before.files.removable_versions,
             "map-only writes must raise file-map stale versions: {before:?} -> {after:?}"
         );
+    }
+
+    /// The split must agree with what a prune at the same grace deletes and
+    /// keeps, or the daemon would block writes on debt it cannot pay.
+    #[tokio::test]
+    async fn debt_splits_superseded_versions_by_prune_grace() {
+        const GRACE: Duration = Duration::from_secs(3);
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..6 {
+            store
+                .apply_batch(vec![synthetic_prepared(&format!("/tmp/old{i}.md"), 1)])
+                .await
+                .expect("apply old");
+        }
+        let old = store.debt(Duration::ZERO).await.expect("debt old");
+        tokio::time::sleep(GRACE + Duration::from_millis(100)).await;
+        store
+            .apply_batch(vec![synthetic_prepared("/tmp/new.md", 1)])
+            .await
+            .expect("apply new");
+
+        let all = store.debt(Duration::ZERO).await.expect("debt all");
+        let split = store.debt(GRACE).await.expect("debt split");
+        for (old, all, split) in [
+            (old.content, all.content, split.content),
+            (old.files, all.files, split.files),
+        ] {
+            // The live version of the old state is superseded by the new write.
+            assert_eq!(split.removable_versions, old.removable_versions + 1);
+            assert!(split.protected_versions > 0, "new versions: {split:?}");
+            assert_eq!(
+                split.removable_versions + split.protected_versions,
+                all.removable_versions
+            );
+        }
+
+        store
+            .maintain(MaintenanceOptions {
+                maintenance_id: 1,
+                prune_older_than: GRACE,
+                max_fragments_per_slice: None,
+            })
+            .await
+            .expect("maintain");
+        let pruned = store.debt(GRACE).await.expect("debt pruned");
+        for (before, after) in [(split.content, pruned.content), (split.files, pruned.files)] {
+            assert!(
+                after.removable_versions < before.removable_versions,
+                "the prune must delete removable versions: {before:?} -> {after:?}"
+            );
+            assert!(
+                after.removable_versions + after.protected_versions >= before.protected_versions,
+                "the prune must keep protected versions: {before:?} -> {after:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4224,7 +4327,7 @@ mod tests {
                 .await
                 .expect("apply");
         }
-        let before = store.debt().await.expect("debt before");
+        let before = store.debt(Duration::ZERO).await.expect("debt before");
         store
             .maintain(MaintenanceOptions {
                 maintenance_id: 1,
@@ -4233,9 +4336,9 @@ mod tests {
             })
             .await
             .expect("maintain");
-        let after = store.debt().await.expect("debt after");
+        let after = store.debt(Duration::ZERO).await.expect("debt after");
         assert!(
-            after.files_fragments < before.files_fragments,
+            after.files.fragments < before.files.fragments,
             "maintain must compact file-map fragments: {before:?} -> {after:?}"
         );
     }
@@ -4338,7 +4441,11 @@ mod tests {
             ann_deltas.is_some_and(|n| n > 1),
             "per-batch index refresh must have left several ANN deltas: {ann_deltas:?}"
         );
-        let before = store.debt().await.expect("debt before");
+        let before = store
+            .debt(Duration::ZERO)
+            .await
+            .expect("debt before")
+            .content;
         let stats = store
             .maintain(MaintenanceOptions {
                 maintenance_id: 1,
@@ -4351,7 +4458,11 @@ mod tests {
             stats.fragments_removed.is_some_and(|n| n > 0),
             "compaction must remove fragments: {stats:?}"
         );
-        let after = store.debt().await.expect("debt after");
+        let after = store
+            .debt(Duration::ZERO)
+            .await
+            .expect("debt after")
+            .content;
         assert!(
             after.fragments < before.fragments,
             "maintain must reduce the fragment count: before {}, after {}, stats {stats:?}",
@@ -4445,7 +4556,11 @@ mod tests {
             })
             .collect();
         before.sort();
-        let debt_before = store.debt().await.expect("debt before second maintain");
+        let debt_before = store
+            .debt(Duration::ZERO)
+            .await
+            .expect("debt before second maintain")
+            .content;
 
         store
             .maintain(MaintenanceOptions {
@@ -4472,7 +4587,11 @@ mod tests {
             "steady state must not rewrite index files on a second maintain call: \
              before {before:?}, after {after:?}"
         );
-        let debt_after = store.debt().await.expect("debt after second maintain");
+        let debt_after = store
+            .debt(Duration::ZERO)
+            .await
+            .expect("debt after second maintain")
+            .content;
         assert_eq!(
             debt_before.fragments, debt_after.fragments,
             "steady state must not change fragment count on a second maintain call"

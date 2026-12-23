@@ -25,11 +25,13 @@ for each release window.
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
 - Daemon: heavy maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
+- Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
 
 ### Upgrade notes
 
 - Index: v0.14.0 stores can retain mistyped lifecycle frontmatter as body text and omit a valid label from the same block. Incremental indexing skips unchanged sources. To rebuild, set baseline `[storage].ground_dir` to a new empty directory, restart the daemon, and run `hallouminate index --corpus <name>` from the relevant checkout for each intended corpus. Keep the old store intact; there is no automatic migration.
 - Rust API: Add `status: None` and `last_verified: None` to existing `DocFile` and `SearchHit` struct literals without lifecycle metadata. Bind the fields in exhaustive patterns or use `..`. Both fields remain optional on the wire.
+- Rust API: `LanceStore::debt` takes the prune grace and reports each table's removable and protected versions. Add `debt_version_ceiling` to `DaemonConfig` struct literals, or use `..`.
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14
 
