@@ -72,8 +72,9 @@ pub(super) enum DeferReason {
 enum Pace {
     Full,
     Paced {
-        /// Max source fragments compacted per slice
-        /// (`MaintenanceOptions::max_fragments_per_slice`).
+        /// Source fragments compacted per slice
+        /// (`MaintenanceOptions::max_fragments_per_slice`). A slice always
+        /// runs one whole Lance task, even above this budget.
         slice_budget: usize,
         /// Sleep between slices, yielding I/O to the pressured host.
         sleep: Duration,
@@ -448,9 +449,12 @@ impl DaemonState {
     /// bounded compaction slices (`Pace::Paced`). Each slice is a complete
     /// `run_maintenance_tick_with` pass, so the write lane is released (and
     /// shutdown observed) between slices. Slicing stops when a slice removes
-    /// fewer fragments than its budget (backlog caught up), reports no
-    /// removal count (progress unmeasurable), or fails (matching `Full`,
-    /// where a failed pass waits for the next interval tick).
+    /// fewer fragments than its budget, reports no removal count (progress
+    /// unmeasurable), or fails (matching `Full`, where a failed pass waits
+    /// for the next interval tick). A slice can end below its budget because
+    /// the next Lance task did not fit; the next pass then starts with that
+    /// task. Going on until a slice removes nothing could hold up GC and
+    /// scheduling for as long as writes keep arriving.
     async fn run_maintenance_pass_with<F, Fut>(
         &self,
         pace: Pace,
