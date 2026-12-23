@@ -20,13 +20,13 @@ for each release window.
 - Skills: `wiki-ingest` requires an independent source check before publishing a delegated draft for a new source page
 - Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
-- Daemon: maintenance starts before its interval when old index versions that it can delete hold 256 MiB or more; set `[daemon].debt_soft_stale_bytes` to change the limit, or to `0` to turn the check off. This limit never blocks a write
+- Daemon: maintenance starts before its interval when old index versions that it can delete hold 256 MiB or more; set `[daemon].debt_soft_stale_bytes` to change the limit, or to `0` to turn the check off. This limit starts at most one early run in each interval and never blocks a write
 - Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
 
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
-- Daemon: heavy maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
+- Daemon: heavy or long maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
 - Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
 - Daemon: files that change together are indexed in groups of up to 16, one database commit for each group, so a burst leaves far fewer old index versions; when a group fails, each file is retried alone
 - Daemon: when the operating system drops file events, the watcher scans the affected corpus roots at once; before, it kept only the latest such request and waited for the next periodic scan
@@ -36,6 +36,7 @@ for each release window.
 
 - Index: v0.14.0 stores can retain mistyped lifecycle frontmatter as body text and omit a valid label from the same block. Incremental indexing skips unchanged sources. To rebuild, set baseline `[storage].ground_dir` to a new empty directory, restart the daemon, and run `hallouminate index --corpus <name>` from the relevant checkout for each intended corpus. Keep the old store intact; there is no automatic migration.
 - Rust API: Add `status: None` and `last_verified: None` to existing `DocFile` and `SearchHit` struct literals without lifecycle metadata. Bind the fields in exhaustive patterns or use `..`. Both fields remain optional on the wire.
+- Config: `[daemon].debt_version_ceiling` (default 2500) now also blocks writes. If you raised `debt_hard_stale_versions` above 2500, raise the ceiling too, or the ceiling decides first.
 - Rust API: `LanceStore::debt` takes the prune grace and reports each table's removable and protected versions. Add `debt_version_ceiling` to `DaemonConfig` struct literals, or use `..`.
 - Rust API: `MaintenanceStats` has a new field `bytes_pruned`. Add `debt_soft_stale_bytes` to `DaemonConfig` struct literals, or use `..`.
 - Daemon: a change that the operating system never reports can now stay out of the index for 15 minutes instead of 1 minute. For a network file system without file events, set `[watch].full_scan_interval_secs = 60`.

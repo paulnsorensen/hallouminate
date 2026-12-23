@@ -18,9 +18,10 @@
 //! as its config changes.
 //!
 //! Concurrency (spec Risk): every reindex takes the same per-corpus lock +
-//! global write-lane (`acquire_mutation_guard`) that `handle_index` /
-//! `handle_add_markdown` take, so a watch-triggered reindex never races the
-//! daemon's own writes.
+//! global write-lane that `handle_index` / `handle_add_markdown` take, so a
+//! watch-triggered reindex never races the daemon's own writes. Catch-up goes
+//! through the debt gate; the pump uses `backpressure::acquire_or_defer`,
+//! because one task that waits for maintenance would stop its own heartbeat.
 
 mod native;
 pub(crate) mod registry;
@@ -1446,7 +1447,9 @@ fn build_debouncer(
     let state_for_debouncer = state.clone();
     let pending_for_debouncer = pending;
     let wake_for_debouncer = wake;
-    let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::ALL);
+    // Without access events: they start no work, but on Linux enough of them
+    // fill the event queue, and an overflow costs a scan of every root.
+    let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let config = DebouncerConfig::default()
         .with_timeout(debounce)
         .with_notify_config(notify_config);
@@ -1504,10 +1507,10 @@ struct PumpConfig {
 /// Runs the watcher pump loop: reconciles `pump` against the registry on
 /// every registry-changed signal and on each reconcile tick, reloads
 /// repo-layer config on tick, and drains `pending` into
-/// `process_change_batch` after each iteration. While maintenance debt is
-/// `Hard`, changed paths stay in `pending` and one timer retries them all;
-/// the pump itself never waits for debt. Runs until `state`'s shutdown token
-/// is cancelled.
+/// `process_change_batch` after each iteration. While maintenance blocks
+/// writes (`Hard` debt, or a pass that holds the write lane), changed paths
+/// stay in `pending` and one timer retries them all; the pump itself never
+/// waits for maintenance. Runs until `state`'s shutdown token is cancelled.
 async fn run_pump(
     state: DaemonState,
     mut pump: PumpState,
@@ -1561,7 +1564,7 @@ async fn run_pump(
             // `notify_one()` carries a permit, so this is cancel-safe:
             // a wake that lands while this arm isn't being polled is
             // still observed the next time this select! runs it. Disabled
-            // while paths wait out `Hard` debt, so an event storm cannot
+            // while paths wait out maintenance, so an event storm cannot
             // turn into a probe storm.
             () = wake.notified(), if retry_at.is_none() => {}
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
@@ -1758,6 +1761,8 @@ struct PendingPaths {
 
 impl PendingPaths {
     /// Adds `path`, or asks for a rescan of its directory when the set is full.
+    /// For a watched directory itself that also covers the roots next to it,
+    /// at the cost of one extra walk each.
     fn insert_bounded(&mut self, path: PathBuf) {
         if self.paths.len() < MAX_PENDING_PATHS || self.paths.contains(&path) {
             self.paths.insert(path);
@@ -1856,11 +1861,11 @@ impl std::ops::DerefMut for PendingPaths {
 /// that touches one file many times (or arrives in several batches before the
 /// consumer next drains) still reindexes it once per drain.
 ///
-/// Filters by event *kind* first: `notify` 8.x's inotify backend subscribes
-/// `WatchMask::OPEN`, so read-opens (including the reads reindexing itself
-/// performs) surface as `EventKind::Access(_)`. Admitting those would make the
-/// watcher feed itself — boot catch-up reads every corpus file, each read
-/// emits an Access event, each Access event schedules a reindex, forever.
+/// Filters by event *kind* first, as the watcher's own mask does: a read of
+/// a corpus file can surface as `EventKind::Access(_)`, and the reads that
+/// reindexing itself performs would then make the watcher feed itself — boot
+/// catch-up reads every corpus file, each read emits an Access event, each
+/// Access event schedules a reindex, forever.
 /// Only actual mutations schedule reindexing: `Create`, `Modify` (data,
 /// metadata, or a rename's `Name(RenameMode::_)`), and `Remove`. The
 /// catch-all `EventKind::Any` (used in tests and by backends that can't
@@ -1882,7 +1887,7 @@ fn record_pending(
             continue;
         }
         if event.info() == Some(RESCAN_INFO) {
-            for path in &event.paths {
+            for path in event.paths.iter().skip(1) {
                 pending.rescan.add(path.clone());
             }
             continue;
@@ -2015,7 +2020,7 @@ const MAX_COMMIT_BYTES: u64 = 512 * 1024;
 enum GroupOutcome {
     /// The attempt ended; a walk retries any failed work.
     Handled(IdleClock),
-    /// Maintenance debt is `Hard`. Nothing was written, so retry the paths.
+    /// Maintenance blocks writes. Nothing was written, so retry the paths.
     Deferred,
 }
 
@@ -2055,7 +2060,7 @@ impl PendingChange<'_> {
 ///
 /// Beats the pump heartbeat after each finished group, so a long batch that
 /// makes progress stays alive and a stuck group still trips the watchdog.
-/// Stops at the first group refused for `Hard` debt and returns it with the
+/// Stops at the first group that maintenance refuses and returns it with the
 /// rest of the batch: the gate is daemon-wide, so the others would wait too.
 async fn process_change_batch(
     state: &DaemonState,
@@ -2219,7 +2224,7 @@ async fn commit_group(
     else {
         return GroupOutcome::Handled(IdleClock::Keep);
     };
-    let _guard = match super::backpressure::acquire_unless_hard(state, lock_keys).await {
+    let _guard = match super::backpressure::acquire_or_defer(state, lock_keys).await {
         Ok(Some(guard)) => guard,
         Ok(None) => return GroupOutcome::Deferred,
         Err(e) => {
@@ -4006,6 +4011,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn file_root_deletion_prunes_the_exact_declared_file_key() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -4050,6 +4056,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overlapping_directory_and_file_roots_choose_and_prune_the_file_root() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -4132,6 +4139,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn directory_root_deletion_keeps_the_directory_identity() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -4181,6 +4189,7 @@ mod tests {
     /// processing still stamps the Internal clock for maintenance-defer.
     #[tokio::test]
     async fn process_change_batch_keeps_idle_after_delete_only_work() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -4281,6 +4290,7 @@ mod tests {
     /// without a heartbeat, which trips the 300 s watchdog.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lasting_hard_debt_parks_changed_paths_and_keeps_the_pump_alive() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = open_with_lasting_hard_debt(&tmp).await;
         let (root, paths) = seeded_wiki(&tmp, 13);
@@ -4310,6 +4320,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parked_paths_are_indexed_after_hard_debt_clears() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = open_with_lasting_hard_debt(&tmp).await;
         let (root, paths) = seeded_wiki(&tmp, 3);
@@ -4324,12 +4335,19 @@ mod tests {
         .expect("the pump must retry while debt stays Hard");
         assert_eq!(pending.lock().expect("pending mutex").len(), 3);
         state.clear_forced_hard_debt();
+        wait_until_indexed(&state, &key, &paths).await;
+
+        state.shutdown_token().cancel();
+        task.await.expect("pump task");
+    }
+
+    async fn wait_until_indexed(state: &DaemonState, key: &CorpusKey, paths: &[PathBuf]) {
         tokio::time::timeout(Duration::from_secs(20), async {
-            for path in &paths {
+            for path in paths {
                 let file_ref = path.to_str().expect("UTF-8 path");
                 while state
                     .store()
-                    .get_file_snapshot(&key, file_ref)
+                    .get_file_snapshot(key, file_ref)
                     .await
                     .expect("snapshot query")
                     .is_none()
@@ -4339,14 +4357,83 @@ mod tests {
             }
         })
         .await
-        .expect("every parked path must be indexed once debt clears");
+        .expect("every parked path must be indexed once maintenance allows writes");
+    }
 
+    async fn wait_for_pending(pending: &std::sync::Mutex<PendingPaths>, empty: bool) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pending.lock().expect("pending mutex").is_empty() != empty {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pending set must change");
+    }
+
+    /// Debt can turn `Hard` after the pump took the paths out of `pending`.
+    /// The first group already waits for its lock; the second is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paths_refused_in_the_middle_of_a_batch_return_to_pending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_with_lasting_hard_debt(&tmp).await;
+        state.clear_forced_hard_debt();
+        let (root, paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 1);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        let held = state.lock_corpus(std::slice::from_ref(&key)).await;
+        let (task, pending) = spawn_pump_with(&state, root, &paths);
+        wait_for_pending(&pending, true).await;
+
+        state.force_hard_debt_for_tests();
+        drop(held);
+        wait_for_pending(&pending, false).await;
+        state.clear_forced_hard_debt();
+        wait_until_indexed(&state, &key, &paths).await;
+
+        state.shutdown_token().cancel();
+        task.await.expect("pump task");
+    }
+
+    /// A pass can hold the write lane for longer than the watchdog allows,
+    /// although debt is not `Hard`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_maintenance_pass_parks_changed_paths_and_keeps_the_pump_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_with_lasting_hard_debt(&tmp).await;
+        state.clear_forced_hard_debt();
+        let (root, paths) = seeded_wiki(&tmp, 3);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        let held = state.lock_corpus(std::slice::from_ref(&key)).await;
+        let (task, pending) = spawn_pump_with(&state, root, &paths);
+        wait_for_pending(&pending, true).await;
+
+        // The pass starts after the pump admitted the batch, so the first path
+        // meets the held lane and not only the probe before the drain.
+        let lane = state
+            .acquire_maintenance_lane(state.shutdown_token())
+            .await
+            .expect("maintenance lane");
+        drop(held);
+        let before = pump_epoch(&state);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pump_epoch(&state) < before + 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the pump must keep completing cycles during the pass");
+        assert_eq!(pending.lock().expect("pending mutex").len(), 3);
+
+        drop(lane);
+        wait_until_indexed(&state, &key, &paths).await;
         state.shutdown_token().cancel();
         task.await.expect("pump task");
     }
 
     #[tokio::test]
     async fn process_change_batch_returns_every_path_it_could_not_admit() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = open_with_lasting_hard_debt(&tmp).await;
         // More than one group, so the refused group, the change that waits for
@@ -5145,6 +5232,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handle_changed_path_records_watcher_reindex_counters() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -5205,6 +5293,7 @@ mod tests {
     /// covers both, and a failed one queues a walk of both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_direct_reindex_queues_a_walk_only_when_it_fails() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -5351,6 +5440,7 @@ body
     /// thresholds → tracker → `LadderOutcome::Action` arm → trip snapshot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn consecutive_noop_reindexes_trip_force_maintenance_and_reset_on_upsert() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use super::super::ladder::LadderAction;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5453,6 +5543,7 @@ body
     /// the new content, and fails both assertions below.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unchanged_mtime_event_skips_without_reading_content() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -5537,6 +5628,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watcher_never_indexes_content_through_a_symlink_out_of_root() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -5658,26 +5750,28 @@ body
         );
     }
 
-    /// Two rescan requests in one debounce window must both reach the pump.
-    /// The debouncer alone keeps only the second one.
+    /// Every rescan request in one debounce window must reach the pump. The
+    /// debouncer alone keeps only the last one, and drops the queued events of
+    /// a directory that is removed.
     #[test]
     fn every_rescan_request_survives_the_debouncer() {
-        /// Reports two lost directories as soon as it exists.
+        /// Reports two lost directories and the removal of one of them as soon
+        /// as it exists.
         struct LossyWatcher;
         impl notify::Watcher for LossyWatcher {
             fn new<F: notify::EventHandler>(
-                handler: F,
+                mut handler: F,
                 _config: notify::Config,
             ) -> notify::Result<Self> {
-                let mut handler = native::QueueRescans(handler);
                 for directory in ["/srv/a", "/srv/b"] {
-                    notify::EventHandler::handle_event(
-                        &mut handler,
-                        Ok(notify::Event::new(notify::EventKind::Other)
-                            .set_flag(notify::event::Flag::Rescan)
-                            .add_path(PathBuf::from(directory))),
-                    );
+                    handler.handle_event(Ok(notify::Event::new(notify::EventKind::Other)
+                        .set_flag(notify::event::Flag::Rescan)
+                        .add_path(PathBuf::from(directory))));
                 }
+                handler.handle_event(Ok(notify::Event::new(notify::EventKind::Remove(
+                    notify::event::RemoveKind::Folder,
+                ))
+                .add_path(PathBuf::from("/srv/a"))));
                 Ok(Self)
             }
             fn watch(&mut self, _path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
@@ -5692,7 +5786,7 @@ body
         }
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        let _debouncer = new_debouncer_opt::<_, LossyWatcher, _>(
+        let _debouncer = new_debouncer_opt::<_, native::NativeWatcher<LossyWatcher>, _>(
             DebouncerConfig::default().with_timeout(Duration::from_millis(20)),
             sender,
             NoCache,
@@ -5710,7 +5804,11 @@ body
                 .expect("no backend error");
             record_pending(&pending, &events);
         }
-        assert!(pending.lock().expect("pending mutex").is_empty());
+        assert_eq!(
+            pending.lock().expect("pending mutex").paths,
+            HashSet::from([PathBuf::from("/srv/a")]),
+            "only the removal is a changed path"
+        );
     }
 
     #[test]
@@ -7972,6 +8070,7 @@ body
     #[cfg(unix)]
     #[tokio::test]
     async fn repeated_symlink_events_warn_once_per_coalescing_window() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -8107,6 +8206,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr_786_retirement_followup_retargeted_alias_survives_third_tick() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -8191,6 +8291,7 @@ body
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr_786_followup_existing_corpus_updates_at_capacity() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path().canonicalize().expect("canonical tempdir");
         let repo = base.join("repo");
@@ -8471,6 +8572,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr_786_followup_missing_alias_yields_live_events_to_outer_root() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -8572,6 +8674,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr_786_missing_exact_file_alias_yields_event_to_outer_root() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -8656,6 +8759,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr_786_missing_alias_retains_saved_root_until_target_disappears() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -8834,6 +8938,7 @@ body
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn pr_786_relocated_repo_replaces_stale_alias_owner() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         use crate::ipc::{
             DaemonRequest, DaemonRequestPayload, DaemonResponse, ErrorKind, GroundResult,
             IndexRequest,
