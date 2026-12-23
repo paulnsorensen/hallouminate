@@ -12,6 +12,8 @@
 //! [`acquire_lane`] only takes the
 //! write-lane permit -- callers reaching it already cleared the gate and
 //! hold the corpus lock the catch-up split documents.
+//! The watcher pump must not wait for maintenance at all, so it calls
+//! [`acquire_or_defer`], which refuses the write instead.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -41,24 +43,11 @@ pub(super) async fn acquire(
     let debt_gate_wait = oplog::stage("debt_gate_wait");
     await_debt_gate(state).await?;
     drop(debt_gate_wait);
-    acquire_admitted(state, keys).await
-}
-
-/// The corpus lock, then the write-lane permit, for a caller that already
-/// passed the debt gate.
-async fn acquire_admitted(
-    state: &DaemonState,
-    keys: &[CorpusKey],
-) -> Result<MutationGuard, &'static str> {
     let corpus_lock_wait = oplog::stage("corpus_lock_wait");
     let corpus_guard = state.lock_corpus(keys).await;
     drop(corpus_lock_wait);
     let write_lane_wait = oplog::stage("write_lane_wait");
-    let permit = state
-        .write_lane()
-        .acquire_owned()
-        .await
-        .map_err(|_| "write lane closed")?;
+    let permit = acquire_lane(state).await?;
     drop(write_lane_wait);
     Ok(MutationGuard::new(permit, corpus_guard))
 }
@@ -86,11 +75,15 @@ pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
     Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
 }
 
-/// [`acquire`] for a caller that must not wait out `Hard` debt, such as the
+/// [`acquire`] for a caller that must not wait for maintenance, such as the
 /// watcher pump, whose one task also serves the reconcile tick and the
-/// watchdog heartbeat. `Ok(None)` means debt is `Hard` and nothing started;
-/// the caller keeps the work and retries. `Soft` still charges its delay.
-pub(super) async fn acquire_unless_hard(
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard` or a maintenance pass
+/// kept the write lane for a whole [`poll_interval`]. Nothing started; the
+/// caller keeps the work and retries. `Soft` still charges its delay.
+///
+/// The wait for any other lock holder has no bound, so a write that never
+/// ends still trips the watchdog.
+pub(super) async fn acquire_or_defer(
     state: &DaemonState,
     keys: &[CorpusKey],
 ) -> Result<Option<MutationGuard>, &'static str> {
@@ -107,13 +100,28 @@ pub(super) async fn acquire_unless_hard(
             return Ok(None);
         }
     }
-    acquire_admitted(state, keys).await.map(Some)
+    let corpus_guard = state.lock_corpus(keys).await;
+    let lane = acquire_lane(state);
+    tokio::pin!(lane);
+    loop {
+        tokio::select! {
+            biased;
+            permit = &mut lane => {
+                return Ok(Some(MutationGuard::new(permit?, corpus_guard)));
+            }
+            () = tokio::time::sleep(poll_interval(&state.baseline().daemon)) => {
+                if state.maintenance_in_lane() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
-/// Whether [`acquire_unless_hard`] would refuse a write now.
+/// Whether [`acquire_or_defer`] would refuse a write now.
 pub(super) async fn defers_writes(state: &DaemonState) -> bool {
     match admission_level(state).await {
-        DebtLevel::Ok | DebtLevel::Soft => false,
+        DebtLevel::Ok | DebtLevel::Soft => state.maintenance_in_lane(),
         DebtLevel::Hard => {
             warn_deferred();
             true

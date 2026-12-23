@@ -460,6 +460,10 @@ struct DaemonStateInner {
     /// pass via `reset_defer_count`; the observable WARN-at-11 behaviour is
     /// unchanged, only the storage moved.
     defer_count: AtomicU32,
+    /// Whether a maintenance pass holds the write lane now. A pass can hold it
+    /// for longer than `watchdog_stall_secs` and beats its own heartbeat, so
+    /// the watcher pump sets its work aside instead of waiting.
+    maintenance_in_lane: std::sync::atomic::AtomicBool,
     /// Watcher activity counters (events admitted, reindex passes
     /// completed, and reindexes that upserted nothing) -- additive storage
     /// for curd 9's status surface.
@@ -743,6 +747,7 @@ impl DaemonState {
                     active_external_connections: Arc::new(AtomicUsize::new(0)),
                     active_internal_connections: Arc::new(AtomicUsize::new(0)),
                     defer_count: AtomicU32::new(0),
+                    maintenance_in_lane: std::sync::atomic::AtomicBool::new(false),
                     watcher_counters: WatcherCounters::default(),
                     last_ladder_trip: std::sync::Mutex::new(None),
                     supervisor: Arc::new(super::supervisor::Supervisor::new(
@@ -1202,6 +1207,17 @@ impl DaemonState {
     /// Increment the consecutive-defer streak and return the new value.
     pub(super) fn increment_defer_count(&self) -> u32 {
         self.inner.defer_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(super) fn set_maintenance_in_lane(&self, holds_lane: bool) {
+        self.inner
+            .maintenance_in_lane
+            .store(holds_lane, Ordering::Release);
+    }
+
+    /// Whether a maintenance pass holds the write lane now.
+    pub(super) fn maintenance_in_lane(&self) -> bool {
+        self.inner.maintenance_in_lane.load(Ordering::Acquire)
     }
 
     /// Record `count` raw notify events admitted from one debounced batch.

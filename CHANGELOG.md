@@ -24,7 +24,7 @@ for each release window.
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
-- Daemon: heavy maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
+- Daemon: heavy or long maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
 
 ### Upgrade notes
 
