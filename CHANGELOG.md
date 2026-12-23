@@ -24,6 +24,7 @@ for each release window.
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
+- Daemon: Maintenance under I/O pressure now compacts the index; before, it could finish without removing any fragment
 
 ### Upgrade notes
 
