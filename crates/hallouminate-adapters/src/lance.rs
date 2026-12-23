@@ -80,10 +80,11 @@ pub struct MaintenanceOptions {
     /// Correlates adapter stage events with the daemon's lifecycle event.
     pub maintenance_id: u64,
     pub prune_older_than: Duration,
-    /// Bounds one compaction pass to at most this many source fragments
-    /// (ADR daemon-rework-001 paced mode: a `Pace::Paced` slice runs a
-    /// bounded chunk of the backlog instead of the whole thing in one shot).
-    /// `None` preserves today's unbounded behaviour.
+    /// Ends one compaction pass once it has taken this many source fragments
+    /// (ADR daemon-rework-001 paced mode: a `Pace::Paced` slice runs a chunk
+    /// of the backlog instead of the whole thing in one shot). Lance cannot
+    /// split a compaction task, so a first task above the bound still runs.
+    /// `None` compacts the whole backlog.
     pub max_fragments_per_slice: Option<usize>,
 }
 
@@ -116,6 +117,29 @@ pub struct LanceDebt {
 fn prune_retention_secs(d: Duration) -> i64 {
     let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
     i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+/// Compaction options for one pass, bounded to `max_fragments` when set.
+///
+/// The default `hard` budget mode plans nothing when the first task exceeds
+/// the bound, so a backlog that Lance plans as one task would never shrink
+/// (issue #464). `soft` always admits the first task. The mode goes through
+/// the config map because `lancedb` does not re-export its type.
+fn compaction_options(max_fragments: Option<usize>) -> Result<lancedb::table::CompactionOptions> {
+    let Some(max_fragments) = max_fragments else {
+        return Ok(lancedb::table::CompactionOptions::default());
+    };
+    let config = HashMap::from([
+        (
+            "lance.compaction.max_source_fragments".to_string(),
+            max_fragments.to_string(),
+        ),
+        (
+            "lance.compaction.source_budget_mode".to_string(),
+            "soft".to_string(),
+        ),
+    ]);
+    lancedb::table::CompactionOptions::from_dataset_config(&config).map_err(map_lance_err)
 }
 
 /// Stable, deterministic chunk identifier derived from (file_ref, ord).
@@ -1565,6 +1589,17 @@ impl LanceStore {
     /// Returns an error if the LanceDB index-delta merge, compaction, or
     /// version-cleanup fails.
     pub async fn maintain(&self, options: MaintenanceOptions) -> Result<MaintenanceStats> {
+        self.maintain_toward(options, None).await
+    }
+
+    /// [`Self::maintain`] with another fragment size than Lance's default.
+    /// Tests use a small one, because Lance plans a backlog as several tasks
+    /// only when it fills several fragments.
+    async fn maintain_toward(
+        &self,
+        options: MaintenanceOptions,
+        target_rows_per_fragment: Option<usize>,
+    ) -> Result<MaintenanceStats> {
         // `apply_batch` refreshes the ANN and scalar indexes after every
         // merge_insert, which appends one delta index per batch. It leaves
         // the FTS and FM indexes with unindexed rows (issue #555). This merge
@@ -1589,13 +1624,14 @@ impl LanceStore {
             maintenance_id = options.maintenance_id,
             "LanceDB maintenance compaction started",
         );
+        let mut compaction = compaction_options(options.max_fragments_per_slice)?;
+        if let Some(target_rows) = target_rows_per_fragment {
+            compaction.target_rows_per_fragment = target_rows;
+        }
         let compact = self
             .table
             .optimize(lancedb::table::OptimizeAction::Compact {
-                options: lancedb::table::CompactionOptions {
-                    max_source_fragments: options.max_fragments_per_slice,
-                    ..Default::default()
-                },
+                options: compaction,
                 remap_options: None,
             })
             .await;
@@ -4240,62 +4276,75 @@ mod tests {
         );
     }
 
+    /// Issue #464: Lance plans a small-row backlog as one task. A paced slice
+    /// must compact that task although it exceeds the slice bound, and the
+    /// next slice must then find nothing left.
     #[tokio::test]
-    async fn maintain_max_fragments_per_slice_bounds_one_compaction_pass() {
-        // Two identically-seeded stores: one maintained with a tight
-        // fragment-per-slice bound, one unbounded. The bound must make the
-        // single compaction pass touch strictly fewer fragments than the
-        // unbounded pass on the same backlog (ADR daemon-rework-001 paced
-        // mode -- a bounded slice does a chunk of the backlog, not all of it).
-        async fn seed_store(dir: &std::path::Path) -> LanceStore {
-            let store =
-                LanceStore::open_or_create(dir, "BAAI/bge-small-en-v1.5", false, false, None)
-                    .await
-                    .expect("open store");
-            for i in 0..20 {
-                let pf = synthetic_prepared(&format!("/tmp/f{i}.md"), 1);
-                store.apply_batch(vec![pf]).await.expect("apply");
-            }
-            store
+    async fn bounded_maintain_compacts_a_backlog_larger_than_its_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..20 {
+            let pf = synthetic_prepared(&format!("/tmp/f{i}.md"), 1);
+            store.apply_batch(vec![pf]).await.expect("apply");
         }
 
-        let bounded_dir = tempfile::tempdir().unwrap();
-        let bounded_store = seed_store(bounded_dir.path()).await;
-        let bounded_stats = bounded_store
-            .maintain(MaintenanceOptions {
-                maintenance_id: 1,
-                prune_older_than: Duration::ZERO,
-                max_fragments_per_slice: Some(2),
-            })
-            .await
-            .expect("bounded maintain");
-
-        let unbounded_dir = tempfile::tempdir().unwrap();
-        let unbounded_store = seed_store(unbounded_dir.path()).await;
-        let unbounded_stats = unbounded_store
-            .maintain(MaintenanceOptions {
-                maintenance_id: 2,
-                prune_older_than: Duration::ZERO,
-                max_fragments_per_slice: None,
-            })
-            .await
-            .expect("unbounded maintain");
-
-        let bounded_removed = bounded_stats
-            .fragments_removed
-            .expect("bounded pass must report a fragments_removed count");
-        let unbounded_removed = unbounded_stats
-            .fragments_removed
-            .expect("unbounded pass must report a fragments_removed count");
+        let mut removed = Vec::new();
+        for maintenance_id in 1..=2 {
+            let stats = store
+                .maintain(MaintenanceOptions {
+                    maintenance_id,
+                    prune_older_than: Duration::ZERO,
+                    max_fragments_per_slice: Some(2),
+                })
+                .await
+                .expect("bounded maintain");
+            removed.push(stats.fragments_removed.expect("removal count"));
+        }
         assert!(
-            bounded_removed < unbounded_removed,
-            "max_fragments_per_slice must constrain one pass to fewer removed fragments \
-             than the unbounded pass on the same backlog: bounded {bounded_removed}, \
-             unbounded {unbounded_removed}"
+            removed[0] > 2,
+            "the first slice must compact the backlog: {removed:?}"
         );
+        assert_eq!(removed[1], 0, "the backlog is gone after one slice");
 
-        // The bounded run must still leave correct, queryable data behind.
-        assert_eq!(bounded_store.count_rows().await.unwrap(), 20);
+        assert_eq!(store.count_rows().await.unwrap(), 20);
+    }
+
+    /// The slice bound must still hold once the first task ran. A small row
+    /// target makes Lance plan the backlog as several tasks.
+    #[tokio::test]
+    async fn a_compaction_slice_leaves_later_tasks_for_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..20 {
+            let pf = synthetic_prepared(&format!("/tmp/f{i}.md"), 1);
+            store.apply_batch(vec![pf]).await.expect("apply");
+        }
+
+        let mut removed = Vec::new();
+        for (maintenance_id, max_fragments_per_slice) in [(1, Some(2)), (2, None)] {
+            let options = MaintenanceOptions {
+                maintenance_id,
+                prune_older_than: Duration::ZERO,
+                max_fragments_per_slice,
+            };
+            let stats = store
+                .maintain_toward(options, Some(4))
+                .await
+                .expect("maintain");
+            removed.push(stats.fragments_removed.expect("removal count"));
+        }
+
+        assert!(removed[0] > 0, "the first task must run: {removed:?}");
+        assert!(
+            removed[1] > removed[0],
+            "the slice must leave most of the backlog behind: {removed:?}"
+        );
     }
 
     #[tokio::test]
