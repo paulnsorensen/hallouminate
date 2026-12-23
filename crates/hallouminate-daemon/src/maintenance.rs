@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use super::backpressure::{self, PruneDue};
+use super::backpressure;
 use super::debt::{self, DebtLevel};
 use super::pressure::IoPressureProbe;
 use super::state::DaemonState;
@@ -25,7 +25,7 @@ use hallouminate_domain::indexer::ChunkStore;
 /// version's files can be deleted. Queries don't hold the write lane, so
 /// this is the only thing protecting them from a maintenance tick's version
 /// prune.
-pub(super) const PRUNE_GRACE: Duration = Duration::from_secs(300);
+pub(super) const MAINTENANCE_PRUNE_GRACE_SECS: u64 = 300;
 
 /// How long a deferred pass waits before rechecking the defer gates. The
 /// final recheck is shortened so the forced pass lands exactly on the defer
@@ -164,7 +164,6 @@ impl MaintenanceLifecycle {
             fragments_removed = stats.fragments_removed,
             fragments_added = stats.fragments_added,
             old_versions_pruned = stats.old_versions_pruned,
-            bytes_pruned = stats.bytes_pruned,
             "periodic LanceDB maintenance completed",
         );
         self.finished = true;
@@ -246,52 +245,20 @@ impl Drop for MaintenanceLifecycle {
     }
 }
 
-/// Which prunes may end an interval sleep early.
+/// Whether superseded versions may end an interval sleep early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EarlyPrune {
     Allowed,
-    /// The last pass ran for bytes. A pass rewrites the indexes, and on a large
-    /// store the replaced files alone can exceed the byte limit once their
-    /// grace ends, so bytes wait for one full interval.
-    VersionsOnly,
     /// The last pass left a prune due, so another early pass would only
     /// repeat it.
     Suspended,
 }
 
-impl EarlyPrune {
-    /// The state for the sleep after a pass that `started_by` started and that
-    /// left `still_due` behind.
-    fn after_pass(started_by: PruneDue, still_due: PruneDue) -> Self {
-        match still_due {
-            PruneDue::Versions | PruneDue::Bytes => Self::Suspended,
-            PruneDue::No => match started_by {
-                PruneDue::Bytes => Self::VersionsOnly,
-                PruneDue::No | PruneDue::Versions => Self::Allowed,
-            },
-        }
-    }
-
-    fn ends_sleep(self, due: PruneDue) -> bool {
-        match (self, due) {
-            (Self::Allowed, PruneDue::Versions | PruneDue::Bytes)
-            | (Self::VersionsOnly, PruneDue::Versions) => true,
-            (Self::Allowed, PruneDue::No)
-            | (Self::VersionsOnly, PruneDue::No | PruneDue::Bytes)
-            | (Self::Suspended, PruneDue::No | PruneDue::Versions | PruneDue::Bytes) => false,
-        }
-    }
-}
-
 /// Sleeps `total`, bumping the Maintenance heartbeat every <= 60s so the
 /// self-armed watchdog's stall window can't trip while a single long
 /// interval sleep is in flight. Returns early once maintenance has reason to
-/// run before the interval ends: Hard debt, or a due prune, which it returns.
-async fn sleep_with_heartbeat(
-    state: &DaemonState,
-    total: Duration,
-    early_prune: EarlyPrune,
-) -> PruneDue {
+/// run before the interval ends: Hard debt, or versions due for a prune.
+async fn sleep_with_heartbeat(state: &DaemonState, total: Duration, early_prune: EarlyPrune) {
     const CHUNK: Duration = Duration::from_secs(60);
     let mut remaining = total;
     while remaining > CHUNK {
@@ -299,17 +266,17 @@ async fn sleep_with_heartbeat(
         state
             .heartbeat()
             .bump(super::heartbeat::TaskName::Maintenance);
-        let due = backpressure::prune_due(state, PRUNE_GRACE).await;
+        let prune_due = backpressure::prune_is_due(state).await;
         if debt::level() == DebtLevel::Hard {
-            return PruneDue::No;
+            return;
         }
-        if early_prune.ends_sleep(due) {
-            return due;
+        match early_prune {
+            EarlyPrune::Allowed if prune_due => return,
+            EarlyPrune::Allowed | EarlyPrune::Suspended => {}
         }
         remaining -= CHUNK;
     }
     tokio::time::sleep(remaining).await;
-    PruneDue::No
 }
 
 /// Background task: sleeps `interval` (plus jitter), then runs a maintenance
@@ -325,11 +292,11 @@ pub(super) async fn maintenance_loop(
     let mut early_prune = EarlyPrune::Allowed;
     loop {
         let sleep = Duration::from_secs(jittered_sleep_secs(interval.as_secs()));
-        let started_by = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            due = sleep_with_heartbeat(&state, sleep, early_prune) => due,
-        };
+            _ = sleep_with_heartbeat(&state, sleep, early_prune) => {}
+        }
         let due_since = tokio::time::Instant::now();
         let defer_bound = Duration::from_secs(state.baseline().daemon.defer_bound_secs);
         let mut pace = Pace::Full;
@@ -417,8 +384,11 @@ pub(super) async fn maintenance_loop(
         if tick == MaintenanceTick::Stop {
             break;
         }
-        let still_due = backpressure::prune_due(&state, PRUNE_GRACE).await;
-        early_prune = EarlyPrune::after_pass(started_by, still_due);
+        early_prune = if backpressure::prune_is_due(&state).await {
+            EarlyPrune::Suspended
+        } else {
+            EarlyPrune::Allowed
+        };
     }
 }
 
@@ -464,7 +434,7 @@ impl DaemonState {
                     store
                         .maintain(MaintenanceOptions {
                             maintenance_id,
-                            prune_older_than: PRUNE_GRACE,
+                            prune_older_than: Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS),
                             max_fragments_per_slice,
                         })
                         .await
@@ -1008,7 +978,6 @@ pub(super) mod tests {
             fragments_removed,
             fragments_added: Some(1),
             old_versions_pruned: Some(0),
-            bytes_pruned: Some(0),
         }
     }
 
@@ -1295,26 +1264,6 @@ pub(super) mod tests {
         cancel.cancel();
         task.await.expect("maintenance_loop task");
         debt::OBSERVED.record(DebtLevel::Ok);
-    }
-
-    /// A pass rewrites the indexes, so on a large store it can supersede
-    /// enough bytes to make the next pass due as soon as the grace ends.
-    #[test]
-    fn a_pass_for_bytes_starts_no_second_pass_for_bytes_in_the_next_interval() {
-        let after_bytes = EarlyPrune::after_pass(PruneDue::Bytes, PruneDue::No);
-        assert!(!after_bytes.ends_sleep(PruneDue::Bytes));
-        assert!(after_bytes.ends_sleep(PruneDue::Versions));
-
-        let after_interval = EarlyPrune::after_pass(PruneDue::No, PruneDue::No);
-        assert!(after_interval.ends_sleep(PruneDue::Bytes));
-        assert!(after_interval.ends_sleep(PruneDue::Versions));
-        assert!(!after_interval.ends_sleep(PruneDue::No));
-
-        for due in [PruneDue::Versions, PruneDue::Bytes] {
-            let repeats = EarlyPrune::after_pass(PruneDue::No, due);
-            assert!(!repeats.ends_sleep(PruneDue::Versions));
-            assert!(!repeats.ends_sleep(PruneDue::Bytes));
-        }
     }
 
     #[test]

@@ -53,9 +53,9 @@
       "groupName": "text processing"
     },
     {
-      "description": "arrow and lance must match the majors that lancedb is built on, so the coupled bump arrives as one PR",
+      "description": "arrow must match the arrow major that lancedb re-exports, so the coupled bump arrives as one PR",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["lancedb", "lance", "arrow"],
+      "matchPackageNames": ["lancedb", "arrow"],
       "groupName": "lance storage"
     },
     {
