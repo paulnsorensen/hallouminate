@@ -24,6 +24,7 @@ for each release window.
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
+- Daemon: `daemon status` answers from any directory, without repository discovery, so a large workspace or a repository without Hallouminate config no longer delays or fails it
 
 ### Upgrade notes
 

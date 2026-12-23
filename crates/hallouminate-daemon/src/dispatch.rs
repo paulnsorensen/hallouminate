@@ -84,12 +84,14 @@ pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse
     // `state.baseline_xdg_path()` carries the baseline's source path (the
     // XDG path, or the `--config PATH` override) so scalar-conflict
     // messages name the file the user actually has to edit — AC #7.
-    // Shutdown and Ping are config-independent control ops: handle them
-    // before `resolve_for_cwd` so a stop request (or a liveness / version
-    // probe) works even when the client's cwd has no discoverable repo
-    // config. Ping reports the daemon binary's build identity (Curd C) so the MCP
-    // bootstrap can detect cross-version skew; that probe must succeed
-    // regardless of the probing client's cwd, hence the early return.
+    // Shutdown, Ping, and Status are config-independent control ops: handle
+    // them before `resolve_for_cwd` so a stop request (or a liveness /
+    // version / health probe) works even when the client's cwd has no
+    // discoverable repo config. Ping reports the daemon binary's build
+    // identity (Curd C) so the MCP bootstrap can detect cross-version skew;
+    // that probe must succeed regardless of the probing client's cwd, hence
+    // the early return. Status reports daemon-wide state, so repository
+    // discovery could only delay it or fail it.
     if let DaemonRequestPayload::Shutdown = req.payload {
         let _operation = oplog::stage("operation");
         state.shutdown_token().cancel();
@@ -100,6 +102,10 @@ pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse
         return DaemonResponse::ok(&PongResult {
             version: BUILD_IDENTITY.to_string(),
         });
+    }
+    if let DaemonRequestPayload::Status = req.payload {
+        let _operation = oplog::stage("operation");
+        return DaemonResponse::ok(&status::report(state));
     }
     let layout = stage_layout(&req.payload);
     let resolve = oplog::stage(match layout {
@@ -147,7 +153,10 @@ pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse
         DaemonRequestPayload::CorpusStats { corpus } => {
             handle_corpus_stats(state, &effective, &layers, &req_cwd, corpus).await
         }
-        DaemonRequestPayload::Status => DaemonResponse::ok(&status::report(state)),
+        DaemonRequestPayload::Status => {
+            // Handled before `resolve_for_cwd` above; unreachable here.
+            DaemonResponse::ok(&status::report(state))
+        }
         DaemonRequestPayload::Shutdown => {
             // Handled before `resolve_for_cwd` above; unreachable here.
             DaemonResponse::ok(&"stopping")
@@ -3437,6 +3446,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dispatch_status_skips_repository_discovery() {
+        // A `.git` boundary without a config layer makes `resolve_for_cwd`
+        // fail, so a report from here proves that status never ran it.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("unconfigured");
+        std::fs::create_dir_all(repo_root.join(".git")).expect("mkdir .git");
+        let state = state_with_ground(&tmp.path().join("ground"), "").await;
+
+        let req = DaemonRequest::new(repo_root, DaemonRequestPayload::Status);
+        match dispatch(&state, req).await {
+            DaemonResponse::Ok { result } => {
+                serde_json::from_value::<crate::ipc::StatusReport>(result)
+                    .expect("status must return a StatusReport");
+            }
+            DaemonResponse::Err { kind, message } => {
+                panic!("status must succeed regardless of cwd; got {kind:?}: {message}");
+            }
+        }
+    }
     #[tokio::test]
     async fn dispatch_above_all_repos_falls_back_to_baseline_corpora() {
         // Issue #102: a `cwd` whose ancestry contains neither `.hallouminate/`
