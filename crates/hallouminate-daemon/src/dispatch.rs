@@ -1970,6 +1970,42 @@ pub(super) async fn index_single_file_with_content(
     apply_file_plan(file_plan, store, registry, corpus, &[(&file_ref, bytes)]).await
 }
 
+/// One file the watcher read without following symlinks, ready to index.
+pub(super) struct ChangedFile {
+    pub(super) path: PathBuf,
+    pub(super) bytes: Vec<u8>,
+    pub(super) mtime: std::time::SystemTime,
+}
+
+/// Reindex several changed files of one corpus through one `apply` call, so
+/// the store commits once for the whole group. Each file keeps the gates of
+/// [`index_single_file_with_content`].
+///
+/// The first failure fails the whole call. `apply` can commit some files
+/// before it fails, and a repeated call skips those as unchanged.
+pub(super) async fn index_changed_files(
+    store: &LanceStore,
+    registry: &HandlerRegistry,
+    corpus: &CorpusConfig,
+    files: &[ChangedFile],
+) -> anyhow::Result<ApplyStats> {
+    let mut group_plan = IndexPlan::default();
+    let mut file_refs: Vec<FileRef> = Vec::with_capacity(files.len());
+    for ChangedFile { path, bytes, mtime } in files {
+        file_refs.push(
+            plan_file_with_content(store, corpus, path, bytes, *mtime, &mut group_plan).await?,
+        );
+    }
+    if group_plan.upserts.is_empty() && group_plan.mtime_touches.is_empty() {
+        return Ok(ApplyStats::default());
+    }
+    let mut precomputed: Vec<(&FileRef, &[u8])> = Vec::with_capacity(files.len());
+    for (file_ref, file) in file_refs.iter().zip(files) {
+        precomputed.push((file_ref, &file.bytes));
+    }
+    apply_file_plan(group_plan, store, registry, corpus, &precomputed).await
+}
+
 /// Reindex several files the daemon controls through ONE `apply` call, so the
 /// store commits (and refreshes its search indexes) once per batch instead of
 /// once per file. Each file keeps the per-file content-hash gate and mtime
