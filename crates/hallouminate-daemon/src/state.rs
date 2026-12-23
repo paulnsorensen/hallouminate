@@ -487,8 +487,8 @@ struct DaemonStateInner {
     /// Test override for the uid that mutating peers must match.
     #[cfg(unix)]
     authorized_uid: std::sync::OnceLock<u32>,
-    /// Test override for the maintenance debt level that the mutation gate reads.
-    debt_level: std::sync::OnceLock<super::debt::DebtLevel>,
+    /// Test override that makes the mutation gate read `Hard` maintenance debt.
+    hard_debt_forced: std::sync::atomic::AtomicBool,
     /// Requests that connection handlers started to dispatch.
     #[cfg(feature = "test-hooks")]
     dispatched: std::sync::atomic::AtomicU64,
@@ -758,7 +758,7 @@ impl DaemonState {
                     shutdown,
                     #[cfg(unix)]
                     authorized_uid: std::sync::OnceLock::new(),
-                    debt_level: std::sync::OnceLock::new(),
+                    hard_debt_forced: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(feature = "test-hooks")]
                     dispatched: std::sync::atomic::AtomicU64::new(0),
                 }
@@ -830,17 +830,30 @@ impl DaemonState {
     }
 
     /// Makes the mutation gate of this daemon read `Hard` maintenance debt.
-    /// Integration tests use this to reach the retryable outcome without a
-    /// process-wide debt observation. The first call wins.
-    #[cfg(feature = "test-hooks")]
+    /// Tests use this to reach the `Hard` outcomes without a process-wide
+    /// debt observation.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn force_hard_debt_for_tests(&self) {
-        let _ = self.inner.debt_level.set(super::debt::DebtLevel::Hard);
+        self.inner
+            .hard_debt_forced
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Ends [`Self::force_hard_debt_for_tests`]: the gate reads real debt again.
+    #[cfg(test)]
+    pub(crate) fn clear_forced_hard_debt(&self) {
+        self.inner
+            .hard_debt_forced
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Debt level that a test forced, if any.
     pub(crate) fn forced_debt_level(&self) -> Option<super::debt::DebtLevel> {
-        self.inner.debt_level.get().copied()
+        self.inner
+            .hard_debt_forced
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(super::debt::DebtLevel::Hard)
     }
 
     /// Counts a request that a connection handler starts to dispatch.

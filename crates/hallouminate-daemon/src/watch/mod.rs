@@ -1445,8 +1445,10 @@ struct PumpConfig {
 /// Runs the watcher pump loop: reconciles `pump` against the registry on
 /// every registry-changed signal and on each reconcile tick, reloads
 /// repo-layer config on tick, and drains `pending` into
-/// `process_change_batch` after each iteration. Runs until `state`'s
-/// shutdown token is cancelled.
+/// `process_change_batch` after each iteration. While maintenance debt is
+/// `Hard`, changed paths stay in `pending` and one timer retries them all;
+/// the pump itself never waits for debt. Runs until `state`'s shutdown token
+/// is cancelled.
 async fn run_pump(
     state: DaemonState,
     mut pump: PumpState,
@@ -1466,6 +1468,8 @@ async fn run_pump(
         config.reconcile_interval,
     );
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let retry_interval = super::backpressure::poll_interval(&state.baseline().daemon);
+    let mut retry_at: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -1497,8 +1501,15 @@ async fn run_pump(
             }
             // `notify_one()` carries a permit, so this is cancel-safe:
             // a wake that lands while this arm isn't being polled is
-            // still observed the next time this select! runs it.
-            () = wake.notified() => {}
+            // still observed the next time this select! runs it. Disabled
+            // while paths wait out `Hard` debt, so an event storm cannot
+            // turn into a probe storm.
+            () = wake.notified(), if retry_at.is_none() => {}
+            () = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
+                if retry_at.is_some() =>
+            {
+                retry_at = None;
+            }
             // Quiet-pump heartbeat: bumps the watchdog on a fixed
             // cadence even when no wake ever arrives, bounding how
             // stale the process looks to external liveness checks.
@@ -1525,6 +1536,16 @@ async fn run_pump(
             pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
             last_reconciled = state.watch_registry().generation();
         }
+        // Probe before the drain: paths left in `pending` keep coalescing with
+        // new events, and an overflow cannot trigger a rescan on every retry.
+        let has_pending = !pending
+            .lock()
+            .expect("watch pending-paths mutex")
+            .is_empty();
+        if has_pending && super::backpressure::defers_writes(&state).await {
+            retry_at = Some(tokio::time::Instant::now() + retry_interval);
+            continue;
+        }
         let (paths, overflow) = {
             let mut pending = pending.lock().expect("watch pending-paths mutex");
             (
@@ -1538,7 +1559,15 @@ async fn run_pump(
             last_reconciled = state.watch_registry().generation();
         }
         if !paths.is_empty() {
-            process_change_batch(&state, &pump.roots, paths, &mut failures, &mut churn).await;
+            let deferred =
+                process_change_batch(&state, &pump.roots, paths, &mut failures, &mut churn).await;
+            if !deferred.is_empty() {
+                let mut pending = pending.lock().expect("watch pending-paths mutex");
+                for path in deferred {
+                    pending.insert_bounded(path);
+                }
+                retry_at = Some(tokio::time::Instant::now() + retry_interval);
+            }
         }
     }
 }
@@ -1657,6 +1686,17 @@ struct PendingPaths {
     overflow: bool,
 }
 
+impl PendingPaths {
+    /// Adds `path`, or marks `overflow` when the set is full.
+    fn insert_bounded(&mut self, path: PathBuf) {
+        if self.paths.len() < MAX_PENDING_PATHS || self.paths.contains(&path) {
+            self.paths.insert(path);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
 impl std::ops::Deref for PendingPaths {
     type Target = std::collections::HashSet<PathBuf>;
 
@@ -1700,11 +1740,7 @@ fn record_pending(
             continue;
         }
         for path in &event.paths {
-            if pending.paths.len() < MAX_PENDING_PATHS || pending.paths.contains(path) {
-                pending.paths.insert(path.clone());
-            } else {
-                pending.overflow = true;
-            }
+            pending.insert_bounded(path.clone());
         }
     }
 }
@@ -1804,6 +1840,14 @@ fn resolve_registration_config(
     resolved
 }
 
+/// What one changed path needs from the pump afterwards.
+enum PathOutcome {
+    /// The attempt ended; the registry ledger owns any failed work.
+    Handled(IdleClock),
+    /// Maintenance debt is `Hard`. Nothing was written, so retry the path.
+    Deferred,
+}
+
 /// Reindex/prune every distinct path in one debounced batch. Holds a
 /// connection guard for the whole batch and stamps the activity clock
 /// afterward, mirroring `catch_up_index` (dispatch.rs) and
@@ -1812,25 +1856,39 @@ fn resolve_registration_config(
 /// touches neither an embedder nor the clock) can run while idle-exit tears
 /// the process down mid-write, releasing the single-instance flock under a
 /// live LanceDB writer (ADR-003).
+///
+/// Beats the pump heartbeat after each finished path, so a long batch that
+/// makes progress stays alive and a stuck path still trips the watchdog.
+/// Stops at the first path refused for `Hard` debt and returns it with the
+/// rest of the batch: the gate is daemon-wide, so the others would wait too.
 async fn process_change_batch(
     state: &DaemonState,
     roots: &[WatchRoot],
     paths: Vec<PathBuf>,
     failures: &mut FailureCoalescer,
     churn: &mut ChurnTracker,
-) {
+) -> Vec<PathBuf> {
     let _conn = state.enter_connection(WorkClass::Internal);
-    let mut restarts_idle_clock = false;
-    for path in &paths {
-        let path = canonical_event_path(roots, path);
-        restarts_idle_clock |= handle_changed_path(state, roots, &path, failures, churn).await;
+    let mut idle_clock = IdleClock::Keep;
+    let mut deferred = Vec::new();
+    let mut paths = paths.into_iter();
+    while let Some(path) = paths.next() {
+        let canonical = canonical_event_path(roots, &path);
+        match handle_changed_path(state, roots, &canonical, failures, churn).await {
+            PathOutcome::Handled(IdleClock::Restart) => idle_clock = IdleClock::Restart,
+            PathOutcome::Handled(IdleClock::Keep) => {}
+            PathOutcome::Deferred => {
+                deferred.push(path);
+                deferred.extend(paths);
+                break;
+            }
+        }
+        state
+            .heartbeat()
+            .bump(super::heartbeat::TaskName::WatcherPump);
     }
-    let idle_clock = if restarts_idle_clock {
-        IdleClock::Restart
-    } else {
-        IdleClock::Keep
-    };
     state.touch_activity(WorkClass::Internal, idle_clock);
+    deferred
 }
 
 /// Reindex (or prune) one changed path, resolving its owning registration(s)
@@ -1844,9 +1902,9 @@ async fn handle_changed_path(
     path: &Path,
     failures: &mut FailureCoalescer,
     churn: &mut ChurnTracker,
-) -> bool {
+) -> PathOutcome {
     let Some(owner) = owning_corpus(roots, path) else {
-        return false;
+        return PathOutcome::Handled(IdleClock::Keep);
     };
     let matches = state.watch_registry().registrations_for_root(owner);
     let (corpus, cfg) = resolve_registration_config(state, owner, matches, path);
@@ -1854,7 +1912,7 @@ async fn handle_changed_path(
         Ok(resources) => resources,
         Err(error) => {
             tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: resources unavailable");
-            return false;
+            return PathOutcome::Handled(IdleClock::Keep);
         }
     };
     let store = resources.store.clone();
@@ -1870,14 +1928,15 @@ async fn handle_changed_path(
             path = %path.display(),
             "watcher: skipped event, mtime matches last-indexed snapshot",
         );
-        return false;
+        return PathOutcome::Handled(IdleClock::Keep);
     }
     let lock_keys = path_lock_keys(&corpus, path);
-    let guard = match state.acquire_mutation_guard(&lock_keys).await {
-        Ok(g) => g,
+    let guard = match super::backpressure::acquire_unless_hard(state, &lock_keys).await {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return PathOutcome::Deferred,
         Err(e) => {
             tracing::warn!(target: "hallouminate::daemon", error = %e, "watcher: lock failed");
-            return false;
+            return PathOutcome::Handled(IdleClock::Keep);
         }
     };
     let mut restarts_idle_clock = false;
@@ -1903,7 +1962,7 @@ async fn handle_changed_path(
                     &format!("{e:?}"),
                     "watcher: skipping reindex, no-follow read failed",
                 );
-                return false;
+                return PathOutcome::Handled(IdleClock::Keep);
             }
         };
         let registry = state.make_registry();
@@ -1969,7 +2028,11 @@ async fn handle_changed_path(
         }
     }
     drop(guard);
-    restarts_idle_clock
+    PathOutcome::Handled(if restarts_idle_clock {
+        IdleClock::Restart
+    } else {
+        IdleClock::Keep
+    })
 }
 
 /// Logs a per-path watcher failure through `failures`: `warn` on the first
@@ -3732,6 +3795,189 @@ mod tests {
             u64::MAX,
             "delete-only watcher work must not reset the idle-exit window",
         );
+    }
+
+    /// Opens a daemon whose mutation gate always reads `Hard`, with automatic
+    /// maintenance enabled so the gate does not downgrade the level.
+    async fn open_with_lasting_hard_debt(tmp: &tempfile::TempDir) -> DaemonState {
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        cfg.daemon.debt_cache_ttl_secs = 1;
+        cfg.daemon.idle_exit_secs = 0;
+        let state = DaemonState::open(cfg, None).await.expect("open");
+        state.force_hard_debt_for_tests();
+        state
+    }
+
+    fn seeded_wiki(tmp: &tempfile::TempDir, files: usize) -> (WatchRoot, Vec<PathBuf>) {
+        let wiki = tmp.path().join("wiki");
+        std::fs::create_dir_all(&wiki).expect("mkdir wiki");
+        let wiki = wiki.canonicalize().expect("canonicalize wiki");
+        let mut paths = Vec::new();
+        for index in 0..files {
+            let path = wiki.join(format!("note-{index}.md"));
+            std::fs::write(&path, format!("# Note {index}\n\nbody {index}\n")).expect("seed");
+            paths.push(path);
+        }
+        let corpus = corpus("wiki", wiki.to_str().unwrap(), &["**/*.md"]);
+        let root = build_watch_root(&corpus, wiki.to_str().unwrap()).expect("watch root");
+        (root, paths)
+    }
+
+    fn spawn_pump_with(
+        state: &DaemonState,
+        root: WatchRoot,
+        paths: &[PathBuf],
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<PendingPaths>>,
+    ) {
+        let mut waiting = PendingPaths::default();
+        waiting.extend(paths.iter().cloned());
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(waiting));
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        wake.notify_one();
+        let mut pump = PumpState::test_default();
+        pump.roots = vec![root];
+        let task = tokio::spawn(run_pump(
+            state.clone(),
+            pump,
+            wake,
+            pending.clone(),
+            TaskTracker::new(),
+            PumpConfig {
+                reconcile_interval: Duration::from_secs(3600),
+                failure_reminder: Duration::ZERO,
+                churn_warn_at: u32::MAX,
+                churn_act_at: u32::MAX,
+            },
+            state.watch_registry().generation(),
+        ));
+        (task, pending)
+    }
+
+    fn pump_epoch(state: &DaemonState) -> u64 {
+        state
+            .heartbeat()
+            .epoch(crate::heartbeat::TaskName::WatcherPump)
+    }
+
+    /// Thirteen changed files used to cost 13 x `hard_block_wait_secs` (390 s)
+    /// without a heartbeat, which trips the 300 s watchdog.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lasting_hard_debt_parks_changed_paths_and_keeps_the_pump_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = open_with_lasting_hard_debt(&tmp).await;
+        let (root, paths) = seeded_wiki(&tmp, 13);
+        let (task, pending) = spawn_pump_with(&state, root, &paths);
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pump_epoch(&state) < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the pump must keep completing cycles while debt stays Hard");
+
+        state.shutdown_token().cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a parked pump must stop promptly")
+            .expect("pump task");
+        let waiting = pending.lock().expect("pending mutex");
+        assert_eq!(waiting.len(), 13, "parked paths must not be dropped");
+        assert!(!waiting.overflow, "parking must not force a full rescan");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parked_paths_are_indexed_after_hard_debt_clears() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = open_with_lasting_hard_debt(&tmp).await;
+        let (root, paths) = seeded_wiki(&tmp, 3);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        let (task, pending) = spawn_pump_with(&state, root, &paths);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pump_epoch(&state) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the pump must retry while debt stays Hard");
+        assert_eq!(pending.lock().expect("pending mutex").len(), 3);
+        state.clear_forced_hard_debt();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for path in &paths {
+                let file_ref = path.to_str().expect("UTF-8 path");
+                while state
+                    .store()
+                    .get_file_snapshot(&key, file_ref)
+                    .await
+                    .expect("snapshot query")
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        })
+        .await
+        .expect("every parked path must be indexed once debt clears");
+
+        state.shutdown_token().cancel();
+        task.await.expect("pump task");
+    }
+
+    #[tokio::test]
+    async fn process_change_batch_returns_every_path_it_could_not_admit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = open_with_lasting_hard_debt(&tmp).await;
+        let (root, paths) = seeded_wiki(&tmp, 2);
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        let deferred =
+            process_change_batch(&state, &[root], paths.clone(), &mut failures, &mut churn).await;
+
+        assert_eq!(deferred, paths);
+        assert_eq!(
+            pump_epoch(&state),
+            0,
+            "a refused path is not progress and must not beat",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_change_batch_beats_once_per_finished_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        cfg.daemon.idle_exit_secs = 0;
+        let state = DaemonState::open(cfg, None).await.expect("open");
+        let (root, paths) = seeded_wiki(&tmp, 3);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        let roots = [root];
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        let held = state.lock_corpus(&[key]).await;
+        let stuck = tokio::time::timeout(
+            Duration::from_millis(300),
+            process_change_batch(&state, &roots, paths.clone(), &mut failures, &mut churn),
+        )
+        .await;
+        assert!(stuck.is_err(), "the held corpus lock must block the batch");
+        assert_eq!(
+            pump_epoch(&state),
+            0,
+            "a stuck path must not beat, or the watchdog misses a real hang",
+        );
+        drop(held);
+
+        let deferred = process_change_batch(&state, &roots, paths, &mut failures, &mut churn).await;
+        assert_eq!(deferred, Vec::<PathBuf>::new());
+        assert_eq!(pump_epoch(&state), 3);
     }
 
     /// `watch.catch_up_concurrency` from config must reach admission: with a

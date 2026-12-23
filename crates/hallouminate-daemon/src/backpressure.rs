@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use hallouminate_domain::common::CorpusKey;
 use tokio::sync::OwnedSemaphorePermit;
 
+use hallouminate_config::DaemonConfig;
+
 use super::debt::{self, DebtLevel, MaintenanceDebt};
 use super::oplog;
 use super::state::{DaemonState, MutationGuard};
@@ -39,6 +41,15 @@ pub(super) async fn acquire(
     let debt_gate_wait = oplog::stage("debt_gate_wait");
     await_debt_gate(state).await?;
     drop(debt_gate_wait);
+    acquire_admitted(state, keys).await
+}
+
+/// The corpus lock, then the write-lane permit, for a caller that already
+/// passed the debt gate.
+async fn acquire_admitted(
+    state: &DaemonState,
+    keys: &[CorpusKey],
+) -> Result<MutationGuard, &'static str> {
     let corpus_lock_wait = oplog::stage("corpus_lock_wait");
     let corpus_guard = state.lock_corpus(keys).await;
     drop(corpus_lock_wait);
@@ -60,14 +71,68 @@ pub(super) async fn acquire(
 /// same corpus head-of-line-blocks behind it for up to `hard_block_wait_secs`.
 pub(super) async fn await_debt_gate(state: &DaemonState) -> Result<(), &'static str> {
     let daemon_cfg = &state.baseline().daemon;
-    let maintenance_disabled = daemon_cfg.maintenance_interval_secs == 0;
     gate(
-        || probe_admitting_hard_debt_without_maintenance(state, maintenance_disabled),
+        || admission_level(state),
         Duration::from_millis(daemon_cfg.debt_soft_delay_ms),
         Duration::from_secs(daemon_cfg.hard_block_wait_secs),
-        Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1)),
+        poll_interval(daemon_cfg),
     )
     .await
+}
+
+/// Gap between two debt probes while `Hard` lasts: the debt-cache TTL, since
+/// a faster poll could only hit the cache.
+pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
+    Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
+}
+
+/// [`acquire`] for a caller that must not wait out `Hard` debt, such as the
+/// watcher pump, whose one task also serves the reconcile tick and the
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard` and nothing started;
+/// the caller keeps the work and retries. `Soft` still charges its delay.
+pub(super) async fn acquire_unless_hard(
+    state: &DaemonState,
+    keys: &[CorpusKey],
+) -> Result<Option<MutationGuard>, &'static str> {
+    match admission_level(state).await {
+        DebtLevel::Ok => {}
+        DebtLevel::Soft => {
+            tokio::time::sleep(Duration::from_millis(
+                state.baseline().daemon.debt_soft_delay_ms,
+            ))
+            .await;
+        }
+        DebtLevel::Hard => {
+            warn_deferred();
+            return Ok(None);
+        }
+    }
+    acquire_admitted(state, keys).await.map(Some)
+}
+
+/// Whether [`acquire_unless_hard`] would refuse a write now.
+pub(super) async fn defers_writes(state: &DaemonState) -> bool {
+    match admission_level(state).await {
+        DebtLevel::Ok | DebtLevel::Soft => false,
+        DebtLevel::Hard => {
+            warn_deferred();
+            true
+        }
+    }
+}
+
+fn warn_deferred() {
+    if HARD_DEBT_DEFER_WARN.should_log() {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            "maintenance debt is Hard; watcher changes wait until maintenance catches up",
+        );
+    }
+}
+
+async fn admission_level(state: &DaemonState) -> DebtLevel {
+    let maintenance_disabled = state.baseline().daemon.maintenance_interval_secs == 0;
+    probe_admitting_hard_debt_without_maintenance(state, maintenance_disabled).await
 }
 
 /// The write-lane permit alone, for a caller that already cleared
@@ -154,6 +219,7 @@ impl WarnThrottle {
 static DEBT_READ_FAILURE_WARN: WarnThrottle = WarnThrottle::new();
 static HARD_DEBT_NO_MAINTENANCE_WARN: WarnThrottle = WarnThrottle::new();
 static HARD_DEBT_BLOCK_WARN: WarnThrottle = WarnThrottle::new();
+static HARD_DEBT_DEFER_WARN: WarnThrottle = WarnThrottle::new();
 
 /// Re-reads real debt from the store, classifies it, and records the fresh
 /// level into `debt::OBSERVED`. Used by the mutation gate's cache-miss path
