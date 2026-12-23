@@ -1589,6 +1589,17 @@ impl LanceStore {
     /// Returns an error if the LanceDB index-delta merge, compaction, or
     /// version-cleanup fails.
     pub async fn maintain(&self, options: MaintenanceOptions) -> Result<MaintenanceStats> {
+        self.maintain_toward(options, None).await
+    }
+
+    /// [`Self::maintain`] with another fragment size than Lance's default.
+    /// Tests use a small one, because Lance plans a backlog as several tasks
+    /// only when it fills several fragments.
+    async fn maintain_toward(
+        &self,
+        options: MaintenanceOptions,
+        target_rows_per_fragment: Option<usize>,
+    ) -> Result<MaintenanceStats> {
         // `apply_batch` refreshes the ANN and scalar indexes after every
         // merge_insert, which appends one delta index per batch. It leaves
         // the FTS and FM indexes with unindexed rows (issue #555). This merge
@@ -1613,10 +1624,14 @@ impl LanceStore {
             maintenance_id = options.maintenance_id,
             "LanceDB maintenance compaction started",
         );
+        let mut compaction = compaction_options(options.max_fragments_per_slice)?;
+        if let Some(target_rows) = target_rows_per_fragment {
+            compaction.target_rows_per_fragment = target_rows;
+        }
         let compact = self
             .table
             .optimize(lancedb::table::OptimizeAction::Compact {
-                options: compaction_options(options.max_fragments_per_slice)?,
+                options: compaction,
                 remap_options: None,
             })
             .await;
@@ -4312,18 +4327,17 @@ mod tests {
         }
 
         let mut removed = Vec::new();
-        for max_fragments in [Some(2), None] {
-            let mut options = compaction_options(max_fragments).expect("valid options");
-            options.target_rows_per_fragment = 4;
+        for (maintenance_id, max_fragments_per_slice) in [(1, Some(2)), (2, None)] {
+            let options = MaintenanceOptions {
+                maintenance_id,
+                prune_older_than: Duration::ZERO,
+                max_fragments_per_slice,
+            };
             let stats = store
-                .table
-                .optimize(lancedb::table::OptimizeAction::Compact {
-                    options,
-                    remap_options: None,
-                })
+                .maintain_toward(options, Some(4))
                 .await
-                .expect("compact");
-            removed.push(stats.compaction.expect("compaction ran").fragments_removed);
+                .expect("maintain");
+            removed.push(stats.fragments_removed.expect("removal count"));
         }
 
         assert!(removed[0] > 0, "the first task must run: {removed:?}");
