@@ -21,7 +21,7 @@ for each release window.
 - Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
 - Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a new or moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
-- Daemon: `daemon status` shows how many changed files wait, how long the queue has not been empty, how long maintenance has blocked writes, and recent watchdog aborts; the daemon logs a warning when files or writes wait longer than `[daemon].watchdog_stall_secs`
+- Daemon: `daemon status` shows how many changed files wait (not the folders that wait for a rescan after a very large burst), how long the queue has not been empty, how long maintenance has blocked writes, and recent watchdog aborts; the daemon logs a warning when changed files wait, or maintenance blocks writes, longer than `[daemon].watchdog_stall_secs`
 
 ### Fixed
 
@@ -34,6 +34,7 @@ for each release window.
 - Daemon: `daemon status` answers from any directory, without repository discovery, so a large workspace or a repository without Hallouminate config no longer delays or fails it
 - Daemon: Maintenance under I/O pressure now compacts the index; before, it could finish without removing any fragment
 - Daemon: on macOS, `daemon stop` and `daemon restart` no longer hang forever when the daemon closes its socket while the command checks it
+- Daemon: `daemon stop` and `daemon restart` now end the old process even when a file read in it never returns; before, they reported success and the process stayed alive
 
 ### Upgrade notes
 

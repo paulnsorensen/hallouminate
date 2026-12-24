@@ -79,8 +79,8 @@ pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
 
 /// [`acquire`] for a caller that must not wait out `Hard` debt, such as the
 /// watcher pump, whose one task also serves the reconcile tick. `Ok(None)`
-/// means debt is `Hard`: nothing started, so the caller keeps the work and
-/// retries. `Soft` still charges its delay.
+/// means debt is `Hard` or the daemon shuts down: nothing started, so the
+/// caller keeps the work. `Soft` still charges its delay.
 pub(super) async fn acquire_or_defer(
     state: &DaemonState,
     keys: &[CorpusKey],
@@ -98,9 +98,18 @@ pub(super) async fn acquire_or_defer(
             return Ok(None);
         }
     }
-    let corpus_guard = state.lock_corpus(keys).await;
-    let permit = acquire_lane(state).await?;
-    Ok(Some(MutationGuard::new(permit, corpus_guard)))
+    let locks = async {
+        let corpus_guard = state.lock_corpus(keys).await;
+        let permit = acquire_lane(state).await?;
+        Ok(Some(MutationGuard::new(permit, corpus_guard)))
+    };
+    // Shutdown releases the daemon lock without a wait for the watcher, so a
+    // write that starts later could overlap with the next daemon.
+    tokio::select! {
+        biased;
+        () = state.shutdown_token().cancelled() => Ok(None),
+        guard = locks => guard,
+    }
 }
 
 /// Whether [`acquire_or_defer`] would refuse a write now.

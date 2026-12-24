@@ -1789,14 +1789,14 @@ mod tests {
             let release = Arc::clone(&release);
             runtime.spawn(async move { release.wait() });
         }
-        rx.recv_timeout(Duration::from_secs(10))
-            .expect("a frozen runtime must trip the watchdog");
+        let tripped = rx.recv_timeout(Duration::from_secs(10));
+        // Before the assertion: a runtime drop waits for its blocked workers.
+        release.wait();
+        tripped.expect("a frozen runtime must trip the watchdog");
         assert!(
             trip_path.exists(),
             "the trip must be on disk for the next boot"
         );
-
-        release.wait();
         state.shutdown_token().cancel();
     }
 

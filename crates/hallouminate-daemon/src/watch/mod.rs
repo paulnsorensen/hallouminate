@@ -4399,6 +4399,34 @@ mod tests {
         assert_eq!(deferred, paths);
     }
 
+    /// The daemon lock is free soon after shutdown, so a waiting write must
+    /// not start then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ends_the_wait_for_a_busy_write_lane() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let (root, mut paths) = seeded_wiki(&tmp, 2);
+        paths.sort_unstable();
+        let busy = state.write_lane().acquire_owned().await.expect("lane");
+        let mut failures = disabled_coalescer();
+        let roots = [root];
+        let batch = process_change_batch(&state, &roots, paths.clone(), &mut failures);
+        tokio::pin!(batch);
+        tokio::time::timeout(Duration::from_millis(500), &mut batch)
+            .await
+            .expect_err("the batch must wait for the lane");
+
+        state.shutdown_token().cancel();
+        drop(busy);
+
+        let deferred = tokio::time::timeout(Duration::from_secs(5), batch)
+            .await
+            .expect("shutdown must end the wait");
+        assert_eq!(deferred, paths);
+        assert_eq!(state.watcher_counters_snapshot(), (0, 0, 0));
+    }
+
     /// A group holds the write lane while it embeds, so large files must not
     /// pile up in one group.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
