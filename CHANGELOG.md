@@ -32,6 +32,7 @@ for each release window.
 - Daemon: changes below ignored or excluded directories no longer write to the index; before, the watcher indexed markdown files there and the next scan removed them
 - Daemon: `daemon status` answers from any directory, without repository discovery, so a large workspace or a repository without Hallouminate config no longer delays or fails it
 - Daemon: Maintenance under I/O pressure now compacts the index; before, it could finish without removing any fragment
+- Daemon: on macOS, `daemon stop` and `daemon restart` no longer hang forever when the daemon closes its socket while the command checks it
 
 ### Upgrade notes
 
