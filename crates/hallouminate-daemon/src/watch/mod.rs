@@ -7041,7 +7041,6 @@ body
                 &state,
                 std::sync::Arc::new(tokio::sync::Notify::new()),
                 std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default())),
-                false,
             )
             .expect("open inotify"),
         );
