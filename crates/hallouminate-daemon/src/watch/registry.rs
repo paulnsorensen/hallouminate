@@ -320,10 +320,13 @@ struct Registration {
     /// fails. A cold-start `ground` waits only while this is unset.
     reconciled_once: bool,
     /// Set by `finish_catch_up` on a failed pass; gates `begin_next_catch_up`
-    /// from re-admitting this registration until `mark_reconcile_due_all`
-    /// clears it on the next reconcile tick, preventing a failing pass from
-    /// busy-looping.
+    /// from re-admitting this registration until `mark_walks_due` clears it on
+    /// the next reconcile tick, preventing a failing pass from busy-looping.
     retry_on_tick: bool,
+    /// Start time of the last full walk. `None` means that the watcher cannot
+    /// vouch for the time since that walk, so the next reconcile tick queues
+    /// another one.
+    last_full_walk: Option<tokio::time::Instant>,
     /// Consecutive reconcile ticks that found this registration's root
     /// absent; `record_absent_roots` resets it when the root reappears.
     absent_ticks: u32,
@@ -677,6 +680,7 @@ impl WatchRegistry {
                 last_error: None,
                 reconciled_once: true,
                 retry_on_tick: false,
+                last_full_walk: None,
                 absent_ticks: 0,
                 checkout_absent_ticks: 0,
                 error_repeats: 0,
@@ -800,6 +804,7 @@ impl WatchRegistry {
                 last_error: None,
                 reconciled_once: false,
                 retry_on_tick: false,
+                last_full_walk: None,
                 absent_ticks: 0,
                 checkout_absent_ticks: 0,
                 error_repeats: 0,
@@ -935,6 +940,7 @@ impl WatchRegistry {
                 registration.binding = Arc::new(());
                 registration.absent_ticks = 0;
                 registration.checkout_absent_ticks = 0;
+                registration.last_full_walk = None;
                 if registration.catch_up == CatchUpState::InFlight {
                     registration.catch_up = CatchUpState::Queued;
                     release_admission(&mut guard, &old_id);
@@ -961,6 +967,7 @@ impl WatchRegistry {
                 registration.binding = Arc::new(());
                 registration.absent_ticks = 0;
                 registration.checkout_absent_ticks = 0;
+                registration.last_full_walk = None;
                 if fully_resolved && !registration.roots.is_empty() {
                     let cfg = Arc::clone(&registration.cfg);
                     let roots = registration.roots.clone();
@@ -1189,6 +1196,7 @@ impl WatchRegistry {
                     last_error: None,
                     reconciled_once: false,
                     retry_on_tick: false,
+                    last_full_walk: None,
                     absent_ticks: 0,
                     checkout_absent_ticks: 0,
                     error_repeats: 0,
@@ -1255,6 +1263,32 @@ impl WatchRegistry {
                 error,
                 retrying: true,
             };
+        }
+    }
+
+    /// Marks each registration degraded that has a watch at or above one of
+    /// `paths`, or every registration when no watch matches, because the
+    /// system refused to watch those paths.
+    pub(crate) fn mark_watches_lost(&self, paths: &[PathBuf], error: &str) {
+        let mut guard = self.lock();
+        let mut affected = Vec::new();
+        for (id, reg) in &guard.regs {
+            let covers =
+                |root: &WatchRoot| paths.iter().any(|path| path.starts_with(&root.watched));
+            if reg.roots.iter().any(covers) {
+                affected.push(id.clone());
+            }
+        }
+        if affected.is_empty() {
+            affected.extend(guard.regs.keys().cloned());
+        }
+        for id in &affected {
+            if let Some(reg) = guard.regs.get_mut(id) {
+                reg.observation = Observation::Degraded {
+                    error: error.to_owned(),
+                    retrying: true,
+                };
+            }
         }
     }
 
@@ -1860,12 +1894,9 @@ impl WatchRegistry {
     }
 
     /// Queue every retained registration whose catch-up isn't already
-    /// queued or running, so the next admission cycle re-reconciles it even
-    /// when no filesystem event was ever recorded for it. This is the
-    /// periodic reconcile timer's entry point: recovering a `notify` event
-    /// the OS silently dropped. A registration already `Queued` or
-    /// `InFlight` is left alone -- ticking must not pile up duplicate work
-    /// on a pass that is already pending or running.
+    /// queued or running, whether or not its walk is due. A registration
+    /// already `Queued` or `InFlight` is not queued twice; the next reconcile
+    /// tick queues another walk after one that was already running.
     pub(crate) fn mark_reconcile_due_all(&self) {
         let mut guard = self.lock();
         let mut ids: Vec<RegistrationId> = Vec::new();
@@ -1877,12 +1908,88 @@ impl WatchRegistry {
         for id in ids {
             if let Some(reg) = guard.regs.get_mut(&id) {
                 reg.retry_on_tick = false;
+                reg.last_full_walk = None;
             }
             Self::mark_dirty_locked(&mut guard, &id);
         }
         guard.generation += 1;
         drop(guard);
         self.signal_changed();
+    }
+
+    /// Queues a full walk for each registration that needs one at this
+    /// reconcile tick: its last pass failed, no working watch covers its
+    /// files, something happened that only a walk can repair (see
+    /// `expire_walks`), or `interval` passed since its last walk started. That
+    /// last case finds a change that the system never reported. A registration
+    /// whose walk still runs stays due until a later tick can queue it.
+    pub(crate) fn mark_walks_due(&self, interval: std::time::Duration) {
+        let mut guard = self.lock();
+        let mut due: Vec<RegistrationId> = Vec::new();
+        for (id, reg) in &mut guard.regs {
+            if reg.retirement_due {
+                continue;
+            }
+            let unobserved = match reg.observation {
+                Observation::Degraded { .. } => true,
+                Observation::Watched => !reg.roots.iter().all(WatchRoot::watch_covers_files),
+            };
+            let expired = reg
+                .last_full_walk
+                .is_none_or(|started| started.elapsed() >= interval);
+            if reg.retry_on_tick || unobserved || expired {
+                reg.retry_on_tick = false;
+                reg.last_full_walk = None;
+                due.push(id.clone());
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        for id in &due {
+            Self::mark_dirty_locked(&mut guard, id);
+        }
+        guard.generation += 1;
+        drop(guard);
+        self.signal_changed();
+    }
+
+    /// Makes a full walk of each of `ids` due at the next reconcile tick. For
+    /// changes that a direct reindex cannot cover, such as a moved directory;
+    /// waiting for the tick lets a burst of them share one walk. A walk that
+    /// is already running does not count, because it may have passed the
+    /// changed place already.
+    pub(crate) fn expire_walks(&self, ids: impl IntoIterator<Item = RegistrationId>) {
+        let mut guard = self.lock();
+        for id in ids {
+            if let Some(reg) = guard.regs.get_mut(&id) {
+                reg.last_full_walk = None;
+            }
+        }
+    }
+
+    /// Whether a walk of one of `ids` runs now, so the index may still get
+    /// rows for files that the walk saw earlier.
+    pub(crate) fn walk_in_flight(&self, ids: &[RegistrationId]) -> bool {
+        let guard = self.lock();
+        for id in ids {
+            if guard
+                .regs
+                .get(id)
+                .is_some_and(|reg| reg.catch_up == CatchUpState::InFlight)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Makes a full walk of every registration due at the next reconcile
+    /// tick, for a gap in which no event of any root can be trusted.
+    pub(crate) fn expire_all_walks(&self) {
+        for reg in self.lock().regs.values_mut() {
+            reg.last_full_walk = None;
+        }
     }
 
     /// Queues one full walk for each of `ids`. A registration whose walk is
@@ -1930,14 +2037,15 @@ impl WatchRegistry {
     /// busy root can't starve a quieter one queued behind it. A registration
     /// with `retry_on_tick` set (a previous pass failed) is skipped and
     /// re-queued rather than admitted, so the reconcile tick's
-    /// `mark_reconcile_due_all` -- not immediate re-admission -- is what
-    /// retries a failing registration; this is what keeps a persistently
-    /// failing pass from busy-looping.
+    /// `mark_walks_due` -- not immediate re-admission -- is what retries a
+    /// failing registration; this is what keeps a persistently failing pass
+    /// from busy-looping.
     ///
     /// Clears the pending work of each started registration: the pass covers
     /// everything that changed before it starts, so only a later change
     /// needs a follow-up pass.
     pub(crate) fn begin_next_catch_up(&self, limit: usize) -> Option<RegistrationId> {
+        let started = tokio::time::Instant::now();
         let mut guard = self.lock();
         let inner = &mut *guard;
         if inner.active.len() >= limit {
@@ -1972,6 +2080,7 @@ impl WatchRegistry {
             };
             leader.catch_up = CatchUpState::InFlight;
             leader.pending = PendingWork::Idle;
+            leader.last_full_walk = Some(started);
             let mut members = vec![id.clone()];
             let group_members: Vec<RegistrationId> = inner
                 .queue
@@ -1991,6 +2100,7 @@ impl WatchRegistry {
                 if let Some(member) = inner.regs.get_mut(&member_id) {
                     member.catch_up = CatchUpState::InFlight;
                     member.pending = PendingWork::Idle;
+                    member.last_full_walk = Some(started);
                 }
                 inner.queue.retain(|candidate| candidate != &member_id);
                 members.push(member_id);
@@ -5057,5 +5167,101 @@ mod tests {
             .expect("waiter wakes without waiting the full bound")
             .expect("waiter task");
         assert!(settled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_is_due_only_for_a_registration_that_needs_one() {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        for name in ["a", "b"] {
+            registry.seed_baseline(
+                corpus(name),
+                cfg.clone(),
+                vec![root(&format!("/{name}"), corpus(name))],
+            );
+        }
+        let mut ids = HashMap::new();
+        for (id, _) in registry.snapshot_roots() {
+            ids.insert(id.corpus_key.name.clone(), id);
+        }
+        let walk = |outcome: Result<(), String>| {
+            registry.mark_walks_due(INTERVAL);
+            let mut names = Vec::new();
+            while let Some(id) = registry.begin_next_catch_up(1) {
+                names.push(id.corpus_key.name.clone());
+                registry.finish_catch_up(&id, outcome.clone());
+            }
+            names.sort();
+            names
+        };
+        let nothing = Vec::<String>::new();
+
+        assert_eq!(walk(Ok(())), ["a", "b"], "no walk ran yet");
+        assert_eq!(walk(Ok(())), nothing, "both walks are recent");
+
+        registry.mark_degraded(&ids["a"], "no watch".into());
+        assert_eq!(walk(Ok(())), ["a"], "nothing observes the root");
+        assert_eq!(walk(Ok(())), ["a"], "nothing observes it yet");
+        registry.mark_watched(&ids["a"]);
+        assert_eq!(walk(Ok(())), nothing);
+
+        registry.expire_walks([ids["b"].clone()]);
+        assert_eq!(walk(Err("disk full".into())), ["b"]);
+        assert_eq!(walk(Ok(())), ["b"], "a failed walk is tried again");
+        assert_eq!(walk(Ok(())), nothing);
+
+        registry.expire_all_walks();
+        registry.mark_walks_due(INTERVAL);
+        let running = registry.begin_next_catch_up(1).expect("a walk starts");
+        registry.expire_walks([running.clone()]);
+        registry.finish_catch_up(&running, Ok(()));
+        let rest = registry.begin_next_catch_up(1).expect("the other walk");
+        registry.finish_catch_up(&rest, Ok(()));
+        assert_eq!(
+            walk(Ok(())),
+            [running.corpus_key.name],
+            "the change arrived during the walk"
+        );
+
+        tokio::time::advance(INTERVAL).await;
+        assert_eq!(walk(Ok(())), ["a", "b"], "the interval passed");
+
+        registry.expire_all_walks();
+        registry.mark_walks_due(INTERVAL);
+        let running = registry.begin_next_catch_up(1).expect("a walk starts");
+        registry.mark_degraded(&running, "watch root was replaced".into());
+        registry.mark_walks_due(INTERVAL);
+        registry.mark_watched(&running);
+        registry.finish_catch_up(&running, Ok(()));
+        let rest = registry.begin_next_catch_up(1).expect("the other walk");
+        registry.finish_catch_up(&rest, Ok(()));
+        assert_eq!(
+            walk(Ok(())),
+            [running.corpus_key.name],
+            "one tick repaired the watch while the walk ran"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_root_that_names_a_file_elsewhere_gets_a_walk_at_each_tick() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        for (name, target) in [("plain", "/home/page.md"), ("linked", "/dotfiles/page.md")] {
+            let mut file_root = root("/home", corpus(name));
+            file_root.canonical_file_root = Some(PathBuf::from(target));
+            file_root.mode = notify::RecursiveMode::NonRecursive;
+            registry.seed_baseline(corpus(name), cfg.clone(), vec![file_root]);
+        }
+        for expected in [vec!["linked", "plain"], vec!["linked"], vec!["linked"]] {
+            registry.mark_walks_due(std::time::Duration::from_secs(900));
+            let mut names = Vec::new();
+            while let Some(id) = registry.begin_next_catch_up(1) {
+                names.push(id.corpus_key.name.clone());
+                registry.finish_catch_up(&id, Ok(()));
+            }
+            names.sort();
+            assert_eq!(names, expected);
+        }
     }
 }

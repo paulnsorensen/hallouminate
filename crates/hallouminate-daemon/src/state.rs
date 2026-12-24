@@ -69,6 +69,7 @@ use hallouminate_domain::corpus::{Tokenizer, load_tokenizer, missing_roots};
 use hallouminate_domain::indexer::{HandlerRegistry, SearchHit, index_corpus};
 use hallouminate_domain::search::{Crossencoder, canonical_crossencoder_model};
 
+use super::directory_identity::{DirectoryIdentity, directory_metadata};
 use super::ladder::LadderAction;
 use super::maintenance::{DeferReason, maintenance_loop};
 use super::supervisor::SupervisorAction;
@@ -1780,13 +1781,6 @@ struct PublishedMigration {
     backup: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DirectoryIdentity {
-    dev: u64,
-    ino: u64,
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationProof {
@@ -1803,35 +1797,6 @@ fn directory_identity(path: &Path) -> anyhow::Result<DirectoryIdentity> {
         anyhow::bail!("migration path is not a real directory: {}", path.display());
     }
     Ok(identity)
-}
-
-#[cfg(unix)]
-fn directory_metadata(path: &Path) -> std::io::Result<(std::fs::Metadata, DirectoryIdentity)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path)?;
-    let identity = DirectoryIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    };
-    Ok((metadata, identity))
-}
-
-#[cfg(windows)]
-fn directory_metadata(path: &Path) -> std::io::Result<(std::fs::Metadata, DirectoryIdentity)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let information = winapi_util::file::information(&file)?;
-    let identity = DirectoryIdentity {
-        dev: information.volume_serial_number(),
-        ino: information.file_index(),
-    };
-    Ok((file.metadata()?, identity))
 }
 
 fn migration_proof(marker: &Path) -> anyhow::Result<MigrationProof> {

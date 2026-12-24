@@ -46,10 +46,10 @@ pub use index_md::{
 pub use keywords::extract_keywords;
 pub(crate) use keywords::normalized_words;
 pub use sandbox::{
-    FileEntry, SandboxError, TreeNode, WriteError, WriteErrorKind, atomic_write_no_follow,
-    build_corpus_tree, delete_no_follow, ensure_corpus_allows_file, ensure_corpus_allows_relative,
-    first_corpus_root, list_corpus_files, pick_corpus, read_no_follow, read_no_follow_with_mtime,
-    resolve_read_root, safe_relative_path,
+    CorpusPatterns, FileEntry, SandboxError, TreeNode, WriteError, WriteErrorKind,
+    atomic_write_no_follow, build_corpus_tree, delete_no_follow, ensure_corpus_allows_file,
+    ensure_corpus_allows_relative, first_corpus_root, list_corpus_files, pick_corpus,
+    read_no_follow, read_no_follow_with_mtime, resolve_read_root, safe_relative_path,
 };
 pub use section::{
     LineRange, MatchError, Position, RangeError, SectionError, replace_line_range,
@@ -61,5 +61,6 @@ pub use validate::{
     SlugResolution, find_wikilinks, lint_markdown, lint_wikilinks, normalize_slug, resolve_slug,
 };
 pub use walker::{
-    RuleKind, ScannedFile, SelectionWarning, missing_roots, scan, selection_warnings,
+    RuleKind, ScannedFile, SelectionWarning, missing_roots, reachable_paths, scan,
+    selection_warnings,
 };

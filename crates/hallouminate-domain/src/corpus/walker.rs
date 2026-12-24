@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -69,6 +70,7 @@ fn owning_root<'a>(file: &Path, roots: &'a [ScanRoot]) -> Option<&'a ScanRoot> {
 pub fn scan(corpus: &CorpusConfig) -> Result<Vec<ScannedFile>> {
     let include = build_globset(&corpus.globs)?;
     let exclude = build_globset(&corpus.exclude)?;
+    let skipped_directories = excluded_directories(&corpus.exclude)?;
     let roots = configured_roots(corpus);
     let mut out = Vec::new();
     for root in &roots {
@@ -77,19 +79,12 @@ pub fn scan(corpus: &CorpusConfig) -> Result<Vec<ScannedFile>> {
         if let Ok(false) = root.configured_path.try_exists() {
             continue;
         }
-        // "Auto-skip gitignored, unless explicitly included": if the corpus
-        // root itself is gitignored by some ancestor `.gitignore`, the user
-        // pointed at it on purpose — treat that as explicit opt-in and walk
-        // it without applying gitignore filters. Otherwise honor `.gitignore`,
-        // `.ignore`, `.git/info/exclude`, and the global gitignore as ripgrep
-        // does.
-        let explicit_opt_in = root_is_gitignored(&root.configured_path);
         walk_root(
             root,
             &roots,
             include.as_ref(),
             exclude.as_ref(),
-            explicit_opt_in,
+            skipped_directories.clone(),
             &mut out,
         )?;
     }
@@ -141,28 +136,63 @@ fn match_base(root: &ScanRoot) -> &Path {
     parent
 }
 
-/// Walk `root.configured_path`, keeping only files owned by `root` itself
-/// (deeper overlapping roots claim their own descendants on their own walk).
-/// Applies traversal filters (gitignore, opt-in) but not include/exclude —
-/// callers match those against `OwnedEntry::relative`.
-fn walk_owned_entries(
-    root: &ScanRoot,
-    roots: &[ScanRoot],
-    explicit_opt_in: bool,
-) -> Result<Vec<OwnedEntry>> {
-    let mut builder = WalkBuilder::new(&root.configured_path);
+/// The walk of one configured root, with every rule that hides a path before
+/// include and exclude patterns apply.
+fn root_walk(configured_path: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(configured_path);
     builder
         .standard_filters(true)
         // Dotfiles are content too — only skip them when gitignore says so.
         .hidden(false)
         .follow_links(false);
-    if explicit_opt_in {
+    // "Auto-skip gitignored, unless explicitly included": if the corpus root
+    // itself is gitignored by some ancestor `.gitignore`, the user pointed at
+    // it on purpose — treat that as explicit opt-in and walk it without
+    // applying gitignore filters. Otherwise honor `.gitignore`, `.ignore`,
+    // `.git/info/exclude`, and the global gitignore as ripgrep does.
+    if root_is_gitignored(configured_path) {
         builder
             .git_ignore(false)
             .git_global(false)
             .git_exclude(false)
             .ignore(false)
             .parents(false);
+    }
+    builder
+}
+
+/// Matches the directories whose whole content `exclude` drops: a pattern
+/// `<directory>/**` excludes everything below each match of `<directory>`.
+fn excluded_directories(exclude: &[String]) -> Result<Option<GlobSet>> {
+    let mut directories = Vec::new();
+    for pattern in exclude {
+        if let Some(directory) = pattern.strip_suffix("/**") {
+            directories.push(directory.to_owned());
+        }
+    }
+    build_globset(&directories)
+}
+
+/// Walk `root.configured_path`, keeping only files owned by `root` itself
+/// (deeper overlapping roots claim their own descendants on their own walk).
+/// Applies traversal filters (gitignore, opt-in) but not include/exclude —
+/// callers match those against `OwnedEntry::relative`. Does not enter a
+/// directory that `skipped_directories` matches.
+fn walk_owned_entries(
+    root: &ScanRoot,
+    roots: &[ScanRoot],
+    skipped_directories: Option<GlobSet>,
+) -> Result<Vec<OwnedEntry>> {
+    let mut builder = root_walk(&root.configured_path);
+    if let Some(skipped) = skipped_directories {
+        let configured_path = root.configured_path.clone();
+        builder.filter_entry(move |entry| {
+            let is_directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let Ok(relative) = entry.path().strip_prefix(&configured_path) else {
+                return true;
+            };
+            !(is_directory && skipped.is_match(relative))
+        });
     }
     let base = match_base(root);
     let mut out = Vec::new();
@@ -174,7 +204,17 @@ fn walk_owned_entries(
         if !file_type.is_file() {
             continue;
         }
-        let file = crate::common::canonicalize_or_passthrough(entry.path()).into_path_buf();
+        // The walk follows no links, so only the root itself can need
+        // resolution, and that happened once in `configured_roots`.
+        let Ok(below_root) = entry.path().strip_prefix(&root.configured_path) else {
+            continue;
+        };
+        let canonical_root = &root.corpus_key.canonical_root;
+        let file = if below_root.as_os_str().is_empty() {
+            canonical_root.clone()
+        } else {
+            canonical_root.join(below_root)
+        };
         let Some(owner) = owning_root(&file, roots) else {
             continue;
         };
@@ -194,15 +234,71 @@ fn walk_owned_entries(
     Ok(out)
 }
 
+/// The members of `relative_paths` that a scan of `configured_path` can reach:
+/// Git ignore rules hide none of them, and no `exclude` pattern drops the
+/// directory that holds them.
+///
+/// A path that no longer exists counts as reachable when its nearest existing
+/// ancestor is. So a deletion below an ignored directory is dropped while that
+/// directory exists, and counts as reachable once the directory itself is gone.
+/// Include patterns do not matter here. If the directories cannot be read,
+/// every path counts as reachable.
+pub fn reachable_paths(
+    corpus: &CorpusConfig,
+    configured_path: &Path,
+    relative_paths: HashSet<PathBuf>,
+) -> HashSet<PathBuf> {
+    let Ok(skipped) = excluded_directories(&corpus.exclude) else {
+        return relative_paths;
+    };
+    let mut probes: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut visited: HashSet<PathBuf> = HashSet::from([configured_path.to_path_buf()]);
+    for relative in &relative_paths {
+        let mut probe = configured_path.join(relative);
+        while probe != configured_path && probe.symlink_metadata().is_err() {
+            if !probe.pop() {
+                break;
+            }
+        }
+        for ancestor in probe.ancestors() {
+            if ancestor == configured_path || !visited.insert(ancestor.to_path_buf()) {
+                break;
+            }
+        }
+        probes.entry(probe).or_default().push(relative.clone());
+    }
+
+    let root = configured_path.to_path_buf();
+    let mut builder = root_walk(configured_path);
+    builder.filter_entry(move |entry| {
+        let Ok(relative) = entry.path().strip_prefix(&root) else {
+            return false;
+        };
+        let is_directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let is_skipped = is_directory && skipped.as_ref().is_some_and(|set| set.is_match(relative));
+        visited.contains(entry.path()) && !is_skipped
+    });
+    let mut reachable = HashSet::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else {
+            return relative_paths;
+        };
+        if let Some(paths) = probes.remove(entry.path()) {
+            reachable.extend(paths);
+        }
+    }
+    reachable
+}
+
 fn walk_root(
     root: &ScanRoot,
     roots: &[ScanRoot],
     include: Option<&GlobSet>,
     exclude: Option<&GlobSet>,
-    explicit_opt_in: bool,
+    skipped_directories: Option<GlobSet>,
     out: &mut Vec<ScannedFile>,
 ) -> Result<()> {
-    for owned in walk_owned_entries(root, roots, explicit_opt_in)? {
+    for owned in walk_owned_entries(root, roots, skipped_directories)? {
         // Include first, then exclude — exclude still wins over include for
         // the kept set, but this ordering matches `selection_warnings`'s
         // counting rule (include-eligibility gates exclude counting).
@@ -287,8 +383,9 @@ pub fn selection_warnings(corpus: &CorpusConfig) -> Result<Vec<SelectionWarning>
         if missing.contains(&root.configured_path) {
             continue;
         }
-        let explicit_opt_in = root_is_gitignored(&root.configured_path);
-        let owned = walk_owned_entries(root, &roots, explicit_opt_in)?;
+        // Excluded directories stay in the walk, because this counts the
+        // files that each exclude pattern matches.
+        let owned = walk_owned_entries(root, &roots, None)?;
         let mut include_counts = vec![0usize; include.patterns.len()];
         let mut exclude_counts = vec![0usize; exclude.patterns.len()];
         for entry in &owned {
@@ -1020,6 +1117,97 @@ mod tests {
         assert!(
             root_is_gitignored(&secrets),
             "valid `secrets/` rule must still apply despite the malformed line above it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_does_not_open_an_excluded_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let vendored = root.join("packages/app/node_modules");
+        fs::create_dir_all(&vendored).unwrap();
+        fs::write(root.join("packages/app/readme.md"), "kept").unwrap();
+        // Opening this directory would fail the scan with a walk error.
+        fs::set_permissions(&vendored, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = scan(&corpus_for(root));
+        fs::set_permissions(&vendored, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(file_names(&result.expect("scan")), ["readme.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_through_a_symlinked_root_reports_canonical_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        fs::write(real.join("sub/a.md"), "a").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let scanned = scan(&corpus_for(&link)).expect("scan");
+        let expected = real.canonicalize().unwrap().join("sub/a.md");
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].file.as_path(), expected);
+    }
+
+    #[test]
+    fn reachable_paths_agree_with_what_a_scan_visits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        for directory in [".git", "docs", "build/deep", "node_modules/pkg", "nested"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "build/\n*.log.md\n").unwrap();
+        fs::write(root.join("nested/.gitignore"), "private.md\n").unwrap();
+        for file in [
+            "docs/a.md",
+            "docs/run.log.md",
+            "build/deep/b.md",
+            "node_modules/pkg/c.md",
+            "nested/private.md",
+            "nested/d.md",
+        ] {
+            fs::write(root.join(file), "text").unwrap();
+        }
+        let mut asked = HashSet::new();
+        for path in [
+            "docs/a.md",
+            "docs/run.log.md",
+            "docs/deleted.md",
+            "build/deep/b.md",
+            "build/deep/deleted.md",
+            "node_modules/pkg/c.md",
+            "nested/private.md",
+            "nested/d.md",
+            "gone/below/e.md",
+        ] {
+            asked.insert(PathBuf::from(path));
+        }
+        let mut expected = HashSet::new();
+        for path in [
+            "docs/a.md",
+            "docs/deleted.md",
+            "nested/d.md",
+            "gone/below/e.md",
+        ] {
+            expected.insert(PathBuf::from(path));
+        }
+        assert_eq!(reachable_paths(&corpus_for(root), root, asked), expected);
+    }
+
+    #[test]
+    fn reachable_paths_ignore_git_rules_below_an_ignored_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        fs::write(tmp.path().join(".gitignore"), "notes/\n").unwrap();
+        let root = tmp.path().join("notes");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.md"), "text").unwrap();
+        let asked = HashSet::from([PathBuf::from("a.md")]);
+        assert_eq!(
+            reachable_paths(&corpus_for(&root), &root, asked.clone()),
+            asked
         );
     }
 }

@@ -39,6 +39,7 @@ use std::time::SystemTime;
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
+use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{CorpusConfig, best_effort_canonical, expand_tilde};
@@ -233,6 +234,47 @@ fn corpus_match_base(canonical_root: &Path) -> PathBuf {
     }
 }
 
+/// The compiled include and exclude patterns of one corpus, for a caller that
+/// checks many paths.
+pub struct CorpusPatterns {
+    include: Option<GlobSet>,
+    exclude: Option<GlobSet>,
+}
+
+impl CorpusPatterns {
+    /// Compiles the patterns of `corpus`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pattern is not a valid relative glob.
+    pub fn compile(corpus: &CorpusConfig) -> Result<Self, SandboxError> {
+        let compile = |patterns: &[String]| {
+            walker::build_globset(patterns).map_err(|e| SandboxError::new(e.to_string()))
+        };
+        Ok(Self {
+            include: compile(&corpus.globs)?,
+            exclude: compile(&corpus.exclude)?,
+        })
+    }
+
+    /// Confirms that the root-relative path `relative` is included and not
+    /// excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the rule that rejects the path.
+    pub fn check(&self, relative: &Path) -> Result<(), SandboxError> {
+        let Self { include, exclude } = self;
+        if include.as_ref().is_some_and(|set| !set.is_match(relative)) {
+            return Err(SandboxError::new("path is not included by corpus globs"));
+        }
+        if exclude.as_ref().is_some_and(|set| set.is_match(relative)) {
+            return Err(SandboxError::new("path is excluded by corpus rules"));
+        }
+        Ok(())
+    }
+}
+
 /// Confirm a corpus-root-relative `relative` path matches the corpus's
 /// include globs and is not excluded.
 ///
@@ -244,17 +286,7 @@ pub fn ensure_corpus_allows_relative(
     corpus: &CorpusConfig,
     relative: &Path,
 ) -> Result<(), SandboxError> {
-    let include =
-        walker::build_globset(&corpus.globs).map_err(|e| SandboxError::new(e.to_string()))?;
-    if matches!(include.as_ref(), Some(inc) if !inc.is_match(relative)) {
-        return Err(SandboxError::new("path is not included by corpus globs"));
-    }
-    let exclude =
-        walker::build_globset(&corpus.exclude).map_err(|e| SandboxError::new(e.to_string()))?;
-    if matches!(exclude.as_ref(), Some(ex) if ex.is_match(relative)) {
-        return Err(SandboxError::new("path is excluded by corpus rules"));
-    }
-    Ok(())
+    CorpusPatterns::compile(corpus)?.check(relative)
 }
 
 /// Confirm `path` matches the corpus's include globs and isn't excluded.
