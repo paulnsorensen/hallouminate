@@ -17,7 +17,7 @@
 //! forks (and the security asymmetry where the daemon was using
 //! `tokio::fs::write` while MCP used `atomic_write_no_follow`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -1977,6 +1977,48 @@ pub(super) async fn index_single_file_with_content(
         return Ok(ApplyStats::default());
     }
     apply_file_plan(file_plan, store, registry, corpus, &[(&file_ref, bytes)]).await
+}
+
+/// One file the watcher read without following symlinks, ready to index.
+pub(super) struct ChangedFile {
+    pub(super) path: PathBuf,
+    pub(super) bytes: Vec<u8>,
+    pub(super) mtime: std::time::SystemTime,
+}
+
+/// Reindex several changed files of one corpus through one `apply` call, so
+/// the store commits once for the whole group. Each file keeps the gates of
+/// [`index_single_file_with_content`].
+///
+/// The first failure fails the whole call. `apply` can commit some files
+/// before it fails, and a repeated call skips those as unchanged.
+pub(super) async fn index_changed_files(
+    store: &LanceStore,
+    registry: &HandlerRegistry,
+    corpus: &CorpusConfig,
+    files: &[ChangedFile],
+) -> anyhow::Result<ApplyStats> {
+    let mut group_plan = IndexPlan::default();
+    let mut seen: HashSet<FileRef> = HashSet::with_capacity(files.len());
+    let mut planned_files: Vec<(FileRef, &[u8])> = Vec::with_capacity(files.len());
+    for ChangedFile { path, bytes, mtime } in files {
+        // Two event paths can name one file, for example both names of a
+        // case-only rename. The store would insert a row for each.
+        if !seen.insert(canonicalize_or_passthrough(path)) {
+            continue;
+        }
+        let file_ref =
+            plan_file_with_content(store, corpus, path, bytes, *mtime, &mut group_plan).await?;
+        planned_files.push((file_ref, bytes));
+    }
+    if group_plan.upserts.is_empty() && group_plan.mtime_touches.is_empty() {
+        return Ok(ApplyStats::default());
+    }
+    let mut precomputed: Vec<(&FileRef, &[u8])> = Vec::with_capacity(planned_files.len());
+    for (file_ref, bytes) in &planned_files {
+        precomputed.push((file_ref, bytes));
+    }
+    apply_file_plan(group_plan, store, registry, corpus, &precomputed).await
 }
 
 /// Reindex several files the daemon controls through ONE `apply` call, so the
@@ -4371,6 +4413,44 @@ mod tests {
             blake3_bytes(&written),
             "the reindex must index the bytes the daemon wrote, not a fresh disk read",
         );
+    }
+
+    /// A case-only rename on macOS reports both names, and both resolve to the
+    /// new one. The store would insert both rows, because neither is stored yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_names_of_one_new_file_index_one_row() {
+        use hallouminate_domain::indexer::ChunkStore as _;
+        use text_splitter::Characters;
+
+        let corpus_dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_or_passthrough(corpus_dir.path())
+            .as_path()
+            .to_path_buf();
+        let (_store_dir, store, corpus) = batched_test_store(&root).await;
+        let corpus_key = corpus.primary_corpus_key().expect("wiki corpus key");
+        let registry = HandlerRegistry::new(Characters, 1500);
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let bytes = b"# Note\n\nBody.\n".to_vec();
+        std::fs::write(root.join("note.md"), &bytes).unwrap();
+        let mtime = std::fs::metadata(root.join("note.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let mut files = Vec::new();
+        for path in [root.join("note.md"), root.join("sub/../note.md")] {
+            files.push(ChangedFile {
+                path,
+                bytes: bytes.clone(),
+                mtime,
+            });
+        }
+        let stats = index_changed_files(&store, &registry, &corpus, &files)
+            .await
+            .expect("group reindex");
+        assert_eq!(stats.files_upserted, 1);
+        let snapshots = store.list_files(&corpus_key).await.unwrap();
+        assert_eq!(snapshots.len(), 1, "one row for one file: {snapshots:?}");
     }
 
     #[cfg(unix)]

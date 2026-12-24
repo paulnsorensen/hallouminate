@@ -3,8 +3,9 @@
 //! Wires the otherwise-dead `[watch] debounce_ms` knob: `notify` +
 //! `notify-debouncer-full` watch every root the `WatchRegistry` (`registry`
 //! submodule) knows about, and on a debounced change the daemon reindexes
-//! just the affected markdown file (`index_single_file`) or prunes its rows
-//! on delete. The debounce window is `cfg.watch.debounce_ms`.
+//! just the affected markdown files (one commit for each group of up to
+//! `MAX_COMMIT_FILES`) or prunes their rows on delete. The debounce window is
+//! `cfg.watch.debounce_ms`.
 //!
 //! Live registration: `spawn_corpus_watcher` seeds the boot baseline's
 //! `[[corpus]]`/`[[repository]]` roots into `state.watch_registry()`, then
@@ -46,7 +47,7 @@ use hallouminate_domain::common::{
 use hallouminate_domain::corpus::ensure_corpus_allows_relative;
 
 use super::churn::{ChurnTracker, ReindexEffect};
-use super::dispatch::index_single_file_with_content;
+use super::dispatch::{ChangedFile, index_changed_files, index_single_file_with_content};
 use super::ladder::LadderOutcome;
 use super::state::{DaemonState, IdleClock, WorkClass, corpus_lock_keys, path_lock_keys};
 use registry::{DetachedRootObservation, RegistrationId};
@@ -107,7 +108,7 @@ pub(crate) struct WatchRoot {
 const MAX_FAILURE_SIGNATURES: usize = 256;
 
 // Keys on the full `anyhow::Error` display string (see the `e.to_string()`
-// call site in `handle_changed_path`) because `index_single_file_with_content`
+// call site in `commit_group`) because `index_single_file_with_content`
 // returns an opaque `anyhow::Result` with no stable error variant to key on
 // instead. Two known tradeoffs from this: (1) volatile error text (offsets,
 // transient ids) yields a distinct signature per occurrence, defeating
@@ -1841,79 +1842,159 @@ fn resolve_registration_config(
     resolved
 }
 
-/// What one changed path needs from the pump afterwards.
-enum PathOutcome {
+/// Most files that one watcher commit holds. Matches the batch size of
+/// `apply`, so a larger group would split into several commits anyway.
+const MAX_COMMIT_FILES: usize = hallouminate_domain::indexer::DEFAULT_BATCH_SIZE;
+
+/// Most file bytes that one watcher commit holds, unless a single file is
+/// larger. A group holds the write lane while it embeds and beats the pump
+/// heartbeat only when it ends, so this keeps large files in small groups.
+const MAX_COMMIT_BYTES: u64 = 512 * 1024;
+
+/// What one group of changed paths needs from the pump afterwards.
+enum GroupOutcome {
     /// The attempt ended; the registry ledger owns any failed work.
     Handled(IdleClock),
-    /// Maintenance blocks writes. Nothing was written, so retry the path.
+    /// Maintenance blocks writes. Nothing was written, so retry the paths.
     Deferred,
+}
+
+/// A changed path that passed the mtime gate and waits for a commit.
+struct PendingChange<'r> {
+    /// The path as the event reported it, so a deferral returns it unchanged.
+    event: PathBuf,
+    path: PathBuf,
+    owner: &'r WatchRoot,
+    corpus: CorpusConfig,
+    store: std::sync::Arc<LanceStore>,
+    lock_keys: Vec<CorpusKey>,
+    bytes: u64,
+}
+
+impl PendingChange<'_> {
+    /// Whether both changes can share one lock and one commit.
+    fn commits_with(&self, other: &PendingChange<'_>) -> bool {
+        std::sync::Arc::ptr_eq(&self.store, &other.store)
+            && self.lock_keys == other.lock_keys
+            && self.corpus == other.corpus
+    }
 }
 
 /// Reindex/prune every distinct path in one debounced batch. Holds a
 /// connection guard for the whole batch and stamps the activity clock
 /// afterward, mirroring `catch_up_index` (dispatch.rs) and
 /// `handle_connection` (server.rs): without it, a watcher-triggered write
-/// (in particular the delete/prune branch of `handle_changed_path`, which
+/// (in particular the delete/prune branch of `commit_group`, which
 /// touches neither an embedder nor the clock) can run while idle-exit tears
 /// the process down mid-write, releasing the single-instance flock under a
 /// live LanceDB writer (ADR-003).
 ///
-/// Beats the pump heartbeat after each finished path, so a long batch that
-/// makes progress stays alive and a stuck path still trips the watchdog.
-/// Stops at the first path that maintenance refuses and returns it with the
+/// Files of one corpus share a commit, because each commit adds index
+/// versions that maintenance must delete later.
+///
+/// Beats the pump heartbeat after each finished group, so a long batch that
+/// makes progress stays alive and a stuck group still trips the watchdog.
+/// Stops at the first group that maintenance refuses and returns it with the
 /// rest of the batch: the gate is daemon-wide, so the others would wait too.
 async fn process_change_batch(
     state: &DaemonState,
     roots: &[WatchRoot],
-    paths: Vec<PathBuf>,
+    mut paths: Vec<PathBuf>,
     failures: &mut FailureCoalescer,
     churn: &mut ChurnTracker,
 ) -> Vec<PathBuf> {
     let _conn = state.enter_connection(WorkClass::Internal);
     let mut idle_clock = IdleClock::Keep;
     let mut deferred = Vec::new();
-    let mut paths = paths.into_iter();
-    while let Some(path) = paths.next() {
-        let canonical = canonical_event_path(roots, &path);
-        match handle_changed_path(state, roots, &canonical, failures, churn).await {
-            PathOutcome::Handled(IdleClock::Restart) => idle_clock = IdleClock::Restart,
-            PathOutcome::Handled(IdleClock::Keep) => {}
-            PathOutcome::Deferred => {
-                deferred.push(path);
-                deferred.extend(paths);
+    // Sorted paths put the files of one corpus next to each other.
+    paths.sort_unstable();
+    let mut events = paths.into_iter();
+    let mut carry = None;
+    loop {
+        let group = next_commit_group(state, roots, &mut events, &mut carry).await;
+        if group.is_empty() {
+            break;
+        }
+        match commit_group(state, &group, failures, churn).await {
+            GroupOutcome::Handled(IdleClock::Restart) => idle_clock = IdleClock::Restart,
+            GroupOutcome::Handled(IdleClock::Keep) => {}
+            GroupOutcome::Deferred => {
+                for change in group.into_iter().chain(carry) {
+                    deferred.push(change.event);
+                }
+                deferred.extend(events);
                 break;
             }
         }
-        state
-            .heartbeat()
-            .bump(super::heartbeat::TaskName::WatcherPump);
+        beat_pump(state);
     }
     state.touch_activity(WorkClass::Internal, idle_clock);
     deferred
 }
 
-/// Reindex (or prune) one changed path, resolving its owning registration(s)
-/// once. More than one registration can share the same `WatchRoot` (e.g. a
-/// repo-layer registration overlapping the baseline's root); every such
-/// registration gets the path recorded as pending work, and the first
-/// match's resolved config drives the reindex/prune.
-async fn handle_changed_path(
+fn beat_pump(state: &DaemonState) {
+    state
+        .heartbeat()
+        .bump(super::heartbeat::TaskName::WatcherPump);
+}
+
+/// Takes events until the next change cannot join the group, and leaves that
+/// change in `carry` for the next call. An empty group means no event is left.
+async fn next_commit_group<'r>(
     state: &DaemonState,
-    roots: &[WatchRoot],
-    path: &Path,
-    failures: &mut FailureCoalescer,
-    churn: &mut ChurnTracker,
-) -> PathOutcome {
-    let Some(owner) = owning_corpus(roots, path) else {
-        return PathOutcome::Handled(IdleClock::Keep);
-    };
+    roots: &'r [WatchRoot],
+    events: &mut std::vec::IntoIter<PathBuf>,
+    carry: &mut Option<PendingChange<'r>>,
+) -> Vec<PendingChange<'r>> {
+    let mut group: Vec<PendingChange<'r>> = Vec::new();
+    let mut group_bytes: u64 = 0;
+    loop {
+        let change = match carry.take() {
+            Some(change) => change,
+            None => {
+                let Some(event) = events.next() else {
+                    return group;
+                };
+                let Some(change) = pending_change(state, roots, event).await else {
+                    beat_pump(state);
+                    continue;
+                };
+                change
+            }
+        };
+        if let Some(first) = group.first()
+            && (group.len() >= MAX_COMMIT_FILES
+                || group_bytes.saturating_add(change.bytes) > MAX_COMMIT_BYTES
+                || !first.commits_with(&change))
+        {
+            *carry = Some(change);
+            return group;
+        }
+        group_bytes = group_bytes.saturating_add(change.bytes);
+        group.push(change);
+    }
+}
+
+/// Resolves the owning registration(s) of one event path once, or returns
+/// `None` when the path needs no write. More than one registration can share
+/// the same `WatchRoot` (e.g. a repo-layer registration overlapping the
+/// baseline's root); every such registration gets the path recorded as
+/// pending work, and the first match's resolved config drives the
+/// reindex/prune.
+async fn pending_change<'r>(
+    state: &DaemonState,
+    roots: &'r [WatchRoot],
+    event: PathBuf,
+) -> Option<PendingChange<'r>> {
+    let path = canonical_event_path(roots, &event);
+    let owner = owning_corpus(roots, &path)?;
     let matches = state.watch_registry().registrations_for_root(owner);
-    let (corpus, cfg) = resolve_registration_config(state, owner, matches, path);
+    let (corpus, cfg) = resolve_registration_config(state, owner, matches, &path);
     let resources = match state.resources_for(&cfg).await {
         Ok(resources) => resources,
         Err(error) => {
             tracing::warn!(target: "hallouminate::daemon", error = %error, "watcher: resources unavailable");
-            return PathOutcome::Handled(IdleClock::Keep);
+            return None;
         }
     };
     let store = resources.store.clone();
@@ -1922,118 +2003,226 @@ async fn handle_changed_path(
     // snapshot before taking any lock or reading any bytes. Equal means the
     // event is a no-op (e.g. the access-event feedback loop that burned 200%
     // CPU) and is shed for the price of one stat + one snapshot row read.
-    if mtime_matches_last_index(&store, &corpus, path).await {
+    if mtime_matches_last_index(&store, &corpus, &path).await {
         tracing::debug!(
             target: "hallouminate::daemon",
             corpus = %corpus.name,
             path = %path.display(),
             "watcher: skipped event, mtime matches last-indexed snapshot",
         );
-        return PathOutcome::Handled(IdleClock::Keep);
+        return None;
     }
-    let lock_keys = path_lock_keys(&corpus, path);
-    let guard = match super::backpressure::acquire_or_defer(state, &lock_keys).await {
+    let lock_keys = path_lock_keys(&corpus, &path);
+    // A path that cannot be measured is deleted or unreadable: it adds no
+    // bytes to the commit.
+    let bytes = path.symlink_metadata().map_or(0, |meta| meta.len());
+    Some(PendingChange {
+        event,
+        path,
+        owner,
+        corpus,
+        store,
+        lock_keys,
+        bytes,
+    })
+}
+
+/// Reindexes the present files of one group in one commit and prunes the
+/// deleted ones. When the commit fails, tries each file alone, so one bad
+/// file cannot keep the others out of the index.
+async fn commit_group(
+    state: &DaemonState,
+    group: &[PendingChange<'_>],
+    failures: &mut FailureCoalescer,
+    churn: &mut ChurnTracker,
+) -> GroupOutcome {
+    let Some(PendingChange {
+        store,
+        corpus,
+        lock_keys,
+        ..
+    }) = group.first()
+    else {
+        return GroupOutcome::Handled(IdleClock::Keep);
+    };
+    let _guard = match super::backpressure::acquire_or_defer(state, lock_keys).await {
         Ok(Some(guard)) => guard,
-        Ok(None) => return PathOutcome::Deferred,
+        Ok(None) => return GroupOutcome::Deferred,
         Err(e) => {
             tracing::warn!(target: "hallouminate::daemon", error = %e, "watcher: lock failed");
-            return PathOutcome::Handled(IdleClock::Keep);
+            return GroupOutcome::Handled(IdleClock::Keep);
         }
     };
-    let mut restarts_idle_clock = false;
-    let exists = path.is_file();
-    if exists {
-        // `path.is_file()` above follows symlinks, so a symlinked leaf whose
-        // target is a regular file elsewhere still reaches here. A single
-        // no-follow read below both rejects the symlink and supplies the
-        // content, closing the TOCTOU gap a separate check-then-read would
-        // leave open to a symlink swapped in between the two calls.
-        let relative = path
-            .strip_prefix(&owner.canonical_watched)
-            .expect("owning_corpus guarantees path starts_with canonical_watched");
-        let (bytes, mtime) = match hallouminate_domain::corpus::read_no_follow_with_mtime(
-            &owner.canonical_watched,
-            relative,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                report_path_failure(
-                    failures,
-                    path,
-                    &format!("{e:?}"),
-                    "watcher: skipping reindex, no-follow read failed",
-                );
-                return PathOutcome::Handled(IdleClock::Keep);
-            }
-        };
-        let registry = state.make_registry();
-        match index_single_file_with_content(&store, &registry, &corpus, path, &bytes, mtime).await
-        {
-            Ok(stats) => {
-                let noop = stats.files_upserted == 0;
-                restarts_idle_clock = stats.embeddings_inserted > 0;
-                state.record_watcher_reindex(noop);
-                let effect = if noop {
-                    ReindexEffect::NoOp
-                } else {
-                    ReindexEffect::Upserted
-                };
-                if let LadderOutcome::Action(action) = churn.record_reindex(effect, path) {
-                    state.record_ladder_trip(action);
-                    // ForceMaintenance reconciles index state without killing the watcher.
-                    let s = state.clone();
-                    tokio::spawn(async move {
-                        // GC only runs on the scheduled tick, not the churn-triggered path -- see orphaned-root-gc age review.
-                        let _ = s.run_maintenance_tick(false).await;
-                    });
-                }
-                tracing::debug!(
-                    target: "hallouminate::daemon",
-                    corpus = %corpus.name,
-                    path = %path.display(),
-                    upserted = stats.files_upserted,
-                    "watcher: reindexed changed file",
-                );
-            }
-            Err(e) => {
-                report_path_failure(failures, path, &e.to_string(), "watcher: reindex failed");
-            }
+    let mut files: Vec<ChangedFile> = Vec::with_capacity(group.len());
+    for change in group {
+        if !change.path.is_file() {
+            prune_deleted_path(change).await;
+            continue;
         }
-    } else {
-        // Deleted (or moved away): prune the LanceDB rows keyed on the same
-        // canonical file_ref the indexer wrote. The path no longer exists, so
-        // canonicalizing it directly fails and falls through to the raw path —
-        // which diverges from the stored key when the corpus root is reached
-        // through a symlinked ancestor (the indexer canonicalized a live path,
-        // resolving the symlink). Rebuild the key from the root we canonicalized
-        // at setup (`canonical_watched`) joined with the path's tail under the
-        // watched dir, so the prune matches regardless of symlinked ancestors.
-        let canonical_root = match &owner.canonical_file_root {
-            Some(file_root) => file_root,
-            None => &owner.canonical_watched,
-        };
-        let corpus_key = CorpusKey {
-            name: corpus.name.clone(),
-            canonical_root: canonical_root.clone(),
-        };
-        let file_ref = delete_file_ref(owner, path);
-        if let Some(file_ref_str) = file_ref.as_path().to_str()
-            && let Err(e) = store.delete_file(&corpus_key, file_ref_str).await
-        {
-            tracing::warn!(
-                target: "hallouminate::daemon",
-                path = %path.display(),
-                error = %e,
-                "watcher: prune failed",
-            );
+        match read_changed_file(change) {
+            Ok(file) => files.push(file),
+            Err(e) => report_path_failure(
+                failures,
+                &change.path,
+                &format!("{e:?}"),
+                "watcher: skipping reindex, no-follow read failed",
+            ),
         }
     }
-    drop(guard);
-    PathOutcome::Handled(if restarts_idle_clock {
+    if files.is_empty() {
+        return GroupOutcome::Handled(IdleClock::Keep);
+    }
+
+    let registry = state.make_registry();
+    let mut embeddings_inserted = 0;
+    match index_changed_files(store, &registry, corpus, &files).await {
+        Ok(stats) => {
+            embeddings_inserted = stats.embeddings_inserted;
+            record_reindexed(state, churn, corpus, &files, stats.files_upserted);
+        }
+        Err(e) if files.len() == 1 => {
+            report_path_failure(
+                failures,
+                &files[0].path,
+                &e.to_string(),
+                "watcher: reindex failed",
+            );
+        }
+        Err(e) => {
+            tracing::debug!(
+                target: "hallouminate::daemon",
+                corpus = %corpus.name,
+                files = files.len(),
+                error = %e,
+                "watcher: group reindex failed, trying each file alone",
+            );
+            for file in &files {
+                let ChangedFile { path, bytes, mtime } = file;
+                match index_single_file_with_content(store, &registry, corpus, path, bytes, *mtime)
+                    .await
+                {
+                    Ok(stats) => {
+                        embeddings_inserted += stats.embeddings_inserted;
+                        record_reindexed(
+                            state,
+                            churn,
+                            corpus,
+                            std::slice::from_ref(file),
+                            stats.files_upserted,
+                        );
+                    }
+                    Err(e) => report_path_failure(
+                        failures,
+                        path,
+                        &e.to_string(),
+                        "watcher: reindex failed",
+                    ),
+                }
+                beat_pump(state);
+            }
+        }
+    }
+    GroupOutcome::Handled(if embeddings_inserted > 0 {
         IdleClock::Restart
     } else {
         IdleClock::Keep
     })
+}
+
+/// Reads a present file for indexing.
+///
+/// The caller's `path.is_file()` follows symlinks, so a symlinked leaf whose
+/// target is a regular file elsewhere still reaches here. This single
+/// no-follow read both rejects the symlink and supplies the content, closing
+/// the TOCTOU gap a separate check-then-read would leave open to a symlink
+/// swapped in between the two calls.
+fn read_changed_file(
+    change: &PendingChange<'_>,
+) -> Result<ChangedFile, hallouminate_domain::corpus::WriteError> {
+    let root = &change.owner.canonical_watched;
+    let relative = change
+        .path
+        .strip_prefix(root)
+        .expect("owning_corpus guarantees path starts_with canonical_watched");
+    let (bytes, mtime) = hallouminate_domain::corpus::read_no_follow_with_mtime(root, relative)?;
+    Ok(ChangedFile {
+        path: change.path.clone(),
+        bytes,
+        mtime,
+    })
+}
+
+/// Prunes the LanceDB rows of a deleted (or moved away) path, keyed on the
+/// same canonical file_ref the indexer wrote. The path no longer exists, so
+/// canonicalizing it directly fails and falls through to the raw path — which
+/// diverges from the stored key when the corpus root is reached through a
+/// symlinked ancestor (the indexer canonicalized a live path, resolving the
+/// symlink). Rebuild the key from the root we canonicalized at setup
+/// (`canonical_watched`) joined with the path's tail under the watched dir, so
+/// the prune matches regardless of symlinked ancestors.
+async fn prune_deleted_path(change: &PendingChange<'_>) {
+    let PendingChange {
+        path,
+        owner,
+        corpus,
+        store,
+        ..
+    } = change;
+    let canonical_root = match &owner.canonical_file_root {
+        Some(file_root) => file_root,
+        None => &owner.canonical_watched,
+    };
+    let corpus_key = CorpusKey {
+        name: corpus.name.clone(),
+        canonical_root: canonical_root.clone(),
+    };
+    let file_ref = delete_file_ref(owner, path);
+    if let Some(file_ref_str) = file_ref.as_path().to_str()
+        && let Err(e) = store.delete_file(&corpus_key, file_ref_str).await
+    {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            path = %path.display(),
+            error = %e,
+            "watcher: prune failed",
+        );
+    }
+}
+
+/// Counts one successful commit in the watcher counters and the churn ladder.
+/// One upsert anywhere in the commit ends the ladder's no-op streak.
+fn record_reindexed(
+    state: &DaemonState,
+    churn: &mut ChurnTracker,
+    corpus: &CorpusConfig,
+    files: &[ChangedFile],
+    upserted: usize,
+) {
+    let effect = if upserted == 0 {
+        ReindexEffect::NoOp
+    } else {
+        ReindexEffect::Upserted
+    };
+    for (position, file) in files.iter().enumerate() {
+        state.record_watcher_reindex(position >= upserted);
+        if let LadderOutcome::Action(action) = churn.record_reindex(effect, &file.path) {
+            state.record_ladder_trip(action);
+            // ForceMaintenance reconciles index state without killing the watcher.
+            let s = state.clone();
+            tokio::spawn(async move {
+                // GC only runs on the scheduled tick, not the churn-triggered path -- see orphaned-root-gc age review.
+                let _ = s.run_maintenance_tick(false).await;
+            });
+        }
+        tracing::debug!(
+            target: "hallouminate::daemon",
+            corpus = %corpus.name,
+            path = %file.path.display(),
+            commit_files = files.len(),
+            commit_upserted = upserted,
+            "watcher: reindexed changed file",
+        );
+    }
 }
 
 /// Logs a per-path watcher failure through `failures`: `warn` on the first
@@ -2272,6 +2461,19 @@ mod tests {
     /// accident; use `ChurnTracker::new` directly to test escalation itself.
     fn disabled_churn() -> ChurnTracker {
         ChurnTracker::new(u32::MAX, u32::MAX)
+    }
+
+    /// Runs one drain that holds a single changed path.
+    async fn handle_changed_path(
+        state: &DaemonState,
+        roots: &[WatchRoot],
+        path: &Path,
+        failures: &mut FailureCoalescer,
+        churn: &mut ChurnTracker,
+    ) {
+        let deferred =
+            process_change_batch(state, roots, vec![path.to_path_buf()], failures, churn).await;
+        assert_eq!(deferred, Vec::<PathBuf>::new(), "no debt gate is closed");
     }
 
     /// Set `path`'s modified time exactly (nanosecond precision), for tests
@@ -3949,13 +4151,14 @@ mod tests {
     }
 
     /// Debt can turn `Hard` after the pump took the paths out of `pending`.
+    /// The first group already waits for its lock; the second is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn paths_refused_in_the_middle_of_a_batch_return_to_pending() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let state = open_with_lasting_hard_debt(&tmp).await;
         state.clear_forced_hard_debt();
-        let (root, paths) = seeded_wiki(&tmp, 3);
+        let (root, paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 1);
         let key = root.corpus.primary_corpus_key().expect("corpus key");
         let held = state.lock_corpus(std::slice::from_ref(&key)).await;
         let (task, pending) = spawn_pump_with(&state, root, &paths);
@@ -4013,7 +4216,10 @@ mod tests {
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = open_with_lasting_hard_debt(&tmp).await;
-        let (root, paths) = seeded_wiki(&tmp, 2);
+        // More than one group, so the refused group, the change that waits for
+        // the next group, and the unread events must all come back.
+        let (root, mut paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 4);
+        paths.sort_unstable();
         let mut failures = disabled_coalescer();
         let mut churn = disabled_churn();
 
@@ -4029,7 +4235,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn process_change_batch_beats_once_per_finished_path() {
+    async fn process_change_batch_beats_once_per_finished_group() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let mut cfg = hallouminate_config::Config::default();
@@ -4037,7 +4243,7 @@ mod tests {
         cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
         cfg.daemon.idle_exit_secs = 0;
         let state = DaemonState::open(cfg, None).await.expect("open");
-        let (root, paths) = seeded_wiki(&tmp, 3);
+        let (root, paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 1);
         let key = root.corpus.primary_corpus_key().expect("corpus key");
         let roots = [root];
         let mut failures = disabled_coalescer();
@@ -4053,13 +4259,171 @@ mod tests {
         assert_eq!(
             pump_epoch(&state),
             0,
-            "a stuck path must not beat, or the watchdog misses a real hang",
+            "a stuck group must not beat, or the watchdog misses a real hang",
         );
         drop(held);
 
         let deferred = process_change_batch(&state, &roots, paths, &mut failures, &mut churn).await;
         assert_eq!(deferred, Vec::<PathBuf>::new());
-        assert_eq!(pump_epoch(&state), 3);
+        assert_eq!(pump_epoch(&state), 2);
+    }
+
+    /// A group holds the write lane and sends no heartbeat while it embeds,
+    /// so large files must not pile up in one group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_change_batch_splits_groups_by_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let (root, paths) = seeded_wiki(&tmp, 3);
+        for (index, path) in paths.iter().enumerate() {
+            let line = format!("line {index} of a large page\n\n");
+            let repeats = usize::try_from(MAX_COMMIT_BYTES).expect("fits") / line.len();
+            std::fs::write(path, line.repeat(repeats * 3 / 5)).expect("write large page");
+        }
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        process_change_batch(&state, &[root], paths, &mut failures, &mut churn).await;
+
+        assert_eq!(
+            pump_epoch(&state),
+            3,
+            "two large pages must not share a commit"
+        );
+    }
+
+    async fn open_without_embeddings(tmp: &tempfile::TempDir, ground: &str) -> DaemonState {
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join(ground).to_string_lossy().into_owned();
+        cfg.daemon.maintenance_interval_secs = 0;
+        cfg.daemon.idle_exit_secs = 0;
+        DaemonState::open(cfg, None).await.expect("open")
+    }
+
+    async fn superseded_versions(state: &DaemonState) -> u64 {
+        let hallouminate_adapters::LanceDebt { content, files } =
+            state.store().debt(Duration::ZERO).await.expect("debt read");
+        content.removable_versions
+            + content.protected_versions
+            + files.removable_versions
+            + files.protected_versions
+    }
+
+    async fn indexed_hashes(state: &DaemonState, key: &CorpusKey) -> Vec<(String, String)> {
+        let mut indexed = Vec::new();
+        for snapshot in state.store().list_files(key).await.expect("list files") {
+            indexed.push((snapshot.file_ref, snapshot.content_hash));
+        }
+        indexed.sort();
+        indexed
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_drain_creates_a_quarter_of_the_versions_of_single_file_drains() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let (root, paths) = seeded_wiki(&tmp, 50);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        let roots = [root];
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        let single = open_without_embeddings(&tmp, "single").await;
+        let before = superseded_versions(&single).await;
+        for path in &paths {
+            handle_changed_path(&single, &roots, path, &mut failures, &mut churn).await;
+        }
+        let single_versions = superseded_versions(&single).await - before;
+
+        let burst = open_without_embeddings(&tmp, "burst").await;
+        let before = superseded_versions(&burst).await;
+        process_change_batch(&burst, &roots, paths, &mut failures, &mut churn).await;
+        let burst_versions = superseded_versions(&burst).await - before;
+
+        assert!(
+            burst_versions * 4 <= single_versions,
+            "one drain made {burst_versions} versions; 50 drains made {single_versions}",
+        );
+        let indexed = indexed_hashes(&burst, &key).await;
+        assert_eq!(indexed.len(), 50);
+        assert_eq!(indexed, indexed_hashes(&single, &key).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_unindexable_file_does_not_block_the_rest_of_its_group() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let (root, paths) = seeded_wiki(&tmp, 5);
+        let key = root.corpus.primary_corpus_key().expect("corpus key");
+        // The indexer rejects a file whose mtime is before 1970.
+        set_mtime(&paths[2], UNIX_EPOCH - Duration::from_secs(60));
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+
+        let deferred =
+            process_change_batch(&state, &[root], paths.clone(), &mut failures, &mut churn).await;
+
+        assert_eq!(deferred, Vec::<PathBuf>::new());
+        let mut expected = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if index != 2 {
+                expected.push(path.to_string_lossy().into_owned());
+            }
+        }
+        let mut indexed = Vec::new();
+        for (file_ref, _) in indexed_hashes(&state, &key).await {
+            indexed.push(file_ref);
+        }
+        assert_eq!(indexed, expected);
+        assert_eq!(state.watcher_counters_snapshot(), (0, 4, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_drain_indexes_and_prunes_files_of_two_corpora() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let mut roots = Vec::new();
+        let mut keys = Vec::new();
+        let mut paths = Vec::new();
+        for name in ["alpha", "beta"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).expect("mkdir corpus");
+            let dir = dir.canonicalize().expect("canonicalize corpus");
+            for file in ["gone.md", "kept.md"] {
+                std::fs::write(dir.join(file), format!("# {name} {file}\n\nbody\n")).expect("seed");
+                paths.push(dir.join(file));
+            }
+            let corpus = corpus(name, dir.to_str().unwrap(), &["**/*.md"]);
+            keys.push(corpus.primary_corpus_key().expect("corpus key"));
+            roots.push(build_watch_root(&corpus, dir.to_str().unwrap()).expect("watch root"));
+        }
+        let mut failures = disabled_coalescer();
+        let mut churn = disabled_churn();
+        process_change_batch(&state, &roots, paths.clone(), &mut failures, &mut churn).await;
+        for key in &keys {
+            assert_eq!(indexed_hashes(&state, key).await.len(), 2);
+        }
+
+        for key in &keys {
+            std::fs::remove_file(key.canonical_root.join("gone.md")).expect("remove");
+            std::fs::write(key.canonical_root.join("kept.md"), "# New\n\nnew body\n")
+                .expect("rewrite");
+        }
+        let before = indexed_hashes(&state, &keys[0]).await;
+        process_change_batch(&state, &roots, paths, &mut failures, &mut churn).await;
+        for key in &keys {
+            let indexed = indexed_hashes(&state, key).await;
+            assert_eq!(indexed.len(), 1, "the deleted file must leave the index");
+            assert!(indexed[0].0.ends_with("kept.md"));
+            assert!(
+                !before.contains(&indexed[0]),
+                "the new text must be indexed"
+            );
+        }
     }
 
     /// `watch.catch_up_concurrency` from config must reach admission: with a
