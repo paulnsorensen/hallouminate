@@ -460,6 +460,10 @@ struct DaemonStateInner {
     /// pass via `reset_defer_count`; the observable WARN-at-11 behaviour is
     /// unchanged, only the storage moved.
     defer_count: AtomicU32,
+    /// Whether a maintenance pass holds the write lane now. A pass can hold it
+    /// for longer than `watchdog_stall_secs` and beats its own heartbeat, so
+    /// the watcher pump sets its work aside instead of waiting.
+    maintenance_in_lane: std::sync::atomic::AtomicBool,
     /// Watcher activity counters (events admitted, reindex passes
     /// completed, and reindexes that upserted nothing) -- additive storage
     /// for curd 9's status surface.
@@ -487,8 +491,8 @@ struct DaemonStateInner {
     /// Test override for the uid that mutating peers must match.
     #[cfg(unix)]
     authorized_uid: std::sync::OnceLock<u32>,
-    /// Test override for the maintenance debt level that the mutation gate reads.
-    debt_level: std::sync::OnceLock<super::debt::DebtLevel>,
+    /// Test override that makes the mutation gate read `Hard` maintenance debt.
+    hard_debt_forced: std::sync::atomic::AtomicBool,
     /// Requests that connection handlers started to dispatch.
     #[cfg(feature = "test-hooks")]
     dispatched: std::sync::atomic::AtomicU64,
@@ -743,6 +747,7 @@ impl DaemonState {
                     active_external_connections: Arc::new(AtomicUsize::new(0)),
                     active_internal_connections: Arc::new(AtomicUsize::new(0)),
                     defer_count: AtomicU32::new(0),
+                    maintenance_in_lane: std::sync::atomic::AtomicBool::new(false),
                     watcher_counters: WatcherCounters::default(),
                     last_ladder_trip: std::sync::Mutex::new(None),
                     supervisor: Arc::new(super::supervisor::Supervisor::new(
@@ -758,7 +763,7 @@ impl DaemonState {
                     shutdown,
                     #[cfg(unix)]
                     authorized_uid: std::sync::OnceLock::new(),
-                    debt_level: std::sync::OnceLock::new(),
+                    hard_debt_forced: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(feature = "test-hooks")]
                     dispatched: std::sync::atomic::AtomicU64::new(0),
                 }
@@ -830,17 +835,30 @@ impl DaemonState {
     }
 
     /// Makes the mutation gate of this daemon read `Hard` maintenance debt.
-    /// Integration tests use this to reach the retryable outcome without a
-    /// process-wide debt observation. The first call wins.
-    #[cfg(feature = "test-hooks")]
+    /// Tests use this to reach the `Hard` outcomes without a process-wide
+    /// debt observation.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn force_hard_debt_for_tests(&self) {
-        let _ = self.inner.debt_level.set(super::debt::DebtLevel::Hard);
+        self.inner
+            .hard_debt_forced
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Ends [`Self::force_hard_debt_for_tests`]: the gate reads real debt again.
+    #[cfg(test)]
+    pub(crate) fn clear_forced_hard_debt(&self) {
+        self.inner
+            .hard_debt_forced
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Debt level that a test forced, if any.
     pub(crate) fn forced_debt_level(&self) -> Option<super::debt::DebtLevel> {
-        self.inner.debt_level.get().copied()
+        self.inner
+            .hard_debt_forced
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(super::debt::DebtLevel::Hard)
     }
 
     /// Counts a request that a connection handler starts to dispatch.
@@ -1189,6 +1207,17 @@ impl DaemonState {
     /// Increment the consecutive-defer streak and return the new value.
     pub(super) fn increment_defer_count(&self) -> u32 {
         self.inner.defer_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(super) fn set_maintenance_in_lane(&self, holds_lane: bool) {
+        self.inner
+            .maintenance_in_lane
+            .store(holds_lane, Ordering::Release);
+    }
+
+    /// Whether a maintenance pass holds the write lane now.
+    pub(super) fn maintenance_in_lane(&self) -> bool {
+        self.inner.maintenance_in_lane.load(Ordering::Acquire)
     }
 
     /// Record `count` raw notify events admitted from one debounced batch.

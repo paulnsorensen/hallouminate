@@ -12,12 +12,16 @@
 //! [`acquire_lane`] only takes the
 //! write-lane permit -- callers reaching it already cleared the gate and
 //! hold the corpus lock the catch-up split documents.
+//! The watcher pump must not wait for maintenance at all, so it calls
+//! [`acquire_or_defer`], which refuses the write instead.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hallouminate_domain::common::CorpusKey;
 use tokio::sync::OwnedSemaphorePermit;
+
+use hallouminate_config::DaemonConfig;
 
 use super::debt::{self, DebtLevel, MaintenanceDebt};
 use super::oplog;
@@ -43,11 +47,7 @@ pub(super) async fn acquire(
     let corpus_guard = state.lock_corpus(keys).await;
     drop(corpus_lock_wait);
     let write_lane_wait = oplog::stage("write_lane_wait");
-    let permit = state
-        .write_lane()
-        .acquire_owned()
-        .await
-        .map_err(|_| "write lane closed")?;
+    let permit = acquire_lane(state).await?;
     drop(write_lane_wait);
     Ok(MutationGuard::new(permit, corpus_guard))
 }
@@ -60,14 +60,95 @@ pub(super) async fn acquire(
 /// same corpus head-of-line-blocks behind it for up to `hard_block_wait_secs`.
 pub(super) async fn await_debt_gate(state: &DaemonState) -> Result<(), &'static str> {
     let daemon_cfg = &state.baseline().daemon;
-    let maintenance_disabled = daemon_cfg.maintenance_interval_secs == 0;
     gate(
-        || probe_admitting_hard_debt_without_maintenance(state, maintenance_disabled),
+        || admission_level(state),
         Duration::from_millis(daemon_cfg.debt_soft_delay_ms),
         Duration::from_secs(daemon_cfg.hard_block_wait_secs),
-        Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1)),
+        poll_interval(daemon_cfg),
     )
     .await
+}
+
+/// Gap between two debt probes while `Hard` lasts: the debt-cache TTL, since
+/// a faster poll could only hit the cache.
+pub(super) fn poll_interval(daemon_cfg: &DaemonConfig) -> Duration {
+    Duration::from_secs(daemon_cfg.debt_cache_ttl_secs.max(1))
+}
+
+/// How long [`acquire_or_defer`] waits before it checks whether maintenance is
+/// what it waits for. Far below any useful watchdog limit.
+const LANE_CHECK: Duration = Duration::from_secs(1);
+
+/// [`acquire`] for a caller that must not wait for maintenance, such as the
+/// watcher pump, whose one task also serves the reconcile tick and the
+/// watchdog heartbeat. `Ok(None)` means debt is `Hard`, or a maintenance pass
+/// holds the write lane after a whole [`LANE_CHECK`]. That pass can also be
+/// the reason for a held corpus lock, because another write keeps it while
+/// waiting for the lane. Nothing started; the caller keeps the work and
+/// retries. `Soft` still charges its delay.
+///
+/// The wait for any other lock holder has no bound, so a write that never
+/// ends still trips the watchdog.
+pub(super) async fn acquire_or_defer(
+    state: &DaemonState,
+    keys: &[CorpusKey],
+) -> Result<Option<MutationGuard>, &'static str> {
+    match admission_level(state).await {
+        DebtLevel::Ok => {}
+        DebtLevel::Soft => {
+            tokio::time::sleep(Duration::from_millis(
+                state.baseline().daemon.debt_soft_delay_ms,
+            ))
+            .await;
+        }
+        DebtLevel::Hard => {
+            warn_deferred();
+            return Ok(None);
+        }
+    }
+    // Dropping this future gives up both waits and any lock it already holds.
+    let admission = async {
+        let corpus_guard = state.lock_corpus(keys).await;
+        let permit = acquire_lane(state).await?;
+        Ok(MutationGuard::new(permit, corpus_guard))
+    };
+    tokio::pin!(admission);
+    loop {
+        tokio::select! {
+            biased;
+            guard = &mut admission => return guard.map(Some),
+            () = tokio::time::sleep(LANE_CHECK) => {
+                if state.maintenance_in_lane() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Whether [`acquire_or_defer`] would refuse a write now.
+pub(super) async fn defers_writes(state: &DaemonState) -> bool {
+    match admission_level(state).await {
+        DebtLevel::Ok | DebtLevel::Soft => state.maintenance_in_lane(),
+        DebtLevel::Hard => {
+            warn_deferred();
+            true
+        }
+    }
+}
+
+fn warn_deferred() {
+    if HARD_DEBT_DEFER_WARN.should_log() {
+        tracing::warn!(
+            target: "hallouminate::daemon",
+            "maintenance debt is Hard; watcher changes wait until maintenance catches up",
+        );
+    }
+}
+
+async fn admission_level(state: &DaemonState) -> DebtLevel {
+    let maintenance_disabled = state.baseline().daemon.maintenance_interval_secs == 0;
+    probe_admitting_hard_debt_without_maintenance(state, maintenance_disabled).await
 }
 
 /// The write-lane permit alone, for a caller that already cleared
@@ -154,6 +235,7 @@ impl WarnThrottle {
 static DEBT_READ_FAILURE_WARN: WarnThrottle = WarnThrottle::new();
 static HARD_DEBT_NO_MAINTENANCE_WARN: WarnThrottle = WarnThrottle::new();
 static HARD_DEBT_BLOCK_WARN: WarnThrottle = WarnThrottle::new();
+static HARD_DEBT_DEFER_WARN: WarnThrottle = WarnThrottle::new();
 
 /// Re-reads real debt from the store, classifies it, and records the fresh
 /// level into `debt::OBSERVED`. Used by the mutation gate's cache-miss path
@@ -349,6 +431,40 @@ mod tests {
         let level = debt::level();
         debt::OBSERVED.record(DebtLevel::Ok);
         assert_eq!(level, DebtLevel::Soft);
+    }
+
+    /// Another write of the same corpus can wait for the lane and hold the
+    /// corpus lock meanwhile. The debt-cache TTL must not set the wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferring_caller_waits_for_maintenance_at_neither_lock() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        cfg.daemon.maintenance_interval_secs = 0;
+        cfg.daemon.idle_exit_secs = 0;
+        cfg.daemon.debt_cache_ttl_secs = 3600;
+        let state = DaemonState::open(cfg, None).await.expect("open");
+        let key = [CorpusKey::from_configured_root("wiki", "/wiki")];
+        let lane = state
+            .acquire_maintenance_lane(state.shutdown_token())
+            .await
+            .expect("maintenance lane");
+        let is_deferred = async || {
+            tokio::time::timeout(Duration::from_secs(10), acquire_or_defer(&state, &key))
+                .await
+                .expect("the caller must not wait for the pass")
+                .expect("the lane is open")
+                .is_none()
+        };
+
+        assert!(is_deferred().await, "maintenance holds the lane");
+        let other_write = state.lock_corpus(&key).await;
+        assert!(is_deferred().await, "a waiting write holds the corpus");
+        drop(lane);
+        drop(other_write);
+        assert!(!is_deferred().await, "both locks are free");
     }
 
     // -- gate: graduated behavior under a paused clock --

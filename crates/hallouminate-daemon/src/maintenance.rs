@@ -42,6 +42,19 @@ pub(super) enum MaintenanceTick {
     Stop,
 }
 
+/// The write lane, held by a maintenance pass. The flag clears before the
+/// permit drops, so it is never set while another writer holds the lane.
+pub(super) struct MaintenanceLane {
+    state: DaemonState,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for MaintenanceLane {
+    fn drop(&mut self) {
+        self.state.set_maintenance_in_lane(false);
+    }
+}
+
 /// Why a due maintenance pass was deferred instead of run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferReason {
@@ -615,15 +628,20 @@ impl DaemonState {
 
     /// Waits for the write lane. Returns `None` on shutdown or when the lane
     /// is closed.
-    async fn acquire_maintenance_lane(
+    pub(super) async fn acquire_maintenance_lane(
         &self,
         shutdown: &CancellationToken,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        tokio::select! {
+    ) -> Option<MaintenanceLane> {
+        let permit = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => None,
-            permit = self.write_lane().acquire_owned() => permit.ok(),
-        }
+            _ = shutdown.cancelled() => return None,
+            permit = self.write_lane().acquire_owned() => permit.ok()?,
+        };
+        self.set_maintenance_in_lane(true);
+        Some(MaintenanceLane {
+            state: self.clone(),
+            _permit: permit,
+        })
     }
 
     /// Phase 1 of orphaned-root GC: scan for retired roots. Read-only --
