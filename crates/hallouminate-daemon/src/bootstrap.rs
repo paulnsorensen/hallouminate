@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 
-use super::transport::LocalStream;
+use super::transport::connect;
 
 use super::client::{connect_at, daemon_busy};
 use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse};
@@ -98,7 +98,7 @@ pub async fn ensure_daemon_running() -> anyhow::Result<()> {
         CONNECTION_BUDGET,
         move || {
             let socket = socket_for_connect.clone();
-            async move { LocalStream::connect(socket).await.is_ok() }
+            async move { connect(&socket).await.is_ok() }
         },
         tokio::time::sleep,
         || started.elapsed(),
