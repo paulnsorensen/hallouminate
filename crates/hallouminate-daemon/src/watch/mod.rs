@@ -23,7 +23,6 @@
 //! through the debt gate; the pump uses `backpressure::acquire_or_defer`,
 //! because one task that waits for maintenance would stop its own heartbeat.
 
-#[cfg(target_os = "linux")]
 mod native;
 pub(crate) mod registry;
 
@@ -53,10 +52,7 @@ use super::state::{DaemonState, IdleClock, WorkClass, corpus_lock_keys, path_loc
 use registry::{DetachedRootObservation, RegistrationId};
 use tokio_util::task::TaskTracker;
 
-#[cfg(target_os = "linux")]
-use native::NativeWatcher;
-#[cfg(not(target_os = "linux"))]
-type NativeWatcher = notify::RecommendedWatcher;
+use native::{NativeWatcher, RESCAN_INFO};
 
 type NativeDebouncer = notify_debouncer_full::Debouncer<NativeWatcher, NoCache>;
 
@@ -1391,7 +1387,9 @@ fn build_debouncer(
     let state_for_debouncer = state.clone();
     let pending_for_debouncer = pending;
     let wake_for_debouncer = wake;
-    let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::ALL);
+    // Without access events: they start no work, but on Linux enough of them
+    // fill the event queue, and an overflow costs a scan of every root.
+    let notify_config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let config = DebouncerConfig::default()
         .with_timeout(debounce)
         .with_notify_config(notify_config);
@@ -1494,6 +1492,12 @@ async fn run_pump(
                 continue;
             }
             _ = reconcile_tick.tick() => {
+                // Taken here and not on each wake, so a long event storm costs
+                // at most one walk of each root per tick.
+                let rescan = std::mem::take(
+                    &mut pending.lock().expect("watch pending-paths mutex").rescan,
+                );
+                queue_rescans(state.watch_registry(), &rescan);
                 run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
                 last_reconciled = state.watch_registry().generation();
                 state
@@ -1539,7 +1543,7 @@ async fn run_pump(
             last_reconciled = state.watch_registry().generation();
         }
         // Probe before the drain: paths left in `pending` keep coalescing with
-        // new events, and an overflow cannot trigger a rescan on every retry.
+        // new events.
         let has_pending = !pending
             .lock()
             .expect("watch pending-paths mutex")
@@ -1548,18 +1552,11 @@ async fn run_pump(
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }
-        let (paths, overflow) = {
+        // `pending.rescan` stays: only the reconcile tick takes it.
+        let paths = {
             let mut pending = pending.lock().expect("watch pending-paths mutex");
-            (
-                pending.paths.drain().collect::<Vec<_>>(),
-                std::mem::take(&mut pending.overflow),
-            )
+            pending.paths.drain().collect::<Vec<_>>()
         };
-        if overflow {
-            state.watch_registry().mark_reconcile_due_all();
-            pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
-            last_reconciled = state.watch_registry().generation();
-        }
         if !paths.is_empty() {
             let deferred =
                 process_change_batch(&state, &pump.roots, paths, &mut failures, &mut churn).await;
@@ -1679,24 +1676,96 @@ fn spawn_corpus_watcher_with(
 }
 
 /// Upper bound on distinct pending paths tracked between catch-up drains,
-/// before `record_pending` starts marking `overflow` instead of inserting.
+/// before `record_pending` asks for a rescan of the changed directory instead.
 const MAX_PENDING_PATHS: usize = 4096;
 
 #[derive(Default)]
 struct PendingPaths {
     paths: std::collections::HashSet<PathBuf>,
-    overflow: bool,
+    rescan: RescanRequest,
 }
 
 impl PendingPaths {
-    /// Adds `path`, or marks `overflow` when the set is full.
+    /// Adds `path`, or asks for a rescan of its directory when the set is full.
+    /// For a watched directory itself that also covers the roots next to it,
+    /// at the cost of one extra walk each.
     fn insert_bounded(&mut self, path: PathBuf) {
         if self.paths.len() < MAX_PENDING_PATHS || self.paths.contains(&path) {
             self.paths.insert(path);
         } else {
-            self.overflow = true;
+            self.rescan
+                .add(path.parent().unwrap_or(&path).to_path_buf());
         }
     }
+}
+
+/// The places where changes were lost, so only a directory walk finds them.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum RescanRequest {
+    #[default]
+    Nothing,
+    Below(HashSet<PathBuf>),
+    Everything,
+}
+
+impl RescanRequest {
+    /// Adds one directory, or widens to `Everything` when the set is full.
+    fn add(&mut self, directory: PathBuf) {
+        match self {
+            RescanRequest::Everything => {}
+            RescanRequest::Nothing => *self = RescanRequest::Below(HashSet::from([directory])),
+            RescanRequest::Below(directories) => {
+                directories.insert(directory);
+                if directories.len() > MAX_PENDING_PATHS {
+                    *self = RescanRequest::Everything;
+                }
+            }
+        }
+    }
+}
+
+/// Queues one walk for each registration that `rescan` affects, and returns
+/// whether there was any.
+fn queue_rescans(registry: &registry::WatchRegistry, rescan: &RescanRequest) -> bool {
+    let mut affected = HashSet::new();
+    for (id, root) in registry.snapshot_roots() {
+        let is_affected = match rescan {
+            RescanRequest::Nothing => false,
+            RescanRequest::Everything => true,
+            RescanRequest::Below(directories) => directories
+                .iter()
+                .any(|directory| rescan_affects(&root, directory)),
+        };
+        if is_affected {
+            affected.insert(id);
+        }
+    }
+    if affected.is_empty() {
+        return false;
+    }
+    tracing::info!(
+        target: "hallouminate::daemon",
+        roots = affected.len(),
+        "watcher: change events were lost; scanning the affected roots",
+    );
+    registry.queue_full_walks(affected);
+    true
+}
+
+/// Whether files of `root` can be below `directory`, or the other way round.
+/// The operating system reports the watched form of a path, and an ancestor of
+/// the watched directory when it lost events there.
+fn rescan_affects(root: &WatchRoot, directory: &Path) -> bool {
+    let (watched, canonical) = match (&root.configured_file_root, &root.canonical_file_root) {
+        (Some(configured), Some(canonical)) => (configured, canonical),
+        (Some(_) | None, None) | (None, Some(_)) => (&root.watched, &root.canonical_watched),
+    };
+    for form in [watched, canonical] {
+        if form.starts_with(directory) || directory.starts_with(form) {
+            return true;
+        }
+    }
+    false
 }
 
 impl std::ops::Deref for PendingPaths {
@@ -1718,26 +1787,37 @@ impl std::ops::DerefMut for PendingPaths {
 /// that touches one file many times (or arrives in several batches before the
 /// consumer next drains) still reindexes it once per drain.
 ///
-/// Filters by event *kind* first: `notify` 8.x's inotify backend subscribes
-/// `WatchMask::OPEN`, so read-opens (including the reads reindexing itself
-/// performs) surface as `EventKind::Access(_)`. Admitting those would make the
-/// watcher feed itself — boot catch-up reads every corpus file, each read
-/// emits an Access event, each Access event schedules a reindex, forever.
+/// Filters by event *kind* first, as the watcher's own mask does: a read of
+/// a corpus file can surface as `EventKind::Access(_)`, and the reads that
+/// reindexing itself performs would then make the watcher feed itself — boot
+/// catch-up reads every corpus file, each read emits an Access event, each
+/// Access event schedules a reindex, forever.
 /// Only actual mutations schedule reindexing: `Create`, `Modify` (data,
 /// metadata, or a rename's `Name(RenameMode::_)`), and `Remove`. The
 /// catch-all `EventKind::Any` (used in tests and by backends that can't
 /// distinguish, e.g. `PollWatcher`) is admitted too — dropping it risks
 /// discarding a real mutation the backend just couldn't classify, and a
-/// spurious reindex is cheap. `EventKind::Other` is admitted-by-default here
-/// as well: notify's inotify backend only emits it for an inotify queue
-/// overflow forcing a directory rescan (`Flag::Rescan`), never for a
-/// non-mutating access, so treating it like `Any` is the conservative call.
+/// spurious reindex is cheap.
+///
+/// A rescan request means that the operating system dropped events. It
+/// becomes a [`RescanRequest`]: for the directories that it names, or for
+/// every root when it names none.
 fn record_pending(
     pending: &std::sync::Mutex<PendingPaths>,
     events: &[notify_debouncer_full::DebouncedEvent],
 ) {
     let mut pending = pending.lock().expect("watch pending-paths mutex");
     for event in events {
+        if event.need_rescan() {
+            pending.rescan = RescanRequest::Everything;
+            continue;
+        }
+        if event.info() == Some(RESCAN_INFO) {
+            for path in event.paths.iter().skip(1) {
+                pending.rescan.add(path.clone());
+            }
+            continue;
+        }
         if matches!(event.kind, notify::EventKind::Access(_)) {
             continue;
         }
@@ -3020,14 +3100,24 @@ mod tests {
         }
         let selected_extra_id = selected_extra_id.expect("selected extra registration");
 
-        pending.lock().expect("pending mutex").overflow = true;
+        pending.lock().expect("pending mutex").rescan = RescanRequest::Everything;
         let heartbeat_before_overflow = state
             .heartbeat()
             .epoch(crate::heartbeat::TaskName::WatcherPump);
         wake.notify_one();
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pending.lock().expect("pending mutex").rescan,
+            RescanRequest::Everything,
+            "a rescan request must wait for the reconcile tick"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
         let mut overflow_processed = false;
         wait_for(|| {
-            let pending_consumed = !pending.lock().expect("pending mutex").overflow;
+            let pending_consumed =
+                pending.lock().expect("pending mutex").rescan == RescanRequest::Nothing;
             let catch_up_done = state.watch_registry().catch_up_state(&selected_extra_id)
                 == Some(registry::CatchUpState::Done);
             let heartbeat_advanced = state
@@ -3039,7 +3129,10 @@ mod tests {
             ready
         })
         .await;
-        assert!(!pending.lock().expect("pending mutex").overflow);
+        assert_eq!(
+            pending.lock().expect("pending mutex").rescan,
+            RescanRequest::Nothing
+        );
         assert!(
             overflow_processed,
             "overflow reconciliation was not processed"
@@ -3055,13 +3148,6 @@ mod tests {
             state.watch_registry().catch_up_state(&selected_extra_id),
             Some(registry::CatchUpState::Done)
         );
-        assert_eq!(
-            hook.lock().expect("hook mutex").attempts.get(&root),
-            Some(&1)
-        );
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        wait_for(|| hook.lock().expect("hook mutex").attempts.get(&root) == Some(&2)).await;
         assert_eq!(
             hook.lock().expect("hook mutex").attempts.get(&root),
             Some(&2)
@@ -4095,7 +4181,11 @@ mod tests {
             .expect("pump task");
         let waiting = pending.lock().expect("pending mutex");
         assert_eq!(waiting.len(), 13, "parked paths must not be dropped");
-        assert!(!waiting.overflow, "parking must not force a full rescan");
+        assert_eq!(
+            waiting.rescan,
+            RescanRequest::Nothing,
+            "parking must not force a rescan"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5427,7 +5517,7 @@ body
     }
 
     #[test]
-    fn record_pending_bounds_unique_paths_and_marks_overflow() {
+    fn record_pending_bounds_unique_paths_and_rescans_the_dropped_directory() {
         let pending: std::sync::Mutex<PendingPaths> =
             std::sync::Mutex::new(PendingPaths::default());
         let events: Vec<_> = (0..=MAX_PENDING_PATHS)
@@ -5445,10 +5535,150 @@ body
         {
             let pending = pending.lock().expect("pending mutex");
             assert_eq!(pending.paths.len(), MAX_PENDING_PATHS);
-            assert!(pending.overflow);
+            assert_eq!(
+                pending.rescan,
+                RescanRequest::Below(HashSet::from([PathBuf::from("/srv/wiki")]))
+            );
         }
         let other = std::sync::Mutex::new(PendingPaths::default());
-        assert!(!other.lock().expect("other pending mutex").overflow);
+        assert_eq!(
+            other.lock().expect("other pending mutex").rescan,
+            RescanRequest::Nothing
+        );
+    }
+
+    /// Every rescan request in one debounce window must reach the pump. The
+    /// debouncer alone keeps only the last one, and drops the queued events of
+    /// a directory that is removed.
+    #[test]
+    fn every_rescan_request_survives_the_debouncer() {
+        /// Reports two lost directories and the removal of one of them as soon
+        /// as it exists.
+        struct LossyWatcher;
+        impl notify::Watcher for LossyWatcher {
+            fn new<F: notify::EventHandler>(
+                mut handler: F,
+                _config: notify::Config,
+            ) -> notify::Result<Self> {
+                for directory in ["/srv/a", "/srv/b"] {
+                    handler.handle_event(Ok(notify::Event::new(notify::EventKind::Other)
+                        .set_flag(notify::event::Flag::Rescan)
+                        .add_path(PathBuf::from(directory))));
+                }
+                handler.handle_event(Ok(notify::Event::new(notify::EventKind::Remove(
+                    notify::event::RemoveKind::Folder,
+                ))
+                .add_path(PathBuf::from("/srv/a"))));
+                Ok(Self)
+            }
+            fn watch(&mut self, _path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
+                Ok(())
+            }
+            fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _debouncer = new_debouncer_opt::<_, native::NativeWatcher<LossyWatcher>, _>(
+            DebouncerConfig::default().with_timeout(Duration::from_millis(20)),
+            sender,
+            NoCache,
+        )
+        .expect("build debouncer");
+        let pending = std::sync::Mutex::new(PendingPaths::default());
+        let expected = RescanRequest::Below(HashSet::from([
+            PathBuf::from("/srv/a"),
+            PathBuf::from("/srv/b"),
+        ]));
+        while pending.lock().expect("pending mutex").rescan != expected {
+            let events = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a rescan request was lost")
+                .expect("no backend error");
+            record_pending(&pending, &events);
+        }
+        assert_eq!(
+            pending.lock().expect("pending mutex").paths,
+            HashSet::from([PathBuf::from("/srv/a")]),
+            "only the removal is a changed path"
+        );
+    }
+
+    #[test]
+    fn a_rescan_request_without_a_path_affects_every_root() {
+        let pending = std::sync::Mutex::new(PendingPaths::default());
+        let request = native::queueable_rescan(
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan),
+        );
+        record_pending(
+            &pending,
+            &[notify_debouncer_full::DebouncedEvent::new(
+                request,
+                std::time::Instant::now(),
+            )],
+        );
+        assert_eq!(
+            pending.lock().expect("pending mutex").rescan,
+            RescanRequest::Everything
+        );
+    }
+
+    #[test]
+    fn a_rescan_walks_each_affected_root_once_and_no_other() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonical tempdir");
+        let registry = WatchRegistry::new();
+        let cfg = std::sync::Arc::new(hallouminate_config::Config::default());
+        for name in ["a", "b"] {
+            std::fs::create_dir(base.join(name)).expect("create root");
+        }
+        std::fs::create_dir(base.join("c")).expect("create file parent");
+        std::fs::write(base.join("c/only.md"), "# Only\n").expect("write file root");
+        for (name, path) in [("a", "a"), ("b", "b"), ("file", "c/only.md")] {
+            let configured = corpus(name, base.join(path).to_str().unwrap(), &["**/*.md"]);
+            let roots = watch_roots_for(&configured);
+            registry.seed_baseline(configured, cfg.clone(), roots);
+        }
+        let walks = |directory: &str| {
+            let request = RescanRequest::Below(HashSet::from([base.join(directory)]));
+            let mut names = Vec::new();
+            if queue_rescans(&registry, &request) {
+                while let Some(id) = registry.begin_next_catch_up(1) {
+                    names.push(id.corpus_key.name.clone());
+                    registry.finish_catch_up(&id, Ok(()));
+                }
+            }
+            names.sort();
+            names
+        };
+
+        assert_eq!(walks("a/sub/dir"), ["a"], "a directory below one root");
+        assert_eq!(walks("c"), ["file"], "the parent of a file root");
+        assert_eq!(walks(""), ["a", "b", "file"], "an ancestor of every root");
+        assert!(walks("elsewhere").is_empty());
+    }
+
+    #[test]
+    fn a_rescan_during_a_walk_queues_another_walk() {
+        let registry = WatchRegistry::new();
+        let configured = corpus("wiki", "/srv/wiki", &["**/*.md"]);
+        let roots = watch_roots_for(&configured);
+        registry.seed_baseline(
+            configured,
+            std::sync::Arc::new(hallouminate_config::Config::default()),
+            roots,
+        );
+        assert!(queue_rescans(&registry, &RescanRequest::Everything));
+        let id = registry.begin_next_catch_up(1).expect("first walk");
+        assert!(queue_rescans(&registry, &RescanRequest::Everything));
+        registry.finish_catch_up(&id, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        registry.finish_catch_up(&id, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), None);
     }
 
     /// `record_pending` coalesces duplicate paths within one batch and across
@@ -6211,7 +6441,7 @@ body
             .seed_baseline(configured, std::sync::Arc::new(cfg.clone()), roots);
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths {
             paths: std::collections::HashSet::new(),
-            overflow: true,
+            rescan: RescanRequest::Everything,
         }));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let debouncer = build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false)
@@ -6232,7 +6462,7 @@ body
             pending,
             TaskTracker::new(),
             PumpConfig {
-                reconcile_interval: Duration::from_secs(3600),
+                reconcile_interval: Duration::from_secs(1),
                 failure_reminder: Duration::ZERO,
                 churn_warn_at: u32::MAX,
                 churn_act_at: u32::MAX,

@@ -1885,6 +1885,26 @@ impl WatchRegistry {
         self.signal_changed();
     }
 
+    /// Queues one full walk for each of `ids`. A registration whose walk is
+    /// already running gets another one, because the running walk may have
+    /// passed the changed place already.
+    pub(crate) fn queue_full_walks(&self, ids: impl IntoIterator<Item = RegistrationId>) {
+        let mut guard = self.lock();
+        for id in ids {
+            let Some(reg) = guard.regs.get_mut(&id) else {
+                continue;
+            };
+            if reg.retirement_due {
+                continue;
+            }
+            reg.pending = PendingWork::FullRoot;
+            Self::mark_dirty_locked(&mut guard, &id);
+        }
+        guard.generation += 1;
+        drop(guard);
+        self.signal_changed();
+    }
+
     /// Promotes `NotStarted`/`Done` to `Queued` and appends `id` to the
     /// fair-share queue. A no-op when `id` is unknown, already `Queued`
     /// (avoids a duplicate queue entry), or `InFlight` (its follow-up rides
@@ -1913,6 +1933,10 @@ impl WatchRegistry {
     /// `mark_reconcile_due_all` -- not immediate re-admission -- is what
     /// retries a failing registration; this is what keeps a persistently
     /// failing pass from busy-looping.
+    ///
+    /// Clears the pending work of each started registration: the pass covers
+    /// everything that changed before it starts, so only a later change
+    /// needs a follow-up pass.
     pub(crate) fn begin_next_catch_up(&self, limit: usize) -> Option<RegistrationId> {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -1947,6 +1971,7 @@ impl WatchRegistry {
                 continue;
             };
             leader.catch_up = CatchUpState::InFlight;
+            leader.pending = PendingWork::Idle;
             let mut members = vec![id.clone()];
             let group_members: Vec<RegistrationId> = inner
                 .queue
@@ -1965,6 +1990,7 @@ impl WatchRegistry {
             for member_id in group_members {
                 if let Some(member) = inner.regs.get_mut(&member_id) {
                     member.catch_up = CatchUpState::InFlight;
+                    member.pending = PendingWork::Idle;
                 }
                 inner.queue.retain(|candidate| candidate != &member_id);
                 members.push(member_id);
@@ -3690,9 +3716,9 @@ mod tests {
             "the reconcile tick's admission must retry the failed registration"
         );
         assert_eq!(
-            registry.pending(&id),
-            Some(PendingWork::FullRoot),
-            "pending work stays FullRoot until a pass succeeds"
+            registry.finish_catch_up(&id, Err("boom".into())),
+            PendingWork::FullRoot,
+            "a retry that fails again must keep asking for a full pass"
         );
     }
 
@@ -3843,18 +3869,9 @@ mod tests {
         registry.mark_reconcile_due_all();
         assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
         registry.finish_catch_up(&id, Ok(()));
-        // The failed pass left FullRoot pending, so the successful pass
-        // conservatively re-queues one more pass; the warning stays until
-        // that pass finishes.
-        assert_eq!(
-            registry.recovery_warnings_for(&ConfigSource::Baseline, &queried),
-            vec![(
-                "wiki".into(),
-                "root <no root>; recovery state queued; reconciliation not complete".into()
-            )]
-        );
-        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
-        registry.finish_catch_up(&id, Ok(()));
+        // The retry walked the whole root after the failure, so nothing is
+        // left to repeat.
+        assert_eq!(registry.begin_next_catch_up(1), None);
         assert!(
             registry
                 .recovery_warnings_for(&ConfigSource::Baseline, &queried)
@@ -4824,6 +4841,28 @@ mod tests {
         assert!(guard.queue.contains(&member), "member is requeued");
     }
 
+    /// One walk covers a root that the baseline and a repo layer share.
+    #[test]
+    fn a_rescan_walks_a_shared_root_once() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        let member_source = ConfigSource::RepoLayer(PathBuf::from("/repo-member"));
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg.clone(), vec![]);
+        registry.register(member_source.clone(), corpus("wiki"), cfg, vec![]);
+        let leader = baseline_id("wiki");
+        let member = RegistrationId {
+            source: member_source,
+            corpus_key: leader.corpus_key.clone(),
+        };
+        let first = registry.begin_next_catch_up(1).expect("first walk");
+        registry.finish_catch_up(&first, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), None);
+
+        registry.queue_full_walks([leader, member]);
+        let rescan = registry.begin_next_catch_up(1).expect("rescan walk");
+        registry.finish_catch_up(&rescan, Ok(()));
+        assert_eq!(registry.begin_next_catch_up(1), None);
+    }
     #[test]
     fn successful_group_pass_clears_member_last_error() {
         let registry = WatchRegistry::new();
