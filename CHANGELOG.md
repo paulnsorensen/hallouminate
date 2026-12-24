@@ -34,7 +34,7 @@ for each release window.
 - Daemon: `daemon status` answers from any directory, without repository discovery, so a large workspace or a repository without Hallouminate config no longer delays or fails it
 - Daemon: Maintenance under I/O pressure now compacts the index; before, it could finish without removing any fragment
 - Daemon: on macOS, `daemon stop` and `daemon restart` no longer hang forever when the daemon closes its socket while the command checks it
-- Daemon: `daemon stop` and `daemon restart` now end the old process even when a file read in it never returns; before, they reported success and the process stayed alive
+- Daemon: `daemon stop` and `daemon restart` now end the old process even when a file read in it never returns; before, they reported success and the process stayed alive. When a request is stuck, the command can fail after 10 seconds while the daemon still stops; run it again
 
 ### Upgrade notes
 

@@ -2416,9 +2416,10 @@ fn record_reindexed(
     files: &[ChangedFile],
     upserted: usize,
 ) {
-    // The first files count as the upserted ones, so the no-op files come last.
-    for (position, file) in files.iter().enumerate() {
-        state.record_watcher_reindex(position >= upserted, &file.path);
+    if let Some(file) = files.first() {
+        state.record_watcher_reindexes(files.len() as u64, upserted as u64, &file.path);
+    }
+    for file in files {
         tracing::debug!(
             target: "hallouminate::daemon",
             corpus = %corpus.name,

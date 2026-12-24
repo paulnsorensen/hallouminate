@@ -44,6 +44,11 @@ stalled query, shows nothing.[^status]
 Shutdown waits up to 30 s for requests and maintenance, and the command waits
 only 10 s. If the command fails, run it again after the daemon stops.[^stop]
 
+The daemon serves 64 connections at a time. If 64 requests wait behind stuck
+work, it reads no new command, so `restart`, `stop` and `status` all time out.
+Then `kill <pid>` starts the same shutdown, because the signal needs no
+connection.[^permits]
+
 At exit the process waits at most 1 s for blocking work. So a file read that
 never returns cannot keep the old process alive.[^exit]
 
@@ -77,6 +82,7 @@ See [[maintenance-compaction-index-deltas]] for maintenance and
 [^status]: `crates/hallouminate-daemon/src/status.rs::warn_about_slow_work`
 [^stop]: `crates/hallouminate-daemon/src/server.rs::SHUTDOWN_DRAIN_TIMEOUT`; `crates/hallouminate-daemon/src/lifecycle.rs::STOP_TIMEOUT`
 [^exit]: `crates/hallouminate/src/main.rs::BLOCKING_WORK_EXIT_LIMIT`
+[^permits]: `crates/hallouminate-daemon/src/server.rs::MAX_CONCURRENT_CONNECTIONS`; `crates/hallouminate-daemon/src/server.rs::spawn_signal_handlers`
 [^frameworks]: `docs/adr/infrastructure-ownership-001.md`; `docs/adr/infrastructure-ownership-003.md`
 
 _Source: ADR daemon-rework-007 · Updated: 2026-12-23 · Supersedes: supervisor-restart-ladder_

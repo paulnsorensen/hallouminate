@@ -558,9 +558,9 @@ impl Drop for ConnectionGuard {
 const NOOP_WARN_EVERY: u64 = 50;
 
 /// Watcher activity counters (ADR daemon-rework seed 4): raw notify events
-/// admitted per debounced batch, completed reindex passes, reindexes that
-/// upserted no rows (`ApplyStats::files_upserted == 0`), and the length of the
-/// current run of such reindexes.
+/// admitted per debounced batch, reindexed files, reindexed files without a
+/// content change, and the length of the current run of commits that changed
+/// no content, in files.
 #[derive(Debug, Default)]
 struct WatcherCounters {
     events: AtomicU64,
@@ -1210,20 +1210,24 @@ impl DaemonState {
             .fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Record one completed reindex pass of `path`; `noop` marks a pass that
-    /// upserted no rows (`ApplyStats::files_upserted == 0`). A long run of
-    /// no-op passes means that something rewrites files with the content they
-    /// already have, so each `NOOP_WARN_EVERY` of them logs one warning.
-    pub(crate) fn record_watcher_reindex(&self, noop: bool, path: &Path) {
+    /// Record one commit that reindexed `files` files and changed the content
+    /// of `upserted` of them. A long run of commits without a content change
+    /// means that something rewrites files with the content they already have,
+    /// so each `NOOP_WARN_EVERY` files log one warning that names `path`, a
+    /// file of the commit.
+    pub(crate) fn record_watcher_reindexes(&self, files: u64, upserted: u64, path: &Path) {
         let counters = &self.inner.watcher_counters;
-        counters.reindexes.fetch_add(1, Ordering::Relaxed);
-        if !noop {
+        counters.reindexes.fetch_add(files, Ordering::Relaxed);
+        counters
+            .noop_reindexes
+            .fetch_add(files.saturating_sub(upserted), Ordering::Relaxed);
+        if upserted > 0 {
             counters.noop_streak.store(0, Ordering::Relaxed);
             return;
         }
-        counters.noop_reindexes.fetch_add(1, Ordering::Relaxed);
-        let streak = counters.noop_streak.fetch_add(1, Ordering::Relaxed) + 1;
-        if streak.is_multiple_of(NOOP_WARN_EVERY) {
+        let before = counters.noop_streak.fetch_add(files, Ordering::Relaxed);
+        let streak = before + files;
+        if streak / NOOP_WARN_EVERY > before / NOOP_WARN_EVERY {
             tracing::warn!(
                 target: "hallouminate::daemon",
                 streak,
@@ -3436,8 +3440,7 @@ mod tests {
         let state = test_state().await;
         let file = Path::new("/w/a.md");
         state.record_watcher_events(3);
-        state.record_watcher_reindex(false, file);
-        state.record_watcher_reindex(true, file);
+        state.record_watcher_reindexes(2, 1, file);
         assert_eq!(state.watcher_counters_snapshot(), (3, 2, 1));
     }
 
@@ -3456,19 +3459,19 @@ mod tests {
         };
         let file = Path::new("/w/a.md");
 
-        for _ in 0..49 {
-            state.record_watcher_reindex(true, file);
-        }
-        state.record_watcher_reindex(false, file);
-        for _ in 0..49 {
-            state.record_watcher_reindex(true, file);
-        }
+        state.record_watcher_reindexes(49, 0, file);
+        // An unchanged file next to a changed one does not start a new run.
+        state.record_watcher_reindexes(2, 1, file);
+        state.record_watcher_reindexes(49, 0, file);
         assert_eq!(streaks(), Vec::<u64>::new(), "a real change ends the run");
 
         for _ in 0..51 {
-            state.record_watcher_reindex(true, file);
+            state.record_watcher_reindexes(1, 0, file);
         }
         assert_eq!(streaks(), vec![50, 100]);
+        state.record_watcher_reindexes(16, 0, file);
+        state.record_watcher_reindexes(40, 0, file);
+        assert_eq!(streaks(), vec![50, 100, 156], "a group can pass the limit");
     }
 
     /// Regression for the correctness finding fixed alongside this test:

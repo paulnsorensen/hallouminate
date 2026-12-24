@@ -117,8 +117,7 @@ mod tests {
         state.increment_defer_count();
         state.increment_defer_count();
         state.record_watcher_events(3);
-        state.record_watcher_reindex(false, std::path::Path::new("/w/a.md"));
-        state.record_watcher_reindex(true, std::path::Path::new("/w/a.md"));
+        state.record_watcher_reindexes(2, 1, std::path::Path::new("/w/a.md"));
 
         let report = report(&state);
         assert_eq!(report.defer_count, 2);
