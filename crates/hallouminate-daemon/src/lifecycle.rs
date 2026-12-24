@@ -17,7 +17,7 @@ use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, StatusRepo
 use super::oplog::{ClientCall, Outcome};
 use super::server::{daemon_lock_released, lock_path_for};
 use super::socket::daemon_socket_path;
-use super::transport::LocalStream;
+use super::transport::connect;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -172,7 +172,7 @@ async fn stop_with(socket: &Path, call: Option<&mut ClientCall>) -> anyhow::Resu
 
     loop {
         #[cfg(unix)]
-        let stopped = !socket.exists() || LocalStream::connect(socket).await.is_err();
+        let stopped = !socket.exists() || connect(socket).await.is_err();
         #[cfg(windows)]
         let stopped = {
             let lock_path = lock_path_for(socket);
@@ -236,7 +236,7 @@ async fn wait_for_lock_release(socket: &Path, deadline: std::time::Instant) -> a
     loop {
         let released = daemon_lock_released(&lock_path)
             .with_context(|| format!("check daemon lock {}", lock_path.display()))?;
-        if released || LocalStream::connect(socket).await.is_ok() {
+        if released || connect(socket).await.is_ok() {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {

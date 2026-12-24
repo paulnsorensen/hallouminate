@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::transport::LocalStream;
+use super::transport::{LocalStream, connect};
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt;
@@ -132,7 +132,7 @@ pub fn daemon_client_unavailable(reason: impl std::fmt::Display) -> anyhow::Erro
 pub async fn connect_at(socket: &Path) -> anyhow::Result<DaemonClient> {
     // Probe the socket with a quick connect to confirm a daemon is alive,
     // surfacing the failure here instead of inside the first `call`.
-    probed(socket, LocalStream::connect(socket).await)
+    probed(socket, connect(socket).await)
 }
 
 /// [`connect_at`] that retries a busy Windows pipe until `deadline`.
@@ -267,7 +267,7 @@ impl DaemonClient {
         // callers lose the actionable "start it with `hallouminate daemon`"
         // recovery suffix.
         let start = Instant::now();
-        let mut stream = LocalStream::connect(&self.socket)
+        let mut stream = connect(&self.socket)
             .await
             .map_err(|e| connect_failure(&self.socket, e))?;
         stream.write_all(text.as_bytes()).await.map_err(|e| {
