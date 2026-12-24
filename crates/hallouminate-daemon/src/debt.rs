@@ -1,5 +1,5 @@
 //! Maintenance debt accounting (ADR daemon-rework-001): real backlog
-//! signals (fragment count, stale version count) classified into the
+//! signals (fragments, superseded versions) classified into the
 //! `DebtLevel` ladder by the `[daemon]` config thresholds. The latest
 //! classification is recorded process-wide so the no-arg `level()` read in
 //! `maintenance_loop`'s Hard=>forced-run branch works without a
@@ -11,10 +11,20 @@ use std::time::{Duration, Instant};
 use hallouminate_config::DaemonConfig;
 
 /// Real debt signals behind a `DebtLevel` classification, read from
-/// `LanceStore::debt()` by `backpressure`'s mutation gate.
+/// `LanceStore::debt()` and summed over the store's tables.
 pub(crate) struct MaintenanceDebt {
     pub(crate) fragments: u64,
-    pub(crate) stale_versions: u64,
+    /// Superseded versions that a maintenance pass deletes now.
+    pub(crate) removable_versions: u64,
+    /// Superseded versions that maintenance must keep for in-flight readers
+    /// until its prune grace ends.
+    pub(crate) protected_versions: u64,
+}
+
+impl MaintenanceDebt {
+    pub(super) fn superseded_versions(&self) -> u64 {
+        self.removable_versions + self.protected_versions
+    }
 }
 
 /// Graduated maintenance debt level (ADR daemon-rework-001): `Soft` taxes
@@ -27,20 +37,29 @@ pub(crate) enum DebtLevel {
     Hard,
 }
 
-/// Classifies debt against the config thresholds: either signal reaching a
-/// bound trips that level, and the worse signal wins.
+/// Classifies debt against the config thresholds: any signal reaching a
+/// bound trips that level, and the worst signal wins. Protected versions
+/// count only toward the ceiling, because no maintenance pass can lower
+/// them and blocking on them would last the whole prune grace.
 pub(super) fn classify(debt: &MaintenanceDebt, cfg: &DaemonConfig) -> DebtLevel {
     if debt.fragments >= cfg.debt_hard_fragments
-        || debt.stale_versions >= cfg.debt_hard_stale_versions
+        || debt.removable_versions >= cfg.debt_hard_stale_versions
+        || debt.superseded_versions() >= cfg.debt_version_ceiling
     {
         DebtLevel::Hard
     } else if debt.fragments >= cfg.debt_soft_fragments
-        || debt.stale_versions >= cfg.debt_soft_stale_versions
+        || debt.removable_versions >= cfg.debt_soft_stale_versions
     {
         DebtLevel::Soft
     } else {
         DebtLevel::Ok
     }
+}
+
+/// Whether enough versions wait for a prune that maintenance should start
+/// before its interval ends.
+pub(super) fn versions_need_prune(debt: &MaintenanceDebt, cfg: &DaemonConfig) -> bool {
+    debt.removable_versions >= cfg.debt_soft_stale_versions
 }
 
 /// A timestamped classification cache. A struct with an injectable clock

@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 use hallouminate_domain::common::CorpusKey;
 use tokio::sync::OwnedSemaphorePermit;
 
+use hallouminate_adapters::LanceDebt;
 use hallouminate_config::DaemonConfig;
 
 use super::debt::{self, DebtLevel, MaintenanceDebt};
+use super::maintenance::MAINTENANCE_PRUNE_GRACE_SECS;
 use super::oplog;
 use super::state::{DaemonState, MutationGuard};
 
@@ -158,11 +160,13 @@ async fn admission_level(state: &DaemonState) -> DebtLevel {
 pub(super) async fn acquire_lane(
     state: &DaemonState,
 ) -> Result<OwnedSemaphorePermit, &'static str> {
-    state
+    let permit = state
         .write_lane()
         .acquire_owned()
         .await
-        .map_err(|_| "write lane closed")
+        .map_err(|_| "write lane closed")?;
+    state.mark_debt_unsettled();
+    Ok(permit)
 }
 
 /// Wraps [`observed_level`] so `gate` never enters its bounded Hard block
@@ -245,19 +249,52 @@ static HARD_DEBT_DEFER_WARN: WarnThrottle = WarnThrottle::new();
 /// read fails OPEN (`Ok`, logged): a broken stats call must not stall the
 /// write path -- the write itself surfaces real store errors.
 pub(super) async fn refresh_observed(state: &DaemonState) -> DebtLevel {
+    match read_debt(state).await {
+        Some(debt) => record_observed(&debt, &state.baseline().daemon),
+        None => DebtLevel::Ok,
+    }
+}
+
+/// Whether enough superseded versions outlived the prune grace that
+/// maintenance should start before its interval ends. Waiting for the interval
+/// would let them reach the Hard limit and block the next write. Reads the
+/// store only while an earlier write can still have versions to prune.
+pub(super) async fn prune_is_due(state: &DaemonState) -> bool {
+    if !state.take_debt_unsettled() {
+        return false;
+    }
+    // A writer in the lane requested the check when it started, but it can
+    // commit more versions after this read.
+    if state.write_lane().available_permits() == 0 {
+        state.mark_debt_unsettled();
+    }
+    let Some(debt) = read_debt(state).await else {
+        state.mark_debt_unsettled();
+        return false;
+    };
     let daemon_cfg = &state.baseline().daemon;
-    match state.store().debt().await {
-        Ok(lance_debt) => {
-            let level = debt::classify(
-                &MaintenanceDebt {
-                    fragments: lance_debt.fragments + lance_debt.files_fragments,
-                    stale_versions: lance_debt.stale_versions + lance_debt.files_stale_versions,
-                },
-                daemon_cfg,
-            );
-            debt::OBSERVED.record(level);
-            level
-        }
+    record_observed(&debt, daemon_cfg);
+    if debt.superseded_versions() >= daemon_cfg.debt_soft_stale_versions {
+        state.mark_debt_unsettled();
+    }
+    debt::versions_need_prune(&debt, daemon_cfg)
+}
+
+fn record_observed(debt: &MaintenanceDebt, daemon_cfg: &DaemonConfig) -> DebtLevel {
+    let level = debt::classify(debt, daemon_cfg);
+    debt::OBSERVED.record(level);
+    level
+}
+
+/// Real debt summed over both tables, or `None` (logged) when the read fails.
+async fn read_debt(state: &DaemonState) -> Option<MaintenanceDebt> {
+    let grace = Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS);
+    match state.store().debt(grace).await {
+        Ok(LanceDebt { content, files }) => Some(MaintenanceDebt {
+            fragments: content.fragments + files.fragments,
+            removable_versions: content.removable_versions + files.removable_versions,
+            protected_versions: content.protected_versions + files.protected_versions,
+        }),
         Err(error) => {
             if DEBT_READ_FAILURE_WARN.should_log() {
                 tracing::warn!(
@@ -266,7 +303,7 @@ pub(super) async fn refresh_observed(state: &DaemonState) -> DebtLevel {
                     "debt read failed; falling open on this observation",
                 );
             }
-            DebtLevel::Ok
+            None
         }
     }
 }
@@ -328,16 +365,19 @@ mod tests {
 
     use super::debt::DebtCache;
     use super::*;
+    use crate::maintenance::tests::prepared_file;
     use hallouminate_config::{Config, DaemonConfig};
+    use hallouminate_domain::indexer::ChunkStore as _;
 
     const SOFT_DELAY: Duration = Duration::from_millis(250);
     const HARD_WAIT: Duration = Duration::from_secs(30);
     const POLL: Duration = Duration::from_secs(5);
 
-    fn signals(fragments: u64, stale_versions: u64) -> MaintenanceDebt {
+    fn signals(fragments: u64, removable_versions: u64) -> MaintenanceDebt {
         MaintenanceDebt {
             fragments,
-            stale_versions,
+            removable_versions,
+            protected_versions: 0,
         }
     }
 
@@ -370,6 +410,35 @@ mod tests {
             DebtLevel::Hard,
             "the worse signal wins even when the other is below Soft",
         );
+    }
+
+    /// Blocking on versions that a prune must keep would last the whole
+    /// reader grace, so only the ceiling counts them.
+    #[test]
+    fn classify_counts_protected_versions_only_toward_the_ceiling() {
+        let cfg = DaemonConfig::default();
+        let protected = |protected_versions| MaintenanceDebt {
+            fragments: 0,
+            removable_versions: 0,
+            protected_versions,
+        };
+        let below = cfg.debt_version_ceiling - 1;
+        assert_eq!(debt::classify(&protected(below), &cfg), DebtLevel::Ok);
+        assert_eq!(debt::classify(&protected(below + 1), &cfg), DebtLevel::Hard);
+        let mixed = MaintenanceDebt {
+            fragments: 0,
+            removable_versions: 1,
+            protected_versions: below,
+        };
+        assert_eq!(debt::classify(&mixed, &cfg), DebtLevel::Hard);
+    }
+
+    #[test]
+    fn a_prune_is_needed_from_the_soft_version_limit() {
+        let cfg = DaemonConfig::default();
+        let limit = cfg.debt_soft_stale_versions;
+        assert!(!debt::versions_need_prune(&signals(0, limit - 1), &cfg));
+        assert!(debt::versions_need_prune(&signals(0, limit), &cfg));
     }
 
     // -- DebtCache TTL semantics (injected clock) --
@@ -591,6 +660,83 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "an Ok-debt mutation paid a delay it must not pay",
         );
+    }
+
+    /// Opens a store under `daemon` and writes one file, which leaves only
+    /// stale versions younger than the prune grace.
+    async fn state_with_young_versions(
+        tmp: &tempfile::TempDir,
+        daemon: DaemonConfig,
+    ) -> DaemonState {
+        let state = open_state(tmp, daemon).await;
+        state
+            .store()
+            .apply_batch(vec![prepared_file(&wiki_key(), "/wiki/page.md")])
+            .await
+            .expect("seed one file");
+        state
+    }
+
+    #[tokio::test]
+    async fn young_versions_block_writes_only_at_the_ceiling() {
+        // Exclusive OBSERVED slot: the second store records Hard.
+        let _coord = debt::OBSERVED_HARD_COORD.write().await;
+        let no_removable_allowed = DaemonConfig {
+            debt_soft_stale_versions: 1,
+            debt_hard_stale_versions: 1,
+            debt_cache_ttl_secs: 0,
+            hard_block_wait_secs: 0,
+            ..DaemonConfig::default()
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_young_versions(&tmp, no_removable_allowed).await;
+        let debt = read_debt(&state).await.expect("debt");
+        assert_eq!(debt.removable_versions, 0);
+        assert!(debt.protected_versions > 0, "a write supersedes versions");
+        let admitted = state.acquire_mutation_guard(&[wiki_key()]).await.is_ok();
+        let due = prune_is_due(&state).await;
+        let read_again_later = state.take_debt_unsettled();
+
+        let at_ceiling = DaemonConfig {
+            debt_version_ceiling: debt.protected_versions,
+            ..no_removable_allowed
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_young_versions(&tmp, at_ceiling).await;
+        let refused = state.acquire_mutation_guard(&[wiki_key()]).await.err();
+        debt::OBSERVED.record(DebtLevel::Ok);
+        assert!(admitted, "maintenance cannot delete young versions");
+        assert!(!due, "an early pass would find nothing to delete");
+        assert!(
+            read_again_later,
+            "the young versions become removable later"
+        );
+        assert_eq!(refused, Some(RETRYABLE_HARD_DEBT));
+    }
+
+    /// One index run holds the write lane across many commits, so a check
+    /// during the run must not be the last one.
+    #[tokio::test]
+    async fn a_check_during_a_write_is_repeated_after_the_write() {
+        let _coord = debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let daemon = DaemonConfig {
+            maintenance_interval_secs: 0,
+            ..DaemonConfig::default()
+        };
+        let state = open_state(&tmp, daemon).await;
+        let guard = state
+            .acquire_mutation_guard(&[wiki_key()])
+            .await
+            .expect("admitted");
+        assert!(!prune_is_due(&state).await);
+        assert!(!prune_is_due(&state).await);
+        drop(guard);
+        assert!(state.take_debt_unsettled(), "the write can add versions");
+
+        state.mark_debt_unsettled();
+        assert!(!prune_is_due(&state).await);
+        assert!(!state.take_debt_unsettled(), "an idle store is settled");
     }
 
     #[tokio::test]
