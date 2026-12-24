@@ -385,15 +385,8 @@ mod tests {
         async fn index(&self, page: PathBuf) {
             let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
             let mut failures = crate::watch::FailureCoalescer::new(Duration::ZERO, 1);
-            let mut churn = crate::churn::ChurnTracker::new(u32::MAX, u32::MAX);
-            crate::watch::process_change_batch(
-                &self.state,
-                &self.roots,
-                vec![page],
-                &mut failures,
-                &mut churn,
-            )
-            .await;
+            crate::watch::process_change_batch(&self.state, &self.roots, vec![page], &mut failures)
+                .await;
         }
 
         async fn sort(&self, paths: &[PathBuf], moved: &[PathBuf]) -> Vec<PathBuf> {

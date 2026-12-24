@@ -21,11 +21,12 @@ for each release window.
 - Skills: `wiki-roadmap` preserves final owner wording and asks for joint approval of Intent and Acceptance when it drafts either
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
 - Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a new or moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
+- Daemon: `daemon status` shows how many changed files wait, how long the queue has not been empty, how long maintenance has blocked writes, and recent watchdog aborts; the daemon logs a warning when files or writes wait longer than `[daemon].watchdog_stall_secs`
 
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
-- Daemon: heavy or long maintenance no longer makes the watchdog abort the daemon while changed files wait; the watcher keeps those files and indexes them together after maintenance catches up
+- Daemon: the watchdog aborts the daemon only when the whole process is frozen; before, one long index or maintenance step could abort a daemon that still worked
 - Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
 - Daemon: files that change together are indexed in groups of up to 16, one database commit for each group, so a burst leaves far fewer old index versions; when a group fails, each file is retried alone
 - Daemon: when the operating system drops file events, the watcher scans every affected corpus root at its next one-minute check; before, it kept only the latest such request and could miss the others
@@ -41,6 +42,9 @@ for each release window.
 - Rust API: `LanceStore::debt` takes the prune grace and reports each table's removable and protected versions. Add `debt_version_ceiling` to `DaemonConfig` struct literals, or use `..`.
 - Daemon: a change that the operating system never reports can now stay out of the index for 15 minutes instead of 1 minute. The same applies to a file that changes but keeps its modification time. For a network file system without file events, set `[watch].full_scan_interval_secs = 60`. The daemon also does not see a change to a `.gitignore` file above a watched folder until the next full scan or restart.
 - Rust API: add `full_scan_interval_secs: None` to `WatchConfig` struct literals, or use `..`.
+- Config: `[daemon]` no longer has `churn_warn_at`, `churn_act_at`, `restart_intensity_cap`, and `restart_intensity_window_secs`. Delete them; the daemon ignores them, and `config validate` reports them as unknown.
+- Breaking: `daemon status` no longer reports task states and ladder trips. An older CLI cannot read the status of the new daemon, so upgrade both.
+- Rust API: `StatusReport` loses `trips`, `TaskStatus` loses `state`, and `TaskState`, `TripState`, and `LadderAction` are gone. `StatusReport` gains `waiting_files`, `waiting_secs`, `maintenance_blocking_secs`, and `recent_watchdog_aborts`. `DaemonConfig` loses the four settings above.
 
 ## [0.14.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.14.0) - 2026-12-14
 

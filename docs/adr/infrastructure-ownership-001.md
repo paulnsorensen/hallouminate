@@ -5,7 +5,7 @@
 - **Context:** Spike #476 asks whether `tokio-graceful-shutdown` can remove signal, task-tree, timeout, and cleanup code from the daemon. The crate is healthy: version 0.20.0, MSRV 1.85, tokio 1.39 or later, and no open issues. All three values are compatible with this workspace. The question is which responsibilities the crate can own.
 - **Decision:** Reject adoption. The daemon keeps its `CancellationToken`, `Supervisor`, `drain_handlers`, and `finish_shutdown` code.
 - **Evidence:**
-  - `ErrorAction` has two variants, `Forward` and `CatchAndLocalShutdown`. The crate has no restart primitive. `supervisor.rs`, `backoff.rs`, and `ladder.rs` stay unchanged.
+  - `ErrorAction` has two variants, `Forward` and `CatchAndLocalShutdown`. The crate has no restart primitive. `supervisor.rs`, `backoff.rs`, and `ladder.rs` stay unchanged. (ADR daemon-rework-007 later removed `ladder.rs`.)
   - A subsystem panic with the default action stops the whole tree. The daemon restarts the one task with backoff and continues to serve.
   - `Toplevel::handle_shutdown_requests` returns `ShutdownTimeout`; when the `Toplevel` is then dropped, its `root_handle` and `SubsystemRunner` drop paths invoke `AbortHandle::abort()` on remaining async subsystem tasks. This still cannot preempt `spawn_blocking` work, and `drain_handlers` keeps explicit cleanup orchestration.
   - The crate gives no order guarantee between sibling subsystems (upstream issue #80). The sequence "stop admission, drain handlers, release storage" needs the same explicit `JoinSet` and timeout code.

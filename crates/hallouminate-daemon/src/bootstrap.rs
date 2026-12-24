@@ -852,7 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn version_probe_writes_no_client_row_and_status_writes_one() {
-        use super::super::ipc::{DebtLevel, PongResult, StatusReport, TripState, WatcherCounters};
+        use super::super::ipc::{DebtLevel, PongResult, StatusReport, WatcherCounters};
         use super::super::lifecycle::status_with;
         use super::super::oplog::{
             Client, ClientCall, OpLog, OperationRecord, Outcome, RecordKind,
@@ -873,8 +873,11 @@ mod tests {
                     debt: DebtLevel::Ok,
                     defer_count: 0,
                     watcher: WatcherCounters::default(),
-                    trips: TripState::None,
                     degraded_watch_roots: 0,
+                    waiting_files: 0,
+                    waiting_secs: None,
+                    maintenance_blocking_secs: None,
+                    recent_watchdog_aborts: 0,
                 }),
             ];
             for response in responses {

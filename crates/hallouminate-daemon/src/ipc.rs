@@ -148,10 +148,7 @@ pub enum DaemonRequestPayload {
     /// Read-only index health summary for a corpus: file counts, chunk count,
     /// newest index timestamp, and unindexed-file count.
     CorpusStats { corpus: Option<String> },
-    /// Daemon self-status: per-task heartbeat state, maintenance debt
-    /// level, deferral count, watcher counters, and the last ladder trip.
-    /// Stubbed to a default/empty [`StatusReport`] until curd 9 wires the
-    /// real daemon-internal sources (status.rs).
+    /// Daemon self-status, see [`StatusReport`].
     Status,
     /// Ask the daemon to shut down gracefully: cancel the accept loop, drop
     /// the flock guard, and remove the socket file. The server acks with
@@ -484,28 +481,37 @@ pub struct ListTreeResult {
 /// `ListCorpora` payload alias — daemon emits an array of [`CorpusEntry`].
 pub type ListCorporaResult = Vec<CorpusEntry>;
 
-/// `Status` payload. Wire-side mirror of daemon-internal status types
-/// (`heartbeat::{TaskName, TaskStatus}`, `debt::DebtLevel`,
-/// `state::WatcherCounters`, `ladder::LadderTrip`/`LadderAction`) -- ipc.rs
-/// does not depend on sibling daemon modules today (see module doc), so the
-/// wire shape is mirrored here rather than referencing those types directly.
+/// `Status` payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub per_task: Vec<TaskStatus>,
     pub debt: DebtLevel,
     pub defer_count: u32,
     pub watcher: WatcherCounters,
-    pub trips: TripState,
     /// Count of watch registrations observed as degraded (native watching
     /// never established or was lost), so their corpora fall back to
     /// periodic reconciliation only. `#[serde(default)]` so payloads from
     /// an older daemon build (with no such field) still deserialize.
     #[serde(default)]
     pub degraded_watch_roots: usize,
+    /// Changed files that the watcher has not finished yet. A path counts
+    /// once, however often it changed. Changes that did not fit in the queue
+    /// are not counted; the next reconcile tick scans their directories.
+    #[serde(default)]
+    pub waiting_files: usize,
+    /// Seconds since the watcher last had no waiting file.
+    #[serde(default)]
+    pub waiting_secs: Option<u64>,
+    /// Seconds that maintenance has blocked other writes in one go.
+    #[serde(default)]
+    pub maintenance_blocking_secs: Option<u64>,
+    /// Times that the watchdog stopped a frozen daemon in the hour before
+    /// this daemon started.
+    #[serde(default)]
+    pub recent_watchdog_aborts: u32,
 }
 
-/// One of the five long-lived daemon loops a watchdog can monitor. Mirrors
-/// `heartbeat::TaskName`.
+/// One of the five long-lived daemon loops that the supervisor restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskName {
@@ -516,24 +522,17 @@ pub enum TaskName {
     Signal,
 }
 
-/// A task's heartbeat health. Mirrors `heartbeat::TaskStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskState {
-    Alive,
-    Stalled,
-}
-
 /// Per-task status entry within [`StatusReport::per_task`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskStatus {
     pub task: TaskName,
-    pub state: TaskState,
     /// Lifetime restart count from `Supervisor::restart_count`.
     pub restarts: u64,
 }
 
-/// Graduated maintenance debt level. Mirrors `debt::DebtLevel`.
+/// Graduated maintenance debt level (ADR daemon-rework-001): `Soft` taxes
+/// each mutation with a small delay; `Hard` blocks mutations (bounded) and
+/// forces a maintenance run past the Active/IoPressure defer gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DebtLevel {
@@ -548,25 +547,6 @@ pub struct WatcherCounters {
     pub events: u64,
     pub reindexes: u64,
     pub noop_reindexes: u64,
-}
-
-/// An escalating ladder action. Mirrors `ladder::LadderAction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LadderAction {
-    ForceMaintenance,
-    RestartTask(TaskName),
-    WatchdogTrip,
-}
-
-/// The daemon's last recorded ladder trip, if any. Mirrors
-/// `state::LadderTrip` as an `Option`-shaped enum for a clean wire
-/// representation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum TripState {
-    None,
-    Tripped { action: LadderAction, at_secs: u64 },
 }
 
 #[cfg(test)]

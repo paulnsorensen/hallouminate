@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use hallouminate_config::DaemonConfig;
 
+pub(crate) use super::ipc::DebtLevel;
+
 /// Real debt signals behind a `DebtLevel` classification, read from
 /// `LanceStore::debt()` and summed over the store's tables.
 pub(crate) struct MaintenanceDebt {
@@ -25,16 +27,6 @@ impl MaintenanceDebt {
     pub(super) fn superseded_versions(&self) -> u64 {
         self.removable_versions + self.protected_versions
     }
-}
-
-/// Graduated maintenance debt level (ADR daemon-rework-001): `Soft` taxes
-/// each mutation with a small delay; `Hard` blocks mutations (bounded) and
-/// forces a maintenance run past the Active/IoPressure defer gates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DebtLevel {
-    Ok,
-    Soft,
-    Hard,
 }
 
 /// Classifies debt against the config thresholds: any signal reaching a

@@ -3,7 +3,7 @@
 ### ADR-003: Do not adopt ractor-supervisor for restart policy ownership  [status: accepted]
 
 - **Context:** Spike #478 asks whether `ractor-supervisor` can replace the custom restart-window and failure accounting in `supervisor.rs`, `backoff.rs`, and `ladder.rs`. The accepted policy (wiki page `supervisor-restart-ladder`) restarts a task without limit, keeps sticky escalation strikes, and does not change the heartbeat on restart.
-- **Decision:** Reject adoption. The custom `Supervisor` and `Ladder<A>` stay.
+- **Decision:** Reject adoption. The custom `Supervisor` and `Ladder<A>` stay. (ADR daemon-rework-007 later removed `Ladder<A>` and the restart window; the supervisor stays.)
 - **Evidence:**
   - Meltdown stops the supervisor. When restarts exceed `max_restarts` within `max_window`, the supervisor returns `SupervisorError::Meltdown` and shuts down. The daemon policy continues to restart and reports `RestartTask(name)`. An outer loop that restarts the supervisor after meltdown builds the removed loop again.
   - The crate has no ladder with a warning threshold and an action threshold. `backoff_fn` returns only `Option<Duration>`, so strike reports need a captured counter and manual log calls.

@@ -22,8 +22,8 @@ thin binary entry point.[^2]
 ## `crates/hallouminate-daemon/` — long-lived local RPC daemon
 
 The daemon crate owns the single-owner background process: request dispatch,
-lifecycle and supervision (watchdog, backoff, heartbeat — see
-[supervisor-restart-ladder](supervisor-restart-ladder.md)), filesystem
+lifecycle and supervision (watchdog and restart backoff — see
+[daemon-failure-handling](daemon-failure-handling.md)), filesystem
 watching, the Unix-socket protocol, maintenance/backpressure, and
 per-request resource composition (`RequestResources`, `DaemonState`). It
 depends on the domain, adapters, and config crates. Interactive CLI

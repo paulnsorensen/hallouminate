@@ -1,10 +1,14 @@
 //! Internal watchdog + crash-loop boot backoff (ADR daemon-rework-004/-005).
 //!
 //! A dedicated OS thread (not a tokio task — it must survive a frozen
-//! runtime) polls per-task heartbeat epochs from `heartbeat::HeartbeatRegistry`.
-//! When a monitored task makes no progress for the stall window, the watchdog
+//! runtime) checks one heartbeat that a small async task sends. The heartbeat
+//! stops only when the runtime can run no task at all. Then the watchdog
 //! persists a trip timestamp to the trip-state file and fires the injected
 //! trip action (production: `std::process::abort`; tests: a recorder).
+//!
+//! One slow or stuck task does not stop the heartbeat, because the rest of
+//! the daemon still works. `status::warn_about_slow_work` and
+//! `daemon status` report that case.
 //!
 //! At boot, `check_boot_backoff` reads the trip-state file and computes an
 //! escalating backoff floor — `boot_backoff_floor_secs` doubling per recent
@@ -12,17 +16,15 @@
 //! floor the caller should exit with [`BOOT_BACKOFF_EXIT_CODE`]; the daemon
 //! NEVER refuses to start permanently (every decision is `Proceed` or a
 //! bounded wait ≤ the cap), and trips older than the decay window reset the
-//! escalation. Wiring the thread into server startup and the boot check into
-//! the entrypoint is W1's job; this module is the complete self-contained unit.
+//! escalation.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime};
-
-use super::heartbeat::{HeartbeatRegistry, TaskName, TaskStatus, compare_epochs};
+use std::time::{Duration, SystemTime};
 
 /// Distinct exit code for "boot refused: within the crash-loop backoff
 /// floor". `EX_TEMPFAIL` from sysexits.h — a temporary failure the caller
@@ -172,84 +174,24 @@ pub(crate) fn check_boot_backoff(
     }
 }
 
-struct TaskWatch {
-    task: TaskName,
-    last_epoch: u64,
-    last_progress: Instant,
-}
+/// Fired after the trip is persisted. Production aborts the process; tests
+/// inject a recorder.
+pub(crate) type TripAction = Box<dyn FnOnce() + Send>;
 
-/// Pure stall-detection core: tracks, per monitored task, the last observed
-/// epoch and when it last advanced. Separated from the thread so tests can
-/// drive it with synthetic instants.
-struct StallTracker {
-    watches: Vec<TaskWatch>,
-    stall: Duration,
-}
-
-impl StallTracker {
-    fn new(
-        registry: &HeartbeatRegistry,
-        tasks: &[TaskName],
-        stall: Duration,
-        now: Instant,
-    ) -> Self {
-        let mut watches = Vec::with_capacity(tasks.len());
-        for &task in tasks {
-            watches.push(TaskWatch {
-                task,
-                last_epoch: registry.epoch(task),
-                last_progress: now,
-            });
-        }
-        Self { watches, stall }
-    }
-
-    /// One watchdog poll: refresh each watch from the registry and return
-    /// the tasks whose epoch has not advanced for at least the stall window.
-    fn stalled_tasks(&mut self, registry: &HeartbeatRegistry, now: Instant) -> Vec<TaskName> {
-        let mut stalled = Vec::new();
-        for watch in &mut self.watches {
-            let current = registry.epoch(watch.task);
-            match compare_epochs(watch.last_epoch, current) {
-                TaskStatus::Alive => {
-                    watch.last_epoch = current;
-                    watch.last_progress = now;
-                }
-                TaskStatus::Stalled => {
-                    if now.saturating_duration_since(watch.last_progress) >= self.stall {
-                        stalled.push(watch.task);
-                    }
-                }
-            }
-        }
-        stalled
-    }
-}
-
-/// Trip action fired after the trip is persisted (production:
-/// `Box::new(|_| std::process::abort())`; tests inject a recorder).
-pub(crate) type TripAction = Box<dyn FnOnce(&[TaskName]) + Send>;
-
-/// Handle to the running watchdog thread. Dropping the handle detaches the
-/// thread; `stop` shuts it down promptly and joins it.
+/// Handle to the running watchdog thread. Dropping the handle stops the
+/// thread without waiting for it; `stop` also joins it.
 pub(crate) struct Watchdog {
     stop_tx: mpsc::Sender<()>,
     handle: JoinHandle<()>,
 }
 
 impl Watchdog {
-    /// Spawn the watchdog on a dedicated OS thread. It polls `registry`
-    /// every `poll`, and when any of `tasks` makes no progress for `stall`
-    /// (config `watchdog_stall_secs`), it persists a trip to `trip_file`
-    /// and then fires `on_trip` (production: `|_| std::process::abort()`).
-    /// Trip persistence is ordered strictly before `on_trip` so the abort
-    /// can never race the record; a persistence failure is logged and the
-    /// trip still fires — a wedged daemon must die even if its breadcrumb
-    /// cannot be written. One trip per watchdog lifetime: after firing,
-    /// the thread exits (production never returns from the abort anyway).
+    /// Watches `beat` from a dedicated OS thread. When `beat` stays the same
+    /// for `stall`, the thread writes a trip to `trip_file` and then calls
+    /// `on_trip`, once. A write failure is logged and `on_trip` still runs: a
+    /// frozen daemon must die even without its breadcrumb.
     pub(crate) fn spawn(
-        registry: Arc<HeartbeatRegistry>,
-        tasks: Vec<TaskName>,
+        beat: Arc<AtomicU64>,
         stall: Duration,
         poll: Duration,
         trip_file: PathBuf,
@@ -258,66 +200,66 @@ impl Watchdog {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let handle = std::thread::Builder::new()
             .name("hallouminate-watchdog".into())
-            .spawn(move || {
-                run(
-                    &registry, &tasks, stall, poll, &trip_file, on_trip, &stop_rx,
-                )
-            })
+            .spawn(move || run(&beat, stall, poll, &trip_file, on_trip, &stop_rx))
             .expect("failed to spawn watchdog thread");
         Self { stop_tx, handle }
     }
 
-    /// Shut the watchdog down and join it. Prompt: the thread's poll sleep
-    /// doubles as the shutdown listener, so stop never waits a full poll.
+    /// Stops the watchdog and joins its thread without waiting for a poll.
     pub(crate) fn stop(self) {
         drop(self.stop_tx);
         let _ = self.handle.join();
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
-    registry: &HeartbeatRegistry,
-    tasks: &[TaskName],
+    beat: &AtomicU64,
     stall: Duration,
     poll: Duration,
     trip_file: &Path,
     on_trip: TripAction,
     stop_rx: &mpsc::Receiver<()>,
 ) {
-    let mut tracker = StallTracker::new(registry, tasks, stall, Instant::now());
+    let mut last_beat = beat.load(Ordering::Relaxed);
+    // Adds up polls instead of clock time. A process that was suspended then
+    // resumes with one silent poll, not with a whole stall window.
+    let mut silent = Duration::ZERO;
     loop {
         match stop_rx.recv_timeout(poll) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let stalled = tracker.stalled_tasks(registry, Instant::now());
-        if stalled.is_empty() {
+        let current = beat.load(Ordering::Relaxed);
+        if current != last_beat {
+            last_beat = current;
+            silent = Duration::ZERO;
             continue;
         }
-        let now_unix = unix_now_secs();
-        match record_trip(trip_file, now_unix) {
+        silent += poll;
+        if silent < stall {
+            continue;
+        }
+        match record_trip(trip_file, unix_now_secs()) {
             Ok(()) => tracing::error!(
                 target: "hallouminate::daemon",
-                stalled = ?stalled,
                 stall_secs = stall.as_secs(),
                 trip_file = %trip_file.display(),
-                "watchdog trip: task heartbeat stalled; recorded trip, aborting",
+                "watchdog trip: the async runtime is frozen; recorded trip, aborting",
             ),
             Err(e) => tracing::error!(
                 target: "hallouminate::daemon",
-                stalled = ?stalled,
+                stall_secs = stall.as_secs(),
                 error = %e,
                 trip_file = %trip_file.display(),
-                "watchdog trip: failed to persist trip state; aborting anyway",
+                "watchdog trip: the async runtime is frozen; failed to persist trip state, aborting anyway",
             ),
         }
-        on_trip(&stalled);
+        on_trip();
         return;
     }
 }
 
-fn unix_now_secs() -> u64 {
+pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -604,118 +546,27 @@ mod tests {
     }
 
     #[test]
-    fn tracker_reports_no_stall_while_epochs_advance() {
-        let registry = HeartbeatRegistry::default();
-        let stall = Duration::from_secs(300);
-        let start = Instant::now();
-        let mut tracker = StallTracker::new(&registry, &[TaskName::Maintenance], stall, start);
-
-        registry.bump(TaskName::Maintenance);
-        assert!(
-            tracker.stalled_tasks(&registry, start + stall).is_empty(),
-            "a task that bumped since the last poll is alive even past the window",
-        );
-    }
-
-    #[test]
-    fn tracker_reports_stall_only_after_full_window() {
-        let registry = HeartbeatRegistry::default();
-        let stall = Duration::from_secs(300);
-        let start = Instant::now();
-        let mut tracker = StallTracker::new(&registry, &[TaskName::Maintenance], stall, start);
-
-        assert!(
-            tracker
-                .stalled_tasks(&registry, start + stall - Duration::from_secs(1))
-                .is_empty(),
-            "no trip before the stall window elapses",
-        );
-        assert_eq!(
-            tracker.stalled_tasks(&registry, start + stall),
-            vec![TaskName::Maintenance],
-        );
-    }
-
-    #[test]
-    fn tracker_progress_resets_the_stall_clock() {
-        let registry = HeartbeatRegistry::default();
-        let stall = Duration::from_secs(300);
-        let start = Instant::now();
-        let mut tracker = StallTracker::new(&registry, &[TaskName::Maintenance], stall, start);
-
-        registry.bump(TaskName::Maintenance);
-        let mid = start + Duration::from_secs(200);
-        assert!(tracker.stalled_tasks(&registry, mid).is_empty());
-        assert!(
-            tracker
-                .stalled_tasks(&registry, mid + stall - Duration::from_secs(1))
-                .is_empty(),
-            "stall clock restarts from the last observed progress",
-        );
-        assert_eq!(
-            tracker.stalled_tasks(&registry, mid + stall),
-            vec![TaskName::Maintenance],
-        );
-    }
-
-    #[test]
-    fn tracker_reports_all_simultaneously_stalled_tasks() {
-        let registry = HeartbeatRegistry::default();
-        let stall = Duration::from_secs(300);
-        let start = Instant::now();
-        let mut tracker = StallTracker::new(
-            &registry,
-            &[TaskName::Maintenance, TaskName::WatcherPump],
-            stall,
-            start,
-        );
-        assert_eq!(
-            tracker.stalled_tasks(&registry, start + stall),
-            vec![TaskName::Maintenance, TaskName::WatcherPump],
-        );
-    }
-
-    #[test]
-    fn tracker_watches_only_requested_tasks() {
-        let registry = HeartbeatRegistry::default();
-        let stall = Duration::from_secs(300);
-        let start = Instant::now();
-        let mut tracker = StallTracker::new(&registry, &[TaskName::WatcherPump], stall, start);
-
-        registry.bump(TaskName::WatcherPump);
-        // Maintenance never bumps, but it is not monitored.
-        assert!(
-            tracker.stalled_tasks(&registry, start + stall).is_empty(),
-            "an unmonitored frozen task must not trip the watchdog",
-        );
-    }
-
-    #[test]
-    fn watchdog_thread_persists_trip_before_firing_abort_hook() {
+    fn a_silent_heartbeat_persists_the_trip_before_the_abort_hook() {
         let dir = tempfile::tempdir().unwrap();
         let path = trip_file(&dir);
-        let registry = Arc::new(HeartbeatRegistry::default());
-        let (tx, rx) = sync_channel::<(Vec<TaskName>, Vec<u64>)>(1);
-
+        let (tx, rx) = sync_channel::<Vec<u64>>(1);
         let on_trip_path = path.clone();
         let watchdog = Watchdog::spawn(
-            Arc::clone(&registry),
-            vec![TaskName::Maintenance],
+            Arc::new(AtomicU64::new(0)),
             Duration::from_millis(50),
             Duration::from_millis(10),
-            path.clone(),
-            Box::new(move |stalled| {
+            path,
+            Box::new(move || {
                 // Read the file inside the hook: proves persistence is
                 // ordered before the (would-be) abort.
-                let persisted = read_recent_trips(&on_trip_path, unix_now_secs());
-                tx.send((stalled.to_vec(), persisted)).unwrap();
+                tx.send(read_recent_trips(&on_trip_path, unix_now_secs()))
+                    .unwrap();
             }),
         );
 
-        let (stalled, persisted) = rx
+        let persisted = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("watchdog must trip within the timeout");
-        assert_eq!(stalled, vec![TaskName::Maintenance]);
         assert_eq!(
             persisted.len(),
             1,
@@ -725,32 +576,64 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_thread_fires_trip_even_when_persistence_fails() {
-        // A wedged daemon must die even if its breadcrumb cannot be
+    fn the_abort_hook_fires_even_when_persistence_fails() {
+        // A frozen daemon must die even if its breadcrumb cannot be
         // written: point the trip file below a regular file so
         // create_dir_all fails, and require the abort hook anyway.
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a directory").unwrap();
-        let registry = Arc::new(HeartbeatRegistry::default());
-        let (tx, rx) = sync_channel::<Vec<TaskName>>(1);
-
+        let (tx, rx) = sync_channel::<()>(1);
         let watchdog = Watchdog::spawn(
-            Arc::clone(&registry),
-            vec![TaskName::Maintenance],
+            Arc::new(AtomicU64::new(0)),
             Duration::from_millis(50),
             Duration::from_millis(10),
             blocker.join("unwritable/watchdog-trips"),
-            Box::new(move |stalled| {
-                tx.send(stalled.to_vec()).unwrap();
-            }),
+            Box::new(move || tx.send(()).unwrap()),
         );
 
-        let stalled = rx
-            .recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(Duration::from_secs(5))
             .expect("trip must fire despite the persistence failure");
-        assert_eq!(stalled, vec![TaskName::Maintenance]);
         watchdog.stop();
+    }
+
+    #[test]
+    fn a_beating_heartbeat_keeps_the_watchdog_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = trip_file(&dir);
+        let beat = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = sync_channel::<()>(1);
+        let watchdog = Watchdog::spawn(
+            Arc::clone(&beat),
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+            path.clone(),
+            Box::new(move || tx.send(()).unwrap()),
+        );
+
+        // Three stall windows of regular beats.
+        for _ in 0..75 {
+            beat.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watchdog.stop();
+        assert!(rx.try_recv().is_err(), "a beating runtime must not trip");
+        assert!(!path.exists(), "no trip file may be written without a trip");
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_the_next_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let watchdog = Watchdog::spawn(
+            Arc::new(AtomicU64::new(0)),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            trip_file(&dir),
+            Box::new(|| {}),
+        );
+        let stop_started = std::time::Instant::now();
+        watchdog.stop();
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -767,38 +650,5 @@ mod tests {
                 .parent(),
             "trip state must live in the same runtime dir as the socket",
         );
-    }
-
-    #[test]
-    fn watchdog_thread_stays_quiet_and_stops_promptly_while_tasks_are_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = trip_file(&dir);
-        let registry = Arc::new(HeartbeatRegistry::default());
-        let (tx, rx) = sync_channel::<Vec<TaskName>>(1);
-
-        let watchdog = Watchdog::spawn(
-            Arc::clone(&registry),
-            vec![TaskName::Maintenance],
-            Duration::from_secs(3600),
-            Duration::from_millis(10),
-            path.clone(),
-            Box::new(move |stalled| {
-                tx.send(stalled.to_vec()).unwrap();
-            }),
-        );
-
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(
-            rx.try_recv().is_err(),
-            "no trip may fire inside the stall window",
-        );
-
-        let stop_started = Instant::now();
-        watchdog.stop();
-        assert!(
-            stop_started.elapsed() < Duration::from_secs(2),
-            "stop must not wait out the stall window",
-        );
-        assert!(!path.exists(), "no trip file may be written without a trip");
     }
 }

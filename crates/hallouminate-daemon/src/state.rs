@@ -70,9 +70,8 @@ use hallouminate_domain::indexer::{HandlerRegistry, SearchHit, index_corpus};
 use hallouminate_domain::search::{Crossencoder, canonical_crossencoder_model};
 
 use super::directory_identity::{DirectoryIdentity, directory_metadata};
-use super::ladder::LadderAction;
 use super::maintenance::{DeferReason, maintenance_loop};
-use super::supervisor::SupervisorAction;
+use super::supervisor::{Supervisor, TaskName};
 
 pub(crate) const CHUNK_BUDGET_TOKENS: usize = 384;
 
@@ -439,51 +438,36 @@ struct DaemonStateInner {
     /// Count of connection handlers in flight. Idle-exit defers while non-zero
     /// so the daemon never exits mid-request (ADR-003).
     active_connections: Arc<AtomicUsize>,
-    /// Per-class activity clock (WorkClass::External), stored alongside
-    /// `last_activity_secs` (the aggregate). Maintenance-defer eligibility
-    /// reads this clock only (ADR daemon-rework-002) so internal housekeeping
-    /// cannot starve maintenance; idle-exit keeps reading the aggregate.
+    /// Activity clock of client requests (`WorkClass::External`), stored
+    /// alongside `last_activity_secs` (the aggregate). Maintenance-defer
+    /// eligibility reads this clock only (ADR daemon-rework-002) so internal
+    /// housekeeping cannot starve maintenance; idle-exit keeps reading the
+    /// aggregate.
     external_last_activity_secs: Arc<AtomicU64>,
-    /// Per-class activity clock (WorkClass::Internal). Stamped by the same
-    /// `touch_activity` path but read by no predicate today -- kept for
-    /// curd 9's status snapshot.
-    internal_last_activity_secs: Arc<AtomicU64>,
-    /// Per-class in-flight count (WorkClass::External), stored alongside
-    /// `active_connections` (the aggregate). Read by maintenance-defer
-    /// eligibility (ADR daemon-rework-002); idle-exit reads the aggregate.
+    /// In-flight count of client requests (`WorkClass::External`), stored
+    /// alongside `active_connections` (the aggregate). Read by
+    /// maintenance-defer eligibility (ADR daemon-rework-002); idle-exit reads
+    /// the aggregate.
     active_external_connections: Arc<AtomicUsize>,
-    /// Per-class in-flight count (WorkClass::Internal). Read by no predicate
-    /// today -- kept for curd 9's status snapshot.
-    active_internal_connections: Arc<AtomicUsize>,
-    /// Consecutive-defer streak the maintenance loop is on right now
-    /// (relocated from a loop-local in maintenance.rs so curd 9's status
-    /// surface and the ladder (curd 1) can read it). Reset once per outer
-    /// pass via `reset_defer_count`; the observable WARN-at-11 behaviour is
-    /// unchanged, only the storage moved.
+    /// Consecutive-defer streak the maintenance loop is on right now, for
+    /// `daemon status`. Reset once per outer pass via `reset_defer_count`.
     defer_count: AtomicU32,
     /// Whether superseded store versions may still await a prune, so the
     /// maintenance loop must re-read debt. An idle daemon keeps it `false`
     /// and reads nothing.
     debt_unsettled: std::sync::atomic::AtomicBool,
-    /// Whether a maintenance pass holds the write lane now. A pass can hold it
-    /// for longer than `watchdog_stall_secs` and beats its own heartbeat, so
-    /// the watcher pump sets its work aside instead of waiting.
-    maintenance_in_lane: std::sync::atomic::AtomicBool,
+    /// When a maintenance pass took the write lane that it still holds.
+    maintenance_in_lane: StdMutex<Option<Instant>>,
+    /// Changed files that wait for the watcher pump. A path is in it once.
+    watch_queue: Arc<StdMutex<super::watch::PendingPaths>>,
+    /// Watchdog aborts in the hour before this boot, for `daemon status`.
+    recent_watchdog_aborts: AtomicU32,
     /// Watcher activity counters (events admitted, reindex passes
-    /// completed, and reindexes that upserted nothing) -- additive storage
-    /// for curd 9's status surface.
+    /// completed, and reindexes that upserted nothing) for `daemon status`.
     watcher_counters: WatcherCounters,
-    /// Most recent in-process ladder trip. Supervisor and churn writes may
-    /// wait for this lock; watchdog writes are best-effort because abort must
-    /// never wait. Durable watchdog history lives in its trip-state file.
-    last_ladder_trip: std::sync::Mutex<Option<LadderTrip>>,
-    /// Supervisor owning the daemon's five long-lived loops (G5). Holds the
-    /// escalation hook below; loops route through `supervisor().spawn(..)`
-    /// at their existing spawn sites.
-    supervisor: Arc<super::supervisor::Supervisor>,
-    /// Per-task heartbeat epochs bumped by the supervised loops and polled
-    /// by the watchdog (server.rs); snapshot surface for `daemon status`.
-    heartbeat: Arc<super::heartbeat::HeartbeatRegistry>,
+    /// Supervisor owning the daemon's five long-lived loops (G5). Loops
+    /// route through `supervisor().spawn(..)` at their spawn sites.
+    supervisor: Arc<Supervisor>,
     /// Retained so shutdown drains maintenance before releasing the daemon flock.
     maintenance_task: Mutex<Option<JoinHandle<()>>>,
     /// Live-registration ledger backing the watcher pump (baseline +
@@ -558,34 +542,31 @@ pub enum IdleClock {
 /// count for the duration of every in-flight request (ADR-003).
 pub struct ConnectionGuard {
     active: Arc<AtomicUsize>,
-    class_active: Arc<AtomicUsize>,
+    external: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::SeqCst);
-        self.class_active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(external) = &self.external {
+            external.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
+/// No-op reindexes in a row for each warning about needless rewrites.
+const NOOP_WARN_EVERY: u64 = 50;
+
 /// Watcher activity counters (ADR daemon-rework seed 4): raw notify events
-/// admitted per debounced batch, completed reindex passes, and reindexes
-/// that upserted no rows (`ApplyStats::files_upserted == 0`).
+/// admitted per debounced batch, completed reindex passes, reindexes that
+/// upserted no rows (`ApplyStats::files_upserted == 0`), and the length of the
+/// current run of such reindexes.
 #[derive(Debug, Default)]
 struct WatcherCounters {
     events: AtomicU64,
     reindexes: AtomicU64,
     noop_reindexes: AtomicU64,
-}
-
-/// Snapshot of the most recent ladder trip: which escalation action fired
-/// and when (monotonic seconds). Written by the churn ladder (`watch.rs`),
-/// the supervisor's RestartTask escalation hook (`state.rs`), and the
-/// watchdog's stall-triggered WatchdogTrip (`server.rs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LadderTrip {
-    pub(crate) action: LadderAction,
-    pub(crate) at_secs: u64,
+    noop_streak: AtomicU64,
 }
 
 impl DaemonState {
@@ -696,84 +677,44 @@ impl DaemonState {
         resources_map.insert(baseline_key, Arc::clone(&baseline_resources));
 
         let maintenance_interval_secs = cfg.daemon.maintenance_interval_secs;
-        let restart_cap = cfg.daemon.restart_intensity_cap;
-        let restart_window = Duration::from_secs(cfg.daemon.restart_intensity_window_secs);
-        let heartbeat = Arc::new(super::heartbeat::HeartbeatRegistry::default());
-        // Invented defaults, no existing analog in debt.rs.
-        let ladder = super::ladder::Ladder {
-            warn_at: 3,
-            act_at: 5,
-            action: SupervisorAction::RestartCurrentTask,
-        };
         let state = DaemonState {
-            // `new_cyclic`: the escalation hook records trips into the very
-            // `DaemonStateInner` being constructed (so `daemon status`
-            // reports them); a `Weak` breaks the ownership cycle.
-            inner: Arc::new_cyclic(|weak: &std::sync::Weak<DaemonStateInner>| {
-                let weak = weak.clone();
-                let escalate: super::supervisor::EscalationHook = Arc::new(move |task, action| {
-                    tracing::error!(
-                        target: "hallouminate::daemon",
-                        task = ?task,
-                        action = ?action,
-                        "supervised task exceeded the restart intensity cap",
-                    );
-                    if let Some(inner) = weak.upgrade() {
-                        *inner
-                            .last_ladder_trip
-                            .lock()
-                            .expect("ladder trip mutex poisoned") = Some(LadderTrip {
-                            action,
-                            at_secs: monotonic_secs(),
-                        });
-                    }
-                });
-                DaemonStateInner {
-                    baseline: Arc::new(cfg),
-                    baseline_xdg_path: xdg_path,
-                    baseline_resources,
-                    resources: Mutex::new(resources_map),
-                    resource_build_locks: KeyedLockMap::default(),
-                    #[cfg(test)]
-                    resource_lookup_pause: StdMutex::new(None),
-                    ground_dir_locks: KeyedLockMap::default(),
-                    corpus_locks: KeyedLockMap::default(),
-                    store_lock_owner,
-                    write_lane,
-                    scan_cache,
-                    coverage_listing_gate,
-                    #[cfg(test)]
-                    coverage_probe,
-                    crossencoders,
-                    last_activity_secs: last_activity,
-                    active_connections: Arc::new(AtomicUsize::new(0)),
-                    external_last_activity_secs: Arc::new(AtomicU64::new(monotonic_secs())),
-                    internal_last_activity_secs: Arc::new(AtomicU64::new(monotonic_secs())),
-                    active_external_connections: Arc::new(AtomicUsize::new(0)),
-                    active_internal_connections: Arc::new(AtomicUsize::new(0)),
-                    defer_count: AtomicU32::new(0),
-                    // An earlier run can leave versions to prune.
-                    debt_unsettled: std::sync::atomic::AtomicBool::new(true),
-                    maintenance_in_lane: std::sync::atomic::AtomicBool::new(false),
-                    watcher_counters: WatcherCounters::default(),
-                    last_ladder_trip: std::sync::Mutex::new(None),
-                    supervisor: Arc::new(super::supervisor::Supervisor::new(
-                        restart_cap,
-                        restart_window,
-                        ladder,
-                        escalate,
-                        shutdown.clone(),
-                    )),
-                    heartbeat,
-                    maintenance_task: Mutex::new(None),
-                    watch_registry: Arc::new(super::watch::WatchRegistry::new()),
-                    shutdown,
-                    #[cfg(unix)]
-                    authorized_uid: std::sync::OnceLock::new(),
-                    hard_debt_forced: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(feature = "test-hooks")]
-                    dispatched: std::sync::atomic::AtomicU64::new(0),
-                }
+            inner: Arc::new(DaemonStateInner {
+                baseline: Arc::new(cfg),
+                baseline_xdg_path: xdg_path,
+                baseline_resources,
+                resources: Mutex::new(resources_map),
+                resource_build_locks: KeyedLockMap::default(),
+                #[cfg(test)]
+                resource_lookup_pause: StdMutex::new(None),
+                ground_dir_locks: KeyedLockMap::default(),
+                corpus_locks: KeyedLockMap::default(),
+                store_lock_owner,
+                write_lane,
+                scan_cache,
+                coverage_listing_gate,
+                #[cfg(test)]
+                coverage_probe,
+                crossencoders,
+                last_activity_secs: last_activity,
+                active_connections: Arc::new(AtomicUsize::new(0)),
+                external_last_activity_secs: Arc::new(AtomicU64::new(monotonic_secs())),
+                active_external_connections: Arc::new(AtomicUsize::new(0)),
+                defer_count: AtomicU32::new(0),
+                // An earlier run can leave versions to prune.
+                debt_unsettled: std::sync::atomic::AtomicBool::new(true),
+                maintenance_in_lane: StdMutex::new(None),
+                watch_queue: Arc::default(),
+                recent_watchdog_aborts: AtomicU32::new(0),
+                watcher_counters: WatcherCounters::default(),
+                supervisor: Arc::new(Supervisor::new(shutdown.clone())),
+                maintenance_task: Mutex::new(None),
+                watch_registry: Arc::new(super::watch::WatchRegistry::new()),
+                shutdown,
+                #[cfg(unix)]
+                authorized_uid: std::sync::OnceLock::new(),
+                hard_debt_forced: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-hooks")]
+                dispatched: std::sync::atomic::AtomicU64::new(0),
             }),
         };
 
@@ -798,18 +739,12 @@ impl DaemonState {
             let probe: Arc<dyn IoPressureProbe> = Arc::new(PsiProbe);
             #[cfg(not(target_os = "linux"))]
             let probe: Arc<dyn IoPressureProbe> = Arc::new(NoPressureSignal);
-            let maintenance_task =
-                state
-                    .inner
-                    .supervisor
-                    .spawn(super::heartbeat::TaskName::Maintenance, move || {
-                        maintenance_loop(
-                            loop_state.clone(),
-                            cancel.clone(),
-                            interval,
-                            probe.clone(),
-                        )
-                    });
+            let maintenance_task = state
+                .inner
+                .supervisor
+                .spawn(TaskName::Maintenance, move || {
+                    maintenance_loop(loop_state.clone(), cancel.clone(), interval, probe.clone())
+                });
             *state.inner.maintenance_task.lock().await = Some(maintenance_task);
         }
 
@@ -893,11 +828,6 @@ impl DaemonState {
     /// Supervisor owning the daemon's long-lived loops (G5 wiring).
     pub(crate) fn supervisor(&self) -> &Arc<super::supervisor::Supervisor> {
         &self.inner.supervisor
-    }
-
-    /// Heartbeat registry the supervised loops bump and the watchdog polls.
-    pub(crate) fn heartbeat(&self) -> &Arc<super::heartbeat::HeartbeatRegistry> {
-        &self.inner.heartbeat
     }
 
     /// Live-registration ledger backing the watcher pump.
@@ -1163,9 +1093,10 @@ impl DaemonState {
         }))
     }
 
-    /// Record a completed unit of work. The per-class clock always moves, so
-    /// maintenance-defer sees every external request. The aggregate idle-exit
-    /// clock moves only for `IdleClock::Restart` (ADR daemon-idle-exit-004).
+    /// Record a completed unit of work. The external clock moves for each
+    /// client request, so maintenance-defer sees all of them. The aggregate
+    /// idle-exit clock moves only for `IdleClock::Restart` (ADR
+    /// daemon-idle-exit-004).
     pub fn touch_activity(&self, class: WorkClass, idle_clock: IdleClock) {
         let now = monotonic_secs();
         match idle_clock {
@@ -1177,10 +1108,7 @@ impl DaemonState {
                 .inner
                 .external_last_activity_secs
                 .store(now, Ordering::Relaxed),
-            WorkClass::Internal => self
-                .inner
-                .internal_last_activity_secs
-                .store(now, Ordering::Relaxed),
+            WorkClass::Internal => {}
         }
     }
 
@@ -1189,14 +1117,17 @@ impl DaemonState {
     /// fires mid-request (ADR-003).
     pub fn enter_connection(&self, class: WorkClass) -> ConnectionGuard {
         self.inner.active_connections.fetch_add(1, Ordering::SeqCst);
-        let class_counter = match class {
-            WorkClass::External => &self.inner.active_external_connections,
-            WorkClass::Internal => &self.inner.active_internal_connections,
+        let external = match class {
+            WorkClass::External => {
+                let external = Arc::clone(&self.inner.active_external_connections);
+                external.fetch_add(1, Ordering::SeqCst);
+                Some(external)
+            }
+            WorkClass::Internal => None,
         };
-        class_counter.fetch_add(1, Ordering::SeqCst);
         ConnectionGuard {
             active: Arc::clone(&self.inner.active_connections),
-            class_active: Arc::clone(class_counter),
+            external,
         }
     }
 
@@ -1228,15 +1159,47 @@ impl DaemonState {
         self.inner.debt_unsettled.swap(false, Ordering::AcqRel)
     }
 
-    pub(super) fn set_maintenance_in_lane(&self, holds_lane: bool) {
-        self.inner
+    /// Records when a maintenance pass took the write lane, or `None` when it
+    /// releases the lane.
+    pub(super) fn set_maintenance_in_lane(&self, since: Option<Instant>) {
+        *self
+            .inner
             .maintenance_in_lane
-            .store(holds_lane, Ordering::Release);
+            .lock()
+            .expect("maintenance lane mutex") = since;
     }
 
-    /// Whether a maintenance pass holds the write lane now.
-    pub(super) fn maintenance_in_lane(&self) -> bool {
-        self.inner.maintenance_in_lane.load(Ordering::Acquire)
+    /// How long the current maintenance pass has held the write lane.
+    pub(super) fn maintenance_in_lane_for(&self) -> Option<Duration> {
+        self.inner
+            .maintenance_in_lane
+            .lock()
+            .expect("maintenance lane mutex")
+            .map(|since| since.elapsed())
+    }
+
+    pub(super) fn watch_queue(&self) -> &Arc<StdMutex<super::watch::PendingPaths>> {
+        &self.inner.watch_queue
+    }
+
+    /// Changed files that the watcher has not finished yet, and the time since
+    /// it last had none.
+    pub(super) fn waiting_files(&self) -> (usize, Option<Duration>) {
+        self.inner
+            .watch_queue
+            .lock()
+            .expect("watch pending-paths mutex")
+            .waiting()
+    }
+
+    pub(super) fn set_recent_watchdog_aborts(&self, count: u32) {
+        self.inner
+            .recent_watchdog_aborts
+            .store(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn recent_watchdog_aborts(&self) -> u32 {
+        self.inner.recent_watchdog_aborts.load(Ordering::Relaxed)
     }
 
     /// Record `count` raw notify events admitted from one debounced batch.
@@ -1247,18 +1210,27 @@ impl DaemonState {
             .fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Record one completed reindex pass; `noop` marks a pass that upserted
-    /// no rows (`ApplyStats::files_upserted == 0`).
-    pub(crate) fn record_watcher_reindex(&self, noop: bool) {
-        self.inner
-            .watcher_counters
-            .reindexes
-            .fetch_add(1, Ordering::Relaxed);
-        if noop {
-            self.inner
-                .watcher_counters
-                .noop_reindexes
-                .fetch_add(1, Ordering::Relaxed);
+    /// Record one completed reindex pass of `path`; `noop` marks a pass that
+    /// upserted no rows (`ApplyStats::files_upserted == 0`). A long run of
+    /// no-op passes means that something rewrites files with the content they
+    /// already have, so each `NOOP_WARN_EVERY` of them logs one warning.
+    pub(crate) fn record_watcher_reindex(&self, noop: bool, path: &Path) {
+        let counters = &self.inner.watcher_counters;
+        counters.reindexes.fetch_add(1, Ordering::Relaxed);
+        if !noop {
+            counters.noop_streak.store(0, Ordering::Relaxed);
+            return;
+        }
+        counters.noop_reindexes.fetch_add(1, Ordering::Relaxed);
+        let streak = counters.noop_streak.fetch_add(1, Ordering::Relaxed) + 1;
+        if streak.is_multiple_of(NOOP_WARN_EVERY) {
+            tracing::warn!(
+                target: "hallouminate::daemon",
+                streak,
+                path = %path.display(),
+                "files keep changing on disk without a change in content; \
+                 look for a tool that rewrites them",
+            );
         }
     }
 
@@ -1276,46 +1248,6 @@ impl DaemonState {
                 .noop_reindexes
                 .load(Ordering::Relaxed),
         )
-    }
-
-    /// Records a ladder trip, overwriting any prior snapshot.
-    pub(crate) fn record_ladder_trip(&self, action: LadderAction) {
-        let at_secs = monotonic_secs();
-        *self
-            .inner
-            .last_ladder_trip
-            .lock()
-            .expect("ladder trip mutex poisoned") = Some(LadderTrip { action, at_secs });
-    }
-
-    /// Attempts to record a ladder trip without blocking the caller.
-    pub(crate) fn try_record_ladder_trip(&self, action: LadderAction) -> bool {
-        let Ok(mut trip) = self.inner.last_ladder_trip.try_lock() else {
-            return false;
-        };
-        *trip = Some(LadderTrip {
-            action,
-            at_secs: monotonic_secs(),
-        });
-        true
-    }
-
-    /// Holds the ladder-trip slot for contention tests.
-    #[cfg(test)]
-    pub(super) fn lock_ladder_trip(&self) -> std::sync::MutexGuard<'_, Option<LadderTrip>> {
-        self.inner
-            .last_ladder_trip
-            .lock()
-            .expect("ladder trip mutex poisoned")
-    }
-
-    /// The most recent ladder trip, if any (curd 9's status surface).
-    pub(crate) fn last_ladder_trip(&self) -> Option<LadderTrip> {
-        *self
-            .inner
-            .last_ladder_trip
-            .lock()
-            .expect("ladder trip mutex poisoned")
     }
 
     /// Whether a due maintenance pass should defer against the real clock --
@@ -1414,18 +1346,15 @@ impl DaemonState {
         self.inner.last_activity_secs.load(Ordering::Relaxed)
     }
 
-    /// Force every activity clock (aggregate plus both per-class clocks) to
-    /// an arbitrary value. Test-only: lets a cross-module test (e.g.
-    /// watch.rs's batch-processing regression test) simulate a long-idle
-    /// daemon without a real sleep.
+    /// Force both activity clocks (aggregate and external) to an arbitrary
+    /// value. Test-only: lets a cross-module test (e.g. watch.rs's
+    /// batch-processing regression test) simulate a long-idle daemon without
+    /// a real sleep.
     #[cfg(test)]
     pub(crate) fn set_last_activity_secs_for_test(&self, secs: u64) {
         self.inner.last_activity_secs.store(secs, Ordering::Relaxed);
         self.inner
             .external_last_activity_secs
-            .store(secs, Ordering::Relaxed);
-        self.inner
-            .internal_last_activity_secs
             .store(secs, Ordering::Relaxed);
     }
 
@@ -2766,7 +2695,7 @@ mod tests {
         state.set_last_activity_secs_for_test(u64::MAX / 2);
         let idle_clock_before_tick = state.last_activity_secs();
 
-        let tick = state.run_maintenance_tick(true).await;
+        let tick = state.run_maintenance_tick().await;
 
         assert_eq!(tick, MaintenanceTick::Continue);
         assert_eq!(
@@ -2863,7 +2792,7 @@ mod tests {
         let lane = state.write_lane();
         let _permit = lane.acquire().await.expect("write lane");
         let tick_state = state.clone();
-        let task = tokio::spawn(async move { tick_state.run_maintenance_tick(true).await });
+        let task = tokio::spawn(async move { tick_state.run_maintenance_tick().await });
 
         for _ in 0..100 {
             let events = capture.maintenance_events();
@@ -2896,7 +2825,7 @@ mod tests {
         let lane = state.write_lane();
         let _permit = lane.acquire().await.expect("write lane");
         let tick_state = state.clone();
-        let task = tokio::spawn(async move { tick_state.run_maintenance_tick(true).await });
+        let task = tokio::spawn(async move { tick_state.run_maintenance_tick().await });
 
         for _ in 0..100 {
             let events = capture.maintenance_events();
@@ -3402,26 +3331,12 @@ mod tests {
             1
         );
         assert_eq!(
-            state
-                .inner
-                .active_internal_connections
-                .load(Ordering::SeqCst),
-            0
-        );
-        assert_eq!(
             state.inner.active_connections.load(Ordering::SeqCst),
             1,
             "aggregate must still count both classes",
         );
 
         let int = state.enter_connection(WorkClass::Internal);
-        assert_eq!(
-            state
-                .inner
-                .active_internal_connections
-                .load(Ordering::SeqCst),
-            1
-        );
         assert_eq!(state.inner.active_connections.load(Ordering::SeqCst), 2);
 
         state.touch_activity(WorkClass::External, IdleClock::Restart);
@@ -3429,23 +3344,6 @@ mod tests {
             state
                 .inner
                 .external_last_activity_secs
-                .load(Ordering::Relaxed)
-                >= baseline
-        );
-        assert_eq!(
-            state
-                .inner
-                .internal_last_activity_secs
-                .load(Ordering::Relaxed),
-            baseline,
-            "External touch must not stamp the Internal clock",
-        );
-
-        state.touch_activity(WorkClass::Internal, IdleClock::Restart);
-        assert!(
-            state
-                .inner
-                .internal_last_activity_secs
                 .load(Ordering::Relaxed)
                 >= baseline
         );
@@ -3465,13 +3363,6 @@ mod tests {
         );
 
         drop(int);
-        assert_eq!(
-            state
-                .inner
-                .active_internal_connections
-                .load(Ordering::SeqCst),
-            0
-        );
         assert_eq!(state.inner.active_connections.load(Ordering::SeqCst), 0);
 
         // Existing predicate (aggregate-based) must be unaffected by class split.
@@ -3543,28 +3434,41 @@ mod tests {
     #[tokio::test]
     async fn watcher_counters_track_events_and_reindex_outcomes() {
         let state = test_state().await;
+        let file = Path::new("/w/a.md");
         state.record_watcher_events(3);
-        state.record_watcher_reindex(false);
-        state.record_watcher_reindex(true);
+        state.record_watcher_reindex(false, file);
+        state.record_watcher_reindex(true, file);
         assert_eq!(state.watcher_counters_snapshot(), (3, 2, 1));
     }
 
     #[tokio::test]
-    async fn ladder_trip_storage_records_and_overwrites_the_latest_action() {
+    async fn needless_rewrites_log_one_warning_for_each_fifty_in_a_row() {
         let state = test_state().await;
-        assert_eq!(state.last_ladder_trip(), None);
+        let capture = EventCapture::default();
+        let subscriber = Registry::default().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let streaks = || {
+            let mut streaks = Vec::new();
+            for event in capture.0.lock().expect("capture lock").iter() {
+                streaks.extend(event.numbers.get("streak").copied());
+            }
+            streaks
+        };
+        let file = Path::new("/w/a.md");
 
-        state.record_ladder_trip(LadderAction::ForceMaintenance);
-        assert_eq!(
-            state.last_ladder_trip().expect("trip recorded").action,
-            LadderAction::ForceMaintenance,
-        );
+        for _ in 0..49 {
+            state.record_watcher_reindex(true, file);
+        }
+        state.record_watcher_reindex(false, file);
+        for _ in 0..49 {
+            state.record_watcher_reindex(true, file);
+        }
+        assert_eq!(streaks(), Vec::<u64>::new(), "a real change ends the run");
 
-        state.record_ladder_trip(LadderAction::WatchdogTrip);
-        assert_eq!(
-            state.last_ladder_trip().expect("trip recorded").action,
-            LadderAction::WatchdogTrip,
-        );
+        for _ in 0..51 {
+            state.record_watcher_reindex(true, file);
+        }
+        assert_eq!(streaks(), vec![50, 100]);
     }
 
     /// Regression for the correctness finding fixed alongside this test:
@@ -4761,8 +4665,8 @@ mod tests {
     async fn defer_reason_internal_connection_with_io_pressure_defers_as_io_pressure() {
         // With the class split, internal work must not mask the real defer
         // reason: an Internal guard plus elevated PSI reads as IoPressure
-        // (pre-split it misread as Active), so the ladder and logs see why
-        // maintenance actually waited.
+        // (pre-split it misread as Active), so the logs say why maintenance
+        // actually waited.
         let state = test_state().await;
         state.set_last_activity_secs_for_test(0);
         let _conn = state.enter_connection(WorkClass::Internal);
@@ -4780,10 +4684,6 @@ mod tests {
         // activity alone must not read as Active.
         let state = test_state().await;
         state.set_last_activity_secs_for_test(0);
-        state
-            .inner
-            .internal_last_activity_secs
-            .store(970, Ordering::Relaxed);
         state.inner.last_activity_secs.store(970, Ordering::Relaxed);
         let probe = TestProbe::new(false);
         assert_eq!(state.maintenance_defer_reason_at(&probe, 1000), None);
@@ -4797,10 +4697,6 @@ mod tests {
         let state = test_state().await;
         state.set_last_activity_secs_for_test(0);
         let conn = state.enter_connection(WorkClass::Internal);
-        state
-            .inner
-            .internal_last_activity_secs
-            .store(970, Ordering::Relaxed);
         state.inner.last_activity_secs.store(970, Ordering::Relaxed);
         let probe = TestProbe::new(false);
         assert_eq!(
@@ -4916,12 +4812,12 @@ mod tests {
         tokio::time::advance(Duration::from_secs(111)).await;
         tokio::task::yield_now().await;
 
-        // W2's heartbeat cadence slices the interval sleep into <=60s
-        // chunks, so 60s advances are consumed by chunk completions as well
-        // as defer rechecks -- an iteration-indexed schedule no longer maps
-        // 1:1 to defer counts. Drive the clock and pin the FIRST captured
-        // count-11 event instead: the warn threshold is `> 10`, so a warn
-        // firing any earlier would surface tagged with a smaller count.
+        // The interval sleep is sliced into <=60s chunks, so 60s advances
+        // are consumed by chunk completions as well as defer rechecks --
+        // an iteration-indexed schedule does not map 1:1 to defer counts.
+        // Drive the clock and pin the FIRST captured count-11 event instead:
+        // the warn threshold is `> 10`, so a warn firing any earlier would
+        // surface tagged with a smaller count.
         let mut saw_eleven = false;
         for _ in 0..30 {
             tokio::time::advance(Duration::from_secs(60)).await;

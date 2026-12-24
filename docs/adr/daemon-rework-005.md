@@ -1,4 +1,4 @@
-# ADR daemon-rework-005: Internal watchdog over systemd supervision  [status: accepted]
+# ADR daemon-rework-005: Internal watchdog over systemd supervision  [status: accepted; per-task heartbeats and the no-op churn ladder superseded by daemon-rework-007]
 
 - **Context:** The daemon is self-spawned on demand by MCP clients holding a socket flock — there is no init-system supervisor. A stall detector must survive a frozen tokio runtime, which rules out any in-runtime watchdog. systemd's WatchdogSec/sd_notify contract provides liveness supervision for free but requires adopting systemd as the daemon's owner.
 - **Decision:** Internal watchdog only: a dedicated OS thread (nano-watchdog pattern) checking per-task heartbeat epochs bumped by supervised tasks. Trip behavior per ADR daemon-rework-004.

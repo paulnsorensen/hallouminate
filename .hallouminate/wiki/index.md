@@ -61,7 +61,8 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 - [search-reliability-loop-004](./search-reliability-loop-004.md) — ADR-004: identify wiki-ingest source pages by canonical URL or slug; a source-title miss is a warning, measured periodically.
 - [search-reliability-loop-005](./search-reliability-loop-005.md) — ADR-005: a wiki-ingest identity miss merges duplicate pages or ends as a warning, never a rollback; a URL clash merges duplicates or gives each source a distinct URL.
 - [sources/](sources/index.md) — corpus-local source pages for durable external research, each with a fixed indexed identity spine (title, URL, attribution, limitations).
-- [supervisor-restart-ladder](supervisor-restart-ladder.md) — ADR for the generic ladder evaluator, the supervisor crash-loop thresholds, the separate watchdog path, and the decision not to change heartbeats on restart.
+- [daemon-failure-handling](daemon-failure-handling.md) — what the daemon does when a task crashes, work is slow, or the process freezes: one heartbeat, an abort only for a frozen process, and warnings plus `daemon status` for everything else.
+- [supervisor-restart-ladder](supervisor-restart-ladder.md) — superseded by daemon-failure-handling; why the escalation ladder and the per-task heartbeats are gone.
 - [tracing-callsite-interest-test-gotcha](tracing-callsite-interest-test-gotcha.md) — why a `tracing` capture test misses events under parallel `cargo test` but passes under nextest; fixed by PR #838.
 - [watcher-batched-reconcile-adr](watcher-batched-reconcile-adr.md) — why watcher reconciliation batches native path changes and retains registrations after stream failure.
 - [wiki-conventions](wiki-conventions.md) — how to author entries in *this* wiki without contradicting the indexer's expectations.

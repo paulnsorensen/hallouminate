@@ -20,16 +20,13 @@
 mod backoff;
 mod backpressure;
 mod bootstrap;
-mod churn;
 mod client;
 mod debt;
 mod directory_identity;
 mod dispatch;
 mod failure_log;
 mod framing;
-mod heartbeat;
 mod ipc;
-mod ladder;
 mod lifecycle;
 mod maintenance;
 pub mod oplog;
@@ -62,10 +59,7 @@ pub use ipc::{
     ListFilesResult, ListTreeRequest, ListTreeResult, Position, ReadMarkdownRequest,
     ReadMarkdownResult,
 };
-pub use ipc::{
-    DebtLevel, LadderAction, StatusReport, TaskName, TaskState, TaskStatus, TripState,
-    WatcherCounters,
-};
+pub use ipc::{DebtLevel, StatusReport, TaskName, TaskStatus, WatcherCounters};
 pub use lifecycle::{
     DaemonStatus, restart, restart_logged, restart_with, status, status_logged, stop, stop_logged,
 };

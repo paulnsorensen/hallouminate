@@ -2304,7 +2304,6 @@ pub(super) async fn catch_up_index(state: DaemonState) {
             }
         }
     }
-    state.heartbeat().bump(super::heartbeat::TaskName::CatchUp);
 }
 
 /// Write-lane acquirer that owns a clone of `state`, so each call returns a

@@ -328,24 +328,10 @@ pub struct DaemonConfig {
     /// bandwidth between slices on a saturated system).
     #[serde(default = "default_paced_slice_sleep_ms")]
     pub paced_slice_sleep_ms: u64,
-    /// Consecutive noop reindexes before a WARN. Default: `10` (already
-    /// pathological at this count).
-    #[serde(default = "default_churn_warn_at")]
-    pub churn_warn_at: u32,
-    /// Consecutive noop reindexes before a laddered action. Default: `50`
-    /// (demands action).
-    #[serde(default = "default_churn_act_at")]
-    pub churn_act_at: u32,
-    /// Supervisor restarts allowed per `restart_intensity_window_secs`.
-    /// Default: `5` (OTP's classic 5-in-60 shape).
-    #[serde(default = "default_restart_intensity_cap")]
-    pub restart_intensity_cap: u32,
-    /// Window over which `restart_intensity_cap` is measured. Default: `60`
-    /// (OTP's classic 5-in-60 shape).
-    #[serde(default = "default_restart_intensity_window_secs")]
-    pub restart_intensity_window_secs: u64,
-    /// Heartbeat age counted as a stall. Default: `300` (5min — longest
-    /// legitimate tick pause under load, per the incident timeline).
+    /// How long the whole daemon must be frozen (no async task can run)
+    /// before it aborts, so that the next request starts a new one. Slow or
+    /// stuck work is only logged after the same time. Default: `300`. `0`
+    /// disables both.
     #[serde(default = "default_watchdog_stall_secs")]
     pub watchdog_stall_secs: u64,
     /// Crash-loop boot backoff floor. Default: `10` (spec-fixed: 10s
@@ -373,10 +359,6 @@ impl Default for DaemonConfig {
             debt_cache_ttl_secs: default_debt_cache_ttl_secs(),
             paced_slice_budget: default_paced_slice_budget(),
             paced_slice_sleep_ms: default_paced_slice_sleep_ms(),
-            churn_warn_at: default_churn_warn_at(),
-            churn_act_at: default_churn_act_at(),
-            restart_intensity_cap: default_restart_intensity_cap(),
-            restart_intensity_window_secs: default_restart_intensity_window_secs(),
             watchdog_stall_secs: default_watchdog_stall_secs(),
             boot_backoff_floor_secs: default_boot_backoff_floor_secs(),
             boot_backoff_cap_secs: default_boot_backoff_cap_secs(),
@@ -1119,38 +1101,6 @@ fn merge_layers_with_sources(
             baseline_path,
             repo_path,
         )?,
-        churn_warn_at: merge_scalar(
-            "daemon.churn_warn_at",
-            baseline.daemon.churn_warn_at,
-            repo.daemon.churn_warn_at,
-            defaults.daemon.churn_warn_at,
-            baseline_path,
-            repo_path,
-        )?,
-        churn_act_at: merge_scalar(
-            "daemon.churn_act_at",
-            baseline.daemon.churn_act_at,
-            repo.daemon.churn_act_at,
-            defaults.daemon.churn_act_at,
-            baseline_path,
-            repo_path,
-        )?,
-        restart_intensity_cap: merge_scalar(
-            "daemon.restart_intensity_cap",
-            baseline.daemon.restart_intensity_cap,
-            repo.daemon.restart_intensity_cap,
-            defaults.daemon.restart_intensity_cap,
-            baseline_path,
-            repo_path,
-        )?,
-        restart_intensity_window_secs: merge_scalar(
-            "daemon.restart_intensity_window_secs",
-            baseline.daemon.restart_intensity_window_secs,
-            repo.daemon.restart_intensity_window_secs,
-            defaults.daemon.restart_intensity_window_secs,
-            baseline_path,
-            repo_path,
-        )?,
         watchdog_stall_secs: merge_scalar(
             "daemon.watchdog_stall_secs",
             baseline.daemon.watchdog_stall_secs,
@@ -1818,18 +1768,6 @@ fn default_paced_slice_budget() -> u64 {
 fn default_paced_slice_sleep_ms() -> u64 {
     500
 }
-fn default_churn_warn_at() -> u32 {
-    10
-}
-fn default_churn_act_at() -> u32 {
-    50
-}
-fn default_restart_intensity_cap() -> u32 {
-    5
-}
-fn default_restart_intensity_window_secs() -> u64 {
-    60
-}
 fn default_watchdog_stall_secs() -> u64 {
     300
 }
@@ -2258,10 +2196,6 @@ ground_dir = "~/.local/share/hallouminate/ground"
         assert_eq!(cfg.debt_cache_ttl_secs, 5);
         assert_eq!(cfg.paced_slice_budget, 8);
         assert_eq!(cfg.paced_slice_sleep_ms, 500);
-        assert_eq!(cfg.churn_warn_at, 10);
-        assert_eq!(cfg.churn_act_at, 50);
-        assert_eq!(cfg.restart_intensity_cap, 5);
-        assert_eq!(cfg.restart_intensity_window_secs, 60);
         assert_eq!(cfg.watchdog_stall_secs, 300);
         assert_eq!(cfg.boot_backoff_floor_secs, 10);
         assert_eq!(cfg.boot_backoff_cap_secs, 300);
@@ -2288,10 +2222,6 @@ debt_soft_delay_ms = 100
 debt_cache_ttl_secs = 10
 paced_slice_budget = 4
 paced_slice_sleep_ms = 250
-churn_warn_at = 20
-churn_act_at = 80
-restart_intensity_cap = 3
-restart_intensity_window_secs = 30
 watchdog_stall_secs = 120
 boot_backoff_floor_secs = 5
 boot_backoff_cap_secs = 600
@@ -2308,10 +2238,6 @@ boot_backoff_cap_secs = 600
         assert_eq!(cfg.daemon.debt_cache_ttl_secs, 10);
         assert_eq!(cfg.daemon.paced_slice_budget, 4);
         assert_eq!(cfg.daemon.paced_slice_sleep_ms, 250);
-        assert_eq!(cfg.daemon.churn_warn_at, 20);
-        assert_eq!(cfg.daemon.churn_act_at, 80);
-        assert_eq!(cfg.daemon.restart_intensity_cap, 3);
-        assert_eq!(cfg.daemon.restart_intensity_window_secs, 30);
         assert_eq!(cfg.daemon.watchdog_stall_secs, 120);
         assert_eq!(cfg.daemon.boot_backoff_floor_secs, 5);
         assert_eq!(cfg.daemon.boot_backoff_cap_secs, 600);

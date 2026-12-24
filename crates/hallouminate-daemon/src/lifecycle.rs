@@ -309,7 +309,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::ipc::{DebtLevel, TripState, WatcherCounters};
+    use super::super::ipc::{DebtLevel, WatcherCounters};
     use super::super::oplog::{Client, OpLog, OperationRecord, RecordKind};
     #[cfg(unix)]
     use super::super::server::{InstanceLock, acquire_single_instance};
@@ -367,8 +367,11 @@ mod tests {
                     debt: DebtLevel::Ok,
                     defer_count: 0,
                     watcher: WatcherCounters::default(),
-                    trips: TripState::None,
                     degraded_watch_roots: 0,
+                    waiting_files: 0,
+                    waiting_secs: None,
+                    maintenance_blocking_secs: None,
+                    recent_watchdog_aborts: 0,
                 });
                 let mut response = serde_json::to_string(&response).expect("serialize response");
                 response.push('\n');
