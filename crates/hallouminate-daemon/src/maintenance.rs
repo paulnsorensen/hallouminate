@@ -42,8 +42,8 @@ pub(super) enum MaintenanceTick {
     Stop,
 }
 
-/// The write lane, held by a maintenance pass. The flag clears before the
-/// permit drops, so it is never set while another writer holds the lane.
+/// The write lane, held by a maintenance pass. The start time clears before
+/// the permit drops, so it is never set while another writer holds the lane.
 pub(super) struct MaintenanceLane {
     state: DaemonState,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -51,7 +51,7 @@ pub(super) struct MaintenanceLane {
 
 impl Drop for MaintenanceLane {
     fn drop(&mut self) {
-        self.state.set_maintenance_in_lane(false);
+        self.state.set_maintenance_in_lane(None);
     }
 }
 
@@ -255,18 +255,13 @@ enum EarlyPrune {
     Suspended,
 }
 
-/// Sleeps `total`, bumping the Maintenance heartbeat every <= 60s so the
-/// self-armed watchdog's stall window can't trip while a single long
-/// interval sleep is in flight. Returns early once maintenance has reason to
+/// Sleeps `total`, but checks every 60s whether maintenance has a reason to
 /// run before the interval ends: Hard debt, or versions due for a prune.
-async fn sleep_with_heartbeat(state: &DaemonState, total: Duration, early_prune: EarlyPrune) {
+async fn interval_sleep(state: &DaemonState, total: Duration, early_prune: EarlyPrune) {
     const CHUNK: Duration = Duration::from_secs(60);
     let mut remaining = total;
     while remaining > CHUNK {
         tokio::time::sleep(CHUNK).await;
-        state
-            .heartbeat()
-            .bump(super::heartbeat::TaskName::Maintenance);
         let prune_due = backpressure::prune_is_due(state).await;
         if debt::level() == DebtLevel::Hard {
             return;
@@ -296,7 +291,7 @@ pub(super) async fn maintenance_loop(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = sleep_with_heartbeat(&state, sleep, early_prune) => {}
+            _ = interval_sleep(&state, sleep, early_prune) => {}
         }
         let due_since = tokio::time::Instant::now();
         let defer_bound = Duration::from_secs(state.baseline().daemon.defer_bound_secs);
@@ -360,21 +355,12 @@ pub(super) async fn maintenance_loop(
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(recheck) => {}
                 }
-                state
-                    .heartbeat()
-                    .bump(super::heartbeat::TaskName::Maintenance);
             }
         }
         // A Hard-forced pass stays `Pace::Full` even under elevated PSI --
         // unlike the defer-bound-forced path above, which calls `forced_pace`.
         // Hard already blocks writes, so fast debt recovery outranks pacing.
-        let tick = match pace {
-            Pace::Full => state.run_maintenance_tick(true).await,
-            Pace::Paced { .. } => state.run_maintenance_pass(pace, true).await,
-        };
-        state
-            .heartbeat()
-            .bump(super::heartbeat::TaskName::Maintenance);
+        let tick = state.run_maintenance_pass(pace).await;
         if hard_forced {
             // The forced pass just ran off a possibly-stale Hard reading;
             // re-read + classify real debt so a write-idle-but-read-active
@@ -394,54 +380,35 @@ pub(super) async fn maintenance_loop(
 }
 
 impl DaemonState {
-    /// Awaits `fut`, bumping the Maintenance heartbeat every 60s so a
-    /// long-running scan/delete/compaction can't trip the watchdog's stall
-    /// window while it's in flight.
-    async fn bump_while<Fut: std::future::Future>(&self, fut: Fut) -> Fut::Output {
-        tokio::pin!(fut);
-        let mut bump_interval = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut fut => return result,
-                _ = bump_interval.tick() => {
-                    self.heartbeat().bump(super::heartbeat::TaskName::Maintenance);
-                }
-            }
-        }
+    /// One full-speed LanceDB maintenance pass (compaction + version prune).
+    /// Holds a connection guard for the write's duration so idle-exit defers
+    /// instead of tearing the process down (and releasing the
+    /// single-instance flock) under a live LanceDB write, mirroring
+    /// `catch_up_index` (dispatch.rs) and the watcher's
+    /// `process_change_batch`. This pass does NOT stamp the idle-activity
+    /// clock (ADR-002) -- reintroducing that stamp would bring back #222.
+    #[cfg(test)]
+    pub(super) async fn run_maintenance_tick(&self) -> MaintenanceTick {
+        self.run_maintenance_pass(Pace::Full).await
     }
 
-    /// One LanceDB maintenance pass (compaction + version prune). Holds a
-    /// connection guard for the write's duration so idle-exit defers instead
-    /// of tearing the process down (and releasing the single-instance flock)
-    /// under a live LanceDB write, mirroring `catch_up_index` (dispatch.rs)
-    /// and the watcher's `process_change_batch`. This pass does NOT stamp
-    /// the idle-activity clock (ADR-002) -- reintroducing that stamp would
-    /// bring back #222.
-    pub(super) async fn run_maintenance_tick(&self, allow_gc: bool) -> MaintenanceTick {
-        self.run_maintenance_pass(Pace::Full, allow_gc).await
-    }
-
-    /// One maintenance pass at `pace` against the real store -- the
-    /// `Pace::Paced` entry for a defer-bound-forced pass under pressure.
-    async fn run_maintenance_pass(&self, pace: Pace, allow_gc: bool) -> MaintenanceTick {
+    /// One maintenance pass at `pace` against the real store. The pass holds
+    /// a connection guard, so idle-exit waits for it, but it does not stamp
+    /// the idle-activity clock (ADR-002).
+    async fn run_maintenance_pass(&self, pace: Pace) -> MaintenanceTick {
         let store = self.store();
-        self.run_maintenance_pass_with(
-            pace,
-            allow_gc,
-            move |maintenance_id, max_fragments_per_slice| {
-                let store = Arc::clone(&store);
-                async move {
-                    store
-                        .maintain(MaintenanceOptions {
-                            maintenance_id,
-                            prune_older_than: Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS),
-                            max_fragments_per_slice,
-                        })
-                        .await
-                }
-            },
-        )
+        self.run_maintenance_pass_with(pace, move |maintenance_id, max_fragments_per_slice| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .maintain(MaintenanceOptions {
+                        maintenance_id,
+                        prune_older_than: Duration::from_secs(MAINTENANCE_PRUNE_GRACE_SECS),
+                        max_fragments_per_slice,
+                    })
+                    .await
+            }
+        })
         .await
     }
 
@@ -458,7 +425,6 @@ impl DaemonState {
     async fn run_maintenance_pass_with<F, Fut>(
         &self,
         pace: Pace,
-        allow_gc: bool,
         mut maintain: F,
     ) -> MaintenanceTick
     where
@@ -471,14 +437,14 @@ impl DaemonState {
         } = pace
         else {
             return self
-                .run_maintenance_tick_with(allow_gc, |id| maintain(id, None))
+                .run_maintenance_tick_with(true, |id| maintain(id, None))
                 .await;
         };
         // GC is a machine-wide scan; running it once per slice would waste
         // work and rerun the scan pointlessly under I/O pressure, since
         // nothing new for it to collect appears mid-pass. Only the first
-        // slice runs GC, and only if the caller allows GC at all.
-        let mut run_gc = allow_gc;
+        // slice runs GC.
+        let mut run_gc = true;
         loop {
             let slice_removed: Arc<std::sync::Mutex<Option<usize>>> = Arc::default();
             let capture = Arc::clone(&slice_removed);
@@ -622,20 +588,12 @@ impl DaemonState {
             );
         }
 
-        self.heartbeat()
-            .bump(super::heartbeat::TaskName::Maintenance);
         let maintenance = maintain(lifecycle.maintenance_id);
         tokio::pin!(maintenance);
-        let mut bump_interval = tokio::time::interval(Duration::from_secs(60));
-        let (result, shutdown_requested) = loop {
-            tokio::select! {
-                biased;
-                result = &mut maintenance => break (result, false),
-                _ = shutdown.cancelled() => break (maintenance.await, true),
-                _ = bump_interval.tick() => {
-                    self.heartbeat().bump(super::heartbeat::TaskName::Maintenance);
-                }
-            }
+        let (result, shutdown_requested) = tokio::select! {
+            biased;
+            result = &mut maintenance => (result, false),
+            _ = shutdown.cancelled() => (maintenance.await, true),
         };
         if shutdown_requested {
             lifecycle.shutdown(run_gc, gc_stats);
@@ -659,7 +617,7 @@ impl DaemonState {
             _ = shutdown.cancelled() => return None,
             permit = self.write_lane().acquire_owned() => permit.ok()?,
         };
-        self.set_maintenance_in_lane(true);
+        self.set_maintenance_in_lane(Some(Instant::now()));
         Some(MaintenanceLane {
             state: self.clone(),
             _permit: permit,
@@ -688,18 +646,10 @@ impl DaemonState {
         // The scan runs before the write lane is acquired, so a shutdown
         // here must not force the daemon to wait out a full machine-wide
         // table scan before it can observe cancellation.
-        let scan = store.distinct_roots();
-        tokio::pin!(scan);
-        let mut bump_interval = tokio::time::interval(Duration::from_secs(60));
-        let known = loop {
-            tokio::select! {
-                biased;
-                result = &mut scan => break result?,
-                _ = shutdown.cancelled() => return Ok(Vec::new()),
-                _ = bump_interval.tick() => {
-                    self.heartbeat().bump(super::heartbeat::TaskName::Maintenance);
-                }
-            }
+        let known = tokio::select! {
+            biased;
+            result = store.distinct_roots() => result?,
+            _ = shutdown.cancelled() => return Ok(Vec::new()),
         };
         // Blocking `stat` calls -- run off the async runtime worker so a
         // hung stat on a stale/degraded mount can't stall it (the spec
@@ -749,19 +699,12 @@ impl DaemonState {
                     );
                 }
             };
-            let removed = match self.bump_while(store.delete_root(&reconfirmed)).await {
+            let removed = match store.delete_root(&reconfirmed).await {
                 Ok(removed) => removed,
                 Err(e) => return (stats, Err(e)),
             };
             stats.roots_collected += 1;
             stats.rows_removed += removed;
-            // Unconditional per-root bump, redundant with `bump_while`'s own
-            // bump (which fires on its interval's first tick regardless of
-            // how fast the delete resolves): a doubly-safe guard against any
-            // future change to `bump_while`'s polling order, at the cost of
-            // one relaxed atomic increment.
-            self.heartbeat()
-                .bump(super::heartbeat::TaskName::Maintenance);
             tracing::info!(
                 target: "hallouminate::lance",
                 gc_event = "root_collected",
@@ -785,10 +728,8 @@ impl DaemonState {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        let removed = self.bump_while(store.delete_orphan_content()).await?;
+        let removed = store.delete_orphan_content().await?;
         stats.content_rows_removed += removed;
-        self.heartbeat()
-            .bump(super::heartbeat::TaskName::Maintenance);
         tracing::info!(
             target: "hallouminate::lance",
             gc_event = "orphan_content_collected",
@@ -1239,11 +1180,6 @@ pub(super) mod tests {
             Arc::new(TestProbe::new(false)),
         ));
         let started = tokio::time::Instant::now();
-        let epoch = || {
-            state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::Maintenance)
-        };
         while !capture.maintenance_started() && started.elapsed() < interval {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1252,13 +1188,11 @@ pub(super) mod tests {
             "a due prune must start maintenance before the interval ends"
         );
 
-        // Ten beats outlast the pass itself and cover several sleep chunks,
-        // each of which re-reads the still-due debt.
-        let after_start = epoch();
-        while epoch() < after_start + 10 && started.elapsed() < interval {
+        // Outlasts the pass itself and covers many sleep chunks, each of
+        // which re-reads the still-due debt.
+        for _ in 0..1200 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        assert!(epoch() >= after_start + 10, "the loop must keep beating");
         assert_eq!(
             capture.maintenance_started_count(),
             1,
@@ -1312,7 +1246,7 @@ pub(super) mod tests {
         let calls: Arc<Mutex<Vec<Option<usize>>>> = Arc::default();
         let record = Arc::clone(&calls);
         let tick = state
-            .run_maintenance_pass_with(Pace::Full, true, move |_, max_fragments| {
+            .run_maintenance_pass_with(Pace::Full, move |_, max_fragments| {
                 record.lock().expect("calls lock").push(max_fragments);
                 async move { Ok(stats(Some(1000))) }
             })
@@ -1337,7 +1271,6 @@ pub(super) mod tests {
                     slice_budget: 8,
                     sleep: Duration::from_millis(500),
                 },
-                true,
                 move |_, max_fragments| {
                     record.lock().expect("calls lock").push(max_fragments);
                     let removed = feed.lock().expect("script lock").remove(0);
@@ -1375,7 +1308,6 @@ pub(super) mod tests {
                     slice_budget: 8,
                     sleep: Duration::from_millis(500),
                 },
-                true,
                 move |_, _max_fragments| {
                     let removed = feed.lock().expect("script lock").remove(0);
                     async move { Ok(stats(removed)) }
@@ -1406,7 +1338,6 @@ pub(super) mod tests {
                     slice_budget: 8,
                     sleep: Duration::from_millis(500),
                 },
-                true,
                 move |_, max_fragments| {
                     record.lock().expect("calls lock").push(max_fragments);
                     async move { Err(HallouminateError::Config("slice failed".to_owned())) }
@@ -1430,7 +1361,6 @@ pub(super) mod tests {
                     slice_budget: 8,
                     sleep: Duration::from_millis(500),
                 },
-                true,
                 move |_, max_fragments| {
                     record.lock().expect("calls lock").push(max_fragments);
                     async move { Ok(stats(None)) }
@@ -1440,91 +1370,6 @@ pub(super) mod tests {
         // Unmeasurable progress must not slice forever.
         assert_eq!(tick, MaintenanceTick::Continue);
         assert_eq!(calls.lock().expect("calls lock").len(), 1);
-    }
-
-    /// A self-armed watchdog polls at stall/4; a naive single sleep for the
-    /// whole jittered interval would starve it of any bump for up to the
-    /// full interval. The interval sleep must be chunked so the epoch
-    /// advances at least every 60s even mid-sleep.
-    #[tokio::test(start_paused = true)]
-    async fn maintenance_epoch_advances_at_least_every_60s_during_a_long_interval_sleep() {
-        // Shared OBSERVED slot: an ambient Hard recorded by a concurrent
-        // test would interrupt the interval sleep this test asserts on.
-        let _coord = debt::OBSERVED_HARD_COORD.read().await;
-        let (state, _ground) = test_state(|cfg| cfg.daemon.defer_bound_secs = 0).await;
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(maintenance_loop(
-            state.clone(),
-            cancel.clone(),
-            Duration::from_secs(3600),
-            Arc::new(TestProbe::new(false)),
-        ));
-        tokio::task::yield_now().await;
-
-        let mut previous = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::Maintenance);
-        // Advance in 60s steps through most of the hour-long interval sleep;
-        // the epoch must move on every step, never stalling for a full 60s.
-        for _ in 0..50 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-            let current = state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::Maintenance);
-            assert!(
-                current > previous,
-                "Maintenance epoch must advance at least every 60s during the interval sleep"
-            );
-            previous = current;
-        }
-
-        cancel.cancel();
-        task.await.expect("maintenance_loop task");
-    }
-
-    /// HIGH-3 (mid-pass gap): `maintain` itself can run past
-    /// `watchdog_stall_secs` (e.g. a slow compaction). The tick must keep
-    /// bumping the epoch while `maintain` is in flight, not just around it.
-    #[tokio::test(start_paused = true)]
-    async fn maintenance_epoch_advances_at_least_every_60s_during_a_long_pass() {
-        let (state, _ground) = test_state(|_| {}).await;
-        let task = tokio::spawn({
-            let state = state.clone();
-            async move {
-                // This test's subject is `maintain`'s own long-running
-                // heartbeat behaviour, not GC -- GC is disabled here so the
-                // test isn't racing GC's `spawn_blocking` round-trip (a real
-                // OS thread, not driven by this test's paused virtual clock)
-                // against a fixed synchronization point.
-                state
-                    .run_maintenance_tick_with(false, |_id| async {
-                        tokio::time::sleep(Duration::from_secs(600)).await;
-                        Ok(stats(Some(0)))
-                    })
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-
-        let mut previous = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::Maintenance);
-        for _ in 0..9 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-            let current = state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::Maintenance);
-            assert!(
-                current > previous,
-                "Maintenance epoch must advance at least every 60s during a long pass"
-            );
-            previous = current;
-        }
-
-        let tick = task.await.expect("maintenance tick task");
-        assert_eq!(tick, MaintenanceTick::Continue);
     }
 
     /// RAII guard for `debt::set_test_level`: resets to `None` on drop so
@@ -1547,7 +1392,7 @@ pub(super) mod tests {
     }
 
     /// HIGH-2 (mid-sleep gap): a Hard debt onset during the interval sleep
-    /// must wake `sleep_with_heartbeat` within one 60s chunk instead of
+    /// must wake `interval_sleep` within one 60s chunk instead of
     /// waiting out the full jittered interval.
     #[tokio::test(start_paused = true)]
     async fn hard_debt_onset_during_interval_sleep_forces_pass_within_one_chunk() {
@@ -1794,41 +1639,6 @@ pub(super) mod tests {
         );
     }
 
-    /// Correctness: GC must not fire on the watcher's churn-triggered
-    /// `ForceMaintenance` path (`allow_gc = false`) -- only the scheduled
-    /// tick collects retired roots, since churn events cluster exactly
-    /// when a root is most likely to be transiently absent.
-    #[tokio::test]
-    async fn run_maintenance_tick_with_gc_disabled_does_not_collect() {
-        let (state, _ground) = test_state(|_| {}).await;
-        let gone = tempfile::tempdir().expect("gone root");
-        let key_gone = hallouminate_domain::common::CorpusKey::from_configured_root(
-            "repo:gone:corpus",
-            gone.path().to_str().expect("utf8"),
-        );
-        state
-            .store()
-            .apply_batch(vec![prepared_file(&key_gone, "/tmp/gone.md")])
-            .await
-            .expect("seed retired root");
-        let gone_path = gone.path().to_path_buf();
-        drop(gone);
-        assert!(!gone_path.exists());
-
-        let tick = state.run_maintenance_tick(false).await;
-        assert_eq!(tick, MaintenanceTick::Continue);
-
-        let stats_gone = state
-            .store()
-            .corpus_chunk_stats(&key_gone)
-            .await
-            .expect("stats gone");
-        assert_eq!(
-            stats_gone.total_chunks, 1,
-            "GC must not run when allow_gc = false, even though the root is retired"
-        );
-    }
-
     /// Acceptance: "the maintenance pass collects retired roots and reports
     /// `roots_collected` and `rows_removed`."
     #[tokio::test]
@@ -1862,46 +1672,6 @@ pub(super) mod tests {
             .expect("success event");
         assert_eq!(success.numbers.get("roots_collected"), Some(&1));
         assert_eq!(success.numbers.get("rows_removed"), Some(&1));
-    }
-
-    /// Gap: `run_gc` must bump the maintenance heartbeat while retiring
-    /// multiple roots, not just once around the whole call.
-    #[tokio::test]
-    async fn run_gc_bumps_heartbeat_for_each_retired_root() {
-        let (state, _ground) = test_state(|_| {}).await;
-        let mut gone_paths = Vec::new();
-        for i in 0..3 {
-            let gone = tempfile::tempdir().expect("gone root");
-            let key = hallouminate_domain::common::CorpusKey::from_configured_root(
-                format!("repo:gone{i}:corpus"),
-                gone.path().to_str().expect("utf8"),
-            );
-            state
-                .store()
-                .apply_batch(vec![prepared_file(&key, &format!("/tmp/gone{i}.md"))])
-                .await
-                .expect("seed retired root");
-            gone_paths.push(gone.path().to_path_buf());
-            drop(gone);
-        }
-        for path in &gone_paths {
-            assert!(!path.exists());
-        }
-
-        let before = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::Maintenance);
-        let (result, gc_result) = state.run_gc(1).await;
-        gc_result.expect("run_gc");
-        let after = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::Maintenance);
-
-        assert_eq!(result.roots_collected, 3);
-        assert!(
-            after >= before + 3,
-            "heartbeat must bump at least once per retired root: before={before}, after={after}"
-        );
     }
 
     /// A failed retired-root delete must not skip orphan-content GC, and the

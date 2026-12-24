@@ -21,7 +21,7 @@
 //! global write-lane that `handle_index` / `handle_add_markdown` take, so a
 //! watch-triggered reindex never races the daemon's own writes. Catch-up goes
 //! through the debt gate; the pump uses `backpressure::acquire_or_defer`,
-//! because one task that waits for maintenance would stop its own heartbeat.
+//! because its one task must keep reconciling the roots while debt is Hard.
 
 mod native;
 pub(crate) mod registry;
@@ -46,10 +46,8 @@ use hallouminate_domain::common::{
 };
 use hallouminate_domain::corpus::ensure_corpus_allows_relative;
 
-use super::churn::{ChurnTracker, ReindexEffect};
 use super::directory_identity::{DirectoryIdentity, directory_metadata};
 use super::dispatch::{ChangedFile, index_changed_files, index_single_file_with_content};
-use super::ladder::LadderOutcome;
 use super::state::{DaemonState, IdleClock, WorkClass, corpus_lock_keys, path_lock_keys};
 use registry::{DetachedRootObservation, RegistrationId};
 use tokio_util::task::TaskTracker;
@@ -1460,7 +1458,6 @@ fn build_debouncer(
     state: &DaemonState,
     wake: std::sync::Arc<tokio::sync::Notify>,
     pending: std::sync::Arc<std::sync::Mutex<PendingPaths>>,
-    quiet: bool,
 ) -> Option<NativeDebouncer> {
     let debounce = Duration::from_millis(cfg.watch.debounce_ms);
     // unbounded channel: a write burst that outpaces the serial async
@@ -1506,13 +1503,11 @@ fn build_debouncer(
     ) {
         Ok(d) => Some(d),
         Err(e) => {
-            if !quiet {
-                tracing::warn!(
-                    target: "hallouminate::daemon",
-                    error = %e,
-                    "watcher: failed to create debouncer; reconciliation continues in degraded mode",
-                );
-            }
+            tracing::warn!(
+                target: "hallouminate::daemon",
+                error = %e,
+                "watcher: failed to create debouncer; reconciliation continues in degraded mode",
+            );
             None
         }
     }
@@ -1535,21 +1530,17 @@ fn report_watch_errors(registry: &registry::WatchRegistry, errors: &[notify::Err
     registry.expire_all_walks();
 }
 
-/// Timing and churn-classification knobs for `run_pump`, bundled so the
-/// pump loop stays under clippy's argument-count limit.
+/// Timing knobs for `run_pump`.
 struct PumpConfig {
     reconcile_interval: Duration,
     failure_reminder: Duration,
-    churn_warn_at: u32,
-    churn_act_at: u32,
 }
 /// Runs the watcher pump loop: reconciles `pump` against the registry on
 /// every registry-changed signal and on each reconcile tick, reloads
 /// repo-layer config on tick, and drains `pending` into
-/// `process_change_batch` after each iteration. While maintenance blocks
-/// writes (`Hard` debt, or a pass that holds the write lane), changed paths
-/// stay in `pending` and one timer retries them all; the pump itself never
-/// waits for maintenance. Runs until `state`'s shutdown token is cancelled.
+/// `process_change_batch` after each iteration. While `Hard` debt blocks
+/// writes, changed paths stay in `pending` and one timer retries them all.
+/// Runs until `state`'s shutdown token is cancelled.
 async fn run_pump(
     state: DaemonState,
     mut pump: PumpState,
@@ -1563,7 +1554,6 @@ async fn run_pump(
 
     let mut failures = FailureCoalescer::new(config.failure_reminder, MAX_FAILURE_SIGNATURES);
     let mut reload_failures = ReloadFailureMemo::new();
-    let mut churn = ChurnTracker::new(config.churn_warn_at, config.churn_act_at);
     let mut reconcile_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + config.reconcile_interval,
         config.reconcile_interval,
@@ -1587,9 +1577,6 @@ async fn run_pump(
             () = state.watch_registry().changed().notified() => {
                 pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
                 last_reconciled = state.watch_registry().generation();
-                state
-                    .heartbeat()
-                    .bump(super::heartbeat::TaskName::WatcherPump);
                 continue;
             }
             _ = reconcile_tick.tick() => {
@@ -1601,35 +1588,20 @@ async fn run_pump(
                 queue_rescans(state.watch_registry(), &rescan);
                 run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
                 last_reconciled = state.watch_registry().generation();
-                state
-                    .heartbeat()
-                    .bump(super::heartbeat::TaskName::WatcherPump);
                 continue;
             }
             // `notify_one()` carries a permit, so this is cancel-safe:
             // a wake that lands while this arm isn't being polled is
             // still observed the next time this select! runs it. Disabled
-            // while paths wait out maintenance, so an event storm cannot
-            // turn into a probe storm.
+            // while paths wait out Hard debt, so an event storm cannot turn
+            // into a probe storm.
             () = wake.notified(), if retry_at.is_none() => {}
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
                 if retry_at.is_some() =>
             {
                 retry_at = None;
             }
-            // Quiet-pump heartbeat: bumps the watchdog on a fixed
-            // cadence even when no wake ever arrives, bounding how
-            // stale the process looks to external liveness checks.
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                state
-                    .heartbeat()
-                    .bump(super::heartbeat::TaskName::WatcherPump);
-                continue;
-            }
         }
-        state
-            .heartbeat()
-            .bump(super::heartbeat::TaskName::WatcherPump);
         // Correctness backstop (see the `Notify` arm above): reconciling
         // here on every `reconcile_tick` bounds how stale a missed
         // registry-changed signal can get to
@@ -1653,30 +1625,22 @@ async fn run_pump(
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }
-        // `pending.rescan` stays: only the reconcile tick takes it.
-        let (paths, moved) = {
-            let mut pending = pending.lock().expect("watch pending-paths mutex");
-            (
-                pending.paths.drain().collect::<Vec<_>>(),
-                std::mem::take(&mut pending.moved),
-            )
-        };
-        let paths = if paths.is_empty() {
-            paths
-        } else {
-            triage::paths_to_reindex(&state, &pump.roots, paths, moved).await
-        };
-        if !paths.is_empty() {
-            let deferred =
-                process_change_batch(&state, &pump.roots, paths, &mut failures, &mut churn).await;
-            if !deferred.is_empty() {
-                let mut pending = pending.lock().expect("watch pending-paths mutex");
-                for path in deferred {
-                    pending.insert_bounded(path);
-                }
-                retry_at = Some(tokio::time::Instant::now() + retry_interval);
-            }
+        let (paths, moved) = pending
+            .lock()
+            .expect("watch pending-paths mutex")
+            .start_batch();
+        if paths.is_empty() {
+            continue;
         }
+        let paths = triage::paths_to_reindex(&state, &pump.roots, paths, moved).await;
+        let deferred = process_change_batch(&state, &pump.roots, paths, &mut failures).await;
+        if !deferred.is_empty() {
+            retry_at = Some(tokio::time::Instant::now() + retry_interval);
+        }
+        pending
+            .lock()
+            .expect("watch pending-paths mutex")
+            .finish_batch(deferred);
     }
 }
 
@@ -1688,20 +1652,7 @@ async fn run_pump(
 /// enumeration fails; then no pump exists and no degraded reconciliation
 /// runs. A native backend failure still returns a handle, in degraded mode.
 pub(crate) fn spawn_corpus_watcher(state: &DaemonState) -> Option<WatcherHandle> {
-    spawn_corpus_watcher_inner(state, false)
-}
-
-/// Same as [`spawn_corpus_watcher`], but suppresses the "failed to create
-/// debouncer" warning. For the boot-time capability probe in `server.rs`,
-/// whose handle is aborted immediately and never reconciles in degraded
-/// mode, so the warning would otherwise fire twice per boot for one
-/// degraded condition.
-pub(crate) fn spawn_corpus_watcher_probe(state: &DaemonState) -> Option<WatcherHandle> {
-    spawn_corpus_watcher_inner(state, true)
-}
-
-fn spawn_corpus_watcher_inner(state: &DaemonState, quiet: bool) -> Option<WatcherHandle> {
-    spawn_corpus_watcher_with(state, quiet, build_debouncer)
+    spawn_corpus_watcher_with(state, build_debouncer)
 }
 
 /// Seam for tests: swaps in a `debouncer_factory` other than [`build_debouncer`]
@@ -1709,13 +1660,11 @@ fn spawn_corpus_watcher_inner(state: &DaemonState, quiet: bool) -> Option<Watche
 /// without depending on the host's real notify backend.
 fn spawn_corpus_watcher_with(
     state: &DaemonState,
-    quiet: bool,
     debouncer_factory: impl FnOnce(
         &hallouminate_config::Config,
         &DaemonState,
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<std::sync::Mutex<PendingPaths>>,
-        bool,
     ) -> Option<NativeDebouncer>,
 ) -> Option<WatcherHandle> {
     let cfg = state.baseline();
@@ -1743,10 +1692,11 @@ fn spawn_corpus_watcher_with(
             .seed_baseline(corpus.clone(), baseline_cfg.clone(), corpus_roots);
     }
 
-    let pending: std::sync::Arc<std::sync::Mutex<PendingPaths>> =
-        std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
+    // A restarted pump takes over the paths that the old one left.
+    let pending = std::sync::Arc::clone(state.watch_queue());
     let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-    let debouncer = debouncer_factory(cfg, state, wake.clone(), pending.clone(), quiet);
+    wake.notify_one();
+    let debouncer = debouncer_factory(cfg, state, wake.clone(), pending.clone());
     let tracker = TaskTracker::new();
 
     // Reconciled once here (installing the baseline watches just seeded
@@ -1770,8 +1720,6 @@ fn spawn_corpus_watcher_with(
     let pump_config = PumpConfig {
         reconcile_interval: Duration::from_secs(cfg.watch.effective_reconcile_interval_secs()),
         failure_reminder,
-        churn_warn_at: cfg.daemon.churn_warn_at,
-        churn_act_at: cfg.daemon.churn_act_at,
     };
     let state = state.clone();
     let tracker_for_task = tracker.clone();
@@ -1792,12 +1740,19 @@ fn spawn_corpus_watcher_with(
 /// before `record_pending` asks for a rescan of the changed directory instead.
 const MAX_PENDING_PATHS: usize = 4096;
 
+/// Changed paths that wait for the pump. Each path is in it once: a newer
+/// change of a file replaces the older one, because the pump reads the file
+/// only when it indexes it.
 #[derive(Default)]
-struct PendingPaths {
+pub(crate) struct PendingPaths {
     paths: std::collections::HashSet<PathBuf>,
     /// The members of `paths` whose event can move a whole directory.
     moved: std::collections::HashSet<PathBuf>,
     rescan: RescanRequest,
+    /// Paths that the pump took and has not finished.
+    in_batch: std::collections::HashSet<PathBuf>,
+    /// When the first waiting path came in. `None` while no path waits.
+    since: Option<Instant>,
 }
 
 impl PendingPaths {
@@ -1806,11 +1761,42 @@ impl PendingPaths {
     /// at the cost of one extra walk each.
     fn insert_bounded(&mut self, path: PathBuf) {
         if self.paths.len() < MAX_PENDING_PATHS || self.paths.contains(&path) {
+            self.since.get_or_insert_with(Instant::now);
             self.paths.insert(path);
         } else {
             self.rescan
                 .add(path.parent().unwrap_or(&path).to_path_buf());
         }
+    }
+
+    /// Takes every path, and the ones that can be moved directories. `rescan`
+    /// stays: only the reconcile tick takes it.
+    fn start_batch(&mut self) -> (Vec<PathBuf>, HashSet<PathBuf>) {
+        self.in_batch = std::mem::take(&mut self.paths);
+        if self.in_batch.is_empty() {
+            self.since = None;
+        }
+        let paths = self.in_batch.iter().cloned().collect();
+        (paths, std::mem::take(&mut self.moved))
+    }
+
+    /// Ends the batch and takes back the paths that it could not commit.
+    fn finish_batch(&mut self, deferred: Vec<PathBuf>) {
+        self.in_batch.clear();
+        for path in deferred {
+            self.insert_bounded(path);
+        }
+        if self.paths.is_empty() {
+            self.since = None;
+        }
+    }
+
+    /// Number of unfinished paths, and the time since there was none.
+    pub(crate) fn waiting(&self) -> (usize, Option<Duration>) {
+        (
+            self.paths.union(&self.in_batch).count(),
+            self.since.map(|since| since.elapsed()),
+        )
     }
 }
 
@@ -2055,8 +2041,8 @@ fn resolve_registration_config(
 const MAX_COMMIT_FILES: usize = hallouminate_domain::indexer::DEFAULT_BATCH_SIZE;
 
 /// Most file bytes that one watcher commit holds, unless a single file is
-/// larger. A group holds the write lane while it embeds and beats the pump
-/// heartbeat only when it ends, so this keeps large files in small groups.
+/// larger. A group holds the write lane while it embeds, so this bounds how
+/// long other writes wait.
 const MAX_COMMIT_BYTES: u64 = 512 * 1024;
 
 /// What one group of changed paths needs from the pump afterwards.
@@ -2101,8 +2087,6 @@ impl PendingChange<'_> {
 /// Files of one corpus share a commit, because each commit adds index
 /// versions that maintenance must delete later.
 ///
-/// Beats the pump heartbeat after each finished group, so a long batch that
-/// makes progress stays alive and a stuck group still trips the watchdog.
 /// Stops at the first group that maintenance refuses and returns it with the
 /// rest of the batch: the gate is daemon-wide, so the others would wait too.
 async fn process_change_batch(
@@ -2110,7 +2094,6 @@ async fn process_change_batch(
     roots: &[WatchRoot],
     mut paths: Vec<PathBuf>,
     failures: &mut FailureCoalescer,
-    churn: &mut ChurnTracker,
 ) -> Vec<PathBuf> {
     let _conn = state.enter_connection(WorkClass::Internal);
     let mut idle_clock = IdleClock::Keep;
@@ -2124,7 +2107,7 @@ async fn process_change_batch(
         if group.is_empty() {
             break;
         }
-        match commit_group(state, &group, failures, churn).await {
+        match commit_group(state, &group, failures).await {
             GroupOutcome::Handled(IdleClock::Restart) => idle_clock = IdleClock::Restart,
             GroupOutcome::Handled(IdleClock::Keep) => {}
             GroupOutcome::Deferred => {
@@ -2135,16 +2118,9 @@ async fn process_change_batch(
                 break;
             }
         }
-        beat_pump(state);
     }
     state.touch_activity(WorkClass::Internal, idle_clock);
     deferred
-}
-
-fn beat_pump(state: &DaemonState) {
-    state
-        .heartbeat()
-        .bump(super::heartbeat::TaskName::WatcherPump);
 }
 
 /// Takes events until the next change cannot join the group, and leaves that
@@ -2165,7 +2141,6 @@ async fn next_commit_group<'r>(
                     return group;
                 };
                 let Some(change) = pending_change(state, roots, event).await else {
-                    beat_pump(state);
                     continue;
                 };
                 change
@@ -2254,7 +2229,6 @@ async fn commit_group(
     state: &DaemonState,
     group: &[PendingChange<'_>],
     failures: &mut FailureCoalescer,
-    churn: &mut ChurnTracker,
 ) -> GroupOutcome {
     let Some(PendingChange {
         store,
@@ -2316,7 +2290,7 @@ async fn commit_group(
     match index_changed_files(store, &registry, corpus, &files).await {
         Ok(stats) => {
             embeddings_inserted = stats.embeddings_inserted;
-            record_reindexed(state, churn, corpus, &files, stats.files_upserted);
+            record_reindexed(state, corpus, &files, stats.files_upserted);
         }
         Err(e) if files.len() == 1 => {
             report_path_failure(
@@ -2344,7 +2318,6 @@ async fn commit_group(
                         embeddings_inserted += stats.embeddings_inserted;
                         record_reindexed(
                             state,
-                            churn,
                             corpus,
                             std::slice::from_ref(file),
                             stats.files_upserted,
@@ -2360,7 +2333,6 @@ async fn commit_group(
                         retry_with_walk(state, &change.ids, &change.path);
                     }
                 }
-                beat_pump(state);
             }
         }
     }
@@ -2437,31 +2409,17 @@ async fn prune_deleted_path(change: &PendingChange<'_>) -> hallouminate_domain::
     Ok(())
 }
 
-/// Counts one successful commit in the watcher counters and the churn ladder.
-/// One upsert anywhere in the commit ends the ladder's no-op streak.
+/// Counts one successful commit in the watcher counters.
 fn record_reindexed(
     state: &DaemonState,
-    churn: &mut ChurnTracker,
     corpus: &CorpusConfig,
     files: &[ChangedFile],
     upserted: usize,
 ) {
-    let effect = if upserted == 0 {
-        ReindexEffect::NoOp
-    } else {
-        ReindexEffect::Upserted
-    };
-    for (position, file) in files.iter().enumerate() {
-        state.record_watcher_reindex(position >= upserted);
-        if let LadderOutcome::Action(action) = churn.record_reindex(effect, &file.path) {
-            state.record_ladder_trip(action);
-            // ForceMaintenance reconciles index state without killing the watcher.
-            let s = state.clone();
-            tokio::spawn(async move {
-                // GC only runs on the scheduled tick, not the churn-triggered path -- see orphaned-root-gc age review.
-                let _ = s.run_maintenance_tick(false).await;
-            });
-        }
+    if let Some(file) = files.first() {
+        state.record_watcher_reindexes(files.len() as u64, upserted as u64, &file.path);
+    }
+    for file in files {
         tracing::debug!(
             target: "hallouminate::daemon",
             corpus = %corpus.name,
@@ -2705,22 +2663,14 @@ mod tests {
         FailureCoalescer::new(Duration::ZERO, MAX_FAILURE_SIGNATURES)
     }
 
-    /// High thresholds so tests using this helper never cross warn/act by
-    /// accident; use `ChurnTracker::new` directly to test escalation itself.
-    fn disabled_churn() -> ChurnTracker {
-        ChurnTracker::new(u32::MAX, u32::MAX)
-    }
-
     /// Runs one drain that holds a single changed path.
     async fn handle_changed_path(
         state: &DaemonState,
         roots: &[WatchRoot],
         path: &Path,
         failures: &mut FailureCoalescer,
-        churn: &mut ChurnTracker,
     ) {
-        let deferred =
-            process_change_batch(state, roots, vec![path.to_path_buf()], failures, churn).await;
+        let deferred = process_change_batch(state, roots, vec![path.to_path_buf()], failures).await;
         assert_eq!(deferred, Vec::<PathBuf>::new(), "no debt gate is closed");
     }
 
@@ -3156,7 +3106,7 @@ mod tests {
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let debouncer =
-            build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false).expect("debouncer");
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("debouncer");
         let tracker = TaskTracker::new();
         let mut pump = PumpState {
             debouncer: Some(debouncer),
@@ -3192,8 +3142,6 @@ mod tests {
             PumpConfig {
                 reconcile_interval: Duration::from_secs(1),
                 failure_reminder: Duration::from_secs(60),
-                churn_warn_at: 100,
-                churn_act_at: 200,
             },
             state.watch_registry().generation(),
         ));
@@ -3231,17 +3179,10 @@ mod tests {
                 }
                 found.expect("extra registration")
             };
-            let heartbeat_before = state
-                .heartbeat()
-                .epoch(crate::heartbeat::TaskName::WatcherPump);
             let mut extra_processed = false;
             wait_for(|| {
                 let ready = state.watch_registry().catch_up_state(&extra_id)
-                    == Some(registry::CatchUpState::Done)
-                    && state
-                        .heartbeat()
-                        .epoch(crate::heartbeat::TaskName::WatcherPump)
-                        > heartbeat_before;
+                    == Some(registry::CatchUpState::Done);
                 extra_processed |= ready;
                 ready
             })
@@ -3254,13 +3195,6 @@ mod tests {
                 extra_processed,
                 "extra registration catch-up was not processed"
             );
-            assert!(
-                state
-                    .heartbeat()
-                    .epoch(crate::heartbeat::TaskName::WatcherPump)
-                    > heartbeat_before,
-                "extra registration did not advance watcher heartbeat"
-            );
             assert_eq!(
                 hook.lock().expect("hook mutex").attempts.get(&extra),
                 Some(&1)
@@ -3270,9 +3204,6 @@ mod tests {
         let selected_extra_id = selected_extra_id.expect("selected extra registration");
 
         pending.lock().expect("pending mutex").rescan = RescanRequest::Everything;
-        let heartbeat_before_overflow = state
-            .heartbeat()
-            .epoch(crate::heartbeat::TaskName::WatcherPump);
         wake.notify_one();
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -3289,11 +3220,7 @@ mod tests {
                 pending.lock().expect("pending mutex").rescan == RescanRequest::Nothing;
             let catch_up_done = state.watch_registry().catch_up_state(&selected_extra_id)
                 == Some(registry::CatchUpState::Done);
-            let heartbeat_advanced = state
-                .heartbeat()
-                .epoch(crate::heartbeat::TaskName::WatcherPump)
-                > heartbeat_before_overflow;
-            let ready = pending_consumed && catch_up_done && heartbeat_advanced;
+            let ready = pending_consumed && catch_up_done;
             overflow_processed |= ready;
             ready
         })
@@ -3305,13 +3232,6 @@ mod tests {
         assert!(
             overflow_processed,
             "overflow reconciliation was not processed"
-        );
-        assert!(
-            state
-                .heartbeat()
-                .epoch(crate::heartbeat::TaskName::WatcherPump)
-                > heartbeat_before_overflow,
-            "overflow did not advance watcher heartbeat"
         );
         assert_eq!(
             state.watch_registry().catch_up_state(&selected_extra_id),
@@ -3338,9 +3258,6 @@ mod tests {
 
         let recovered_extra = tmp.path().join("recovered-extra");
         std::fs::create_dir(&recovered_extra).expect("create recovered root");
-        let heartbeat_before_recovery = state
-            .heartbeat()
-            .epoch(crate::heartbeat::TaskName::WatcherPump);
         register_runtime_corpora(
             &state,
             None,
@@ -3365,11 +3282,7 @@ mod tests {
         let mut recovery_processed = false;
         wait_for(|| {
             let ready = state.watch_registry().catch_up_state(&recovered_id)
-                == Some(registry::CatchUpState::Done)
-                && state
-                    .heartbeat()
-                    .epoch(crate::heartbeat::TaskName::WatcherPump)
-                    > heartbeat_before_recovery;
+                == Some(registry::CatchUpState::Done);
             recovery_processed |= ready;
             ready
         })
@@ -3381,13 +3294,6 @@ mod tests {
         assert!(
             recovery_processed,
             "post-recovery registry change was not processed"
-        );
-        assert!(
-            state
-                .heartbeat()
-                .epoch(crate::heartbeat::TaskName::WatcherPump)
-                > heartbeat_before_recovery,
-            "post-recovery registry change did not advance watcher heartbeat"
         );
         assert_eq!(
             state.watch_registry().observation(&recovered_original_id),
@@ -3461,7 +3367,7 @@ mod tests {
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut debouncer =
-            build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false).expect("debouncer");
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("debouncer");
         debouncer
             .watch(&removed_root, RecursiveMode::Recursive)
             .expect("install removed root natively");
@@ -3525,7 +3431,7 @@ mod tests {
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let debouncer =
-            build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false).expect("debouncer");
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("debouncer");
         let hook = std::sync::Arc::new(std::sync::Mutex::new(NativeWatchHook {
             attempts: HashMap::new(),
             failures: HashSet::new(),
@@ -3595,7 +3501,7 @@ mod tests {
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let debouncer =
-            build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false).expect("debouncer");
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("debouncer");
         let hook = std::sync::Arc::new(std::sync::Mutex::new(NativeWatchHook {
             attempts: HashMap::new(),
             failures: HashSet::from([root_b.clone()]),
@@ -3678,7 +3584,7 @@ mod tests {
     ) -> (PumpState, SharedHook) {
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(cfg, state, wake, pending, false).expect("debouncer");
+        let debouncer = build_debouncer(cfg, state, wake, pending).expect("debouncer");
         let hook = std::sync::Arc::new(std::sync::Mutex::new(NativeWatchHook {
             attempts: HashMap::new(),
             failures: HashSet::new(),
@@ -4072,9 +3978,8 @@ mod tests {
         assert_eq!(corpus_key.canonical_root, event_path);
         let roots = vec![owner];
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        handle_changed_path(&state, &roots, &event_path, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &event_path, &mut failures).await;
         let file_ref = event_path.to_str().expect("UTF-8 file root");
         let indexed = state
             .store()
@@ -4085,7 +3990,7 @@ mod tests {
         assert_eq!(indexed.corpus_key, corpus_key);
 
         std::fs::remove_file(&event_path).expect("remove file root");
-        handle_changed_path(&state, &roots, &event_path, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &event_path, &mut failures).await;
         assert!(
             state
                 .store()
@@ -4127,14 +4032,13 @@ mod tests {
         let file_key = file_corpus.primary_corpus_key().expect("file corpus key");
         let roots = vec![directory_owner, file_owner];
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
         assert_eq!(
             name_of(owning_corpus(&roots, &event_path)).as_deref(),
             Some("file"),
             "the deepest configured root must win even when its watcher uses the parent directory",
         );
-        handle_changed_path(&state, &roots, &event_path, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &event_path, &mut failures).await;
         let file_ref = event_path.to_str().expect("UTF-8 file root");
         let indexed = state
             .store()
@@ -4159,7 +4063,7 @@ mod tests {
             Some("file"),
             "the absent file must still resolve to the deepest configured root for pruning",
         );
-        handle_changed_path(&state, &roots, &event_path, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &event_path, &mut failures).await;
         assert!(
             state
                 .store()
@@ -4200,9 +4104,8 @@ mod tests {
         assert_eq!(corpus_key.canonical_root, owner.canonical_watched);
         let roots = vec![owner];
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        handle_changed_path(&state, &roots, &file, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &file, &mut failures).await;
         let file_ref = file.to_str().expect("UTF-8 file");
         assert!(
             state
@@ -4215,7 +4118,7 @@ mod tests {
         );
 
         std::fs::remove_file(&file).expect("remove note");
-        handle_changed_path(&state, &roots, &file, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &file, &mut failures).await;
         assert!(
             state
                 .store()
@@ -4254,8 +4157,7 @@ mod tests {
         let deleted = corpus_dir.join("gone.md");
 
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(&state, &roots, vec![deleted], &mut failures, &mut churn).await;
+        process_change_batch(&state, &roots, vec![deleted], &mut failures).await;
         assert_eq!(
             state.last_activity_secs(),
             u64::MAX,
@@ -4298,6 +4200,7 @@ mod tests {
     ) -> (
         tokio::task::JoinHandle<()>,
         std::sync::Arc<std::sync::Mutex<PendingPaths>>,
+        std::sync::Arc<tokio::sync::Notify>,
     ) {
         let mut waiting = PendingPaths::default();
         waiting.extend(paths.iter().cloned());
@@ -4309,43 +4212,30 @@ mod tests {
         let task = tokio::spawn(run_pump(
             state.clone(),
             pump,
-            wake,
+            wake.clone(),
             pending.clone(),
             TaskTracker::new(),
             PumpConfig {
                 reconcile_interval: Duration::from_secs(3600),
                 failure_reminder: Duration::ZERO,
-                churn_warn_at: u32::MAX,
-                churn_act_at: u32::MAX,
             },
             state.watch_registry().generation(),
         ));
-        (task, pending)
+        (task, pending, wake)
     }
 
-    fn pump_epoch(state: &DaemonState) -> u64 {
-        state
-            .heartbeat()
-            .epoch(crate::heartbeat::TaskName::WatcherPump)
-    }
+    /// Covers several retries of the pump at its shortest retry interval.
+    const PARKED: Duration = Duration::from_millis(2500);
 
-    /// Thirteen changed files used to cost 13 x `hard_block_wait_secs` (390 s)
-    /// without a heartbeat, which trips the 300 s watchdog.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lasting_hard_debt_parks_changed_paths_and_keeps_the_pump_alive() {
+    async fn lasting_hard_debt_parks_changed_paths() {
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = open_with_lasting_hard_debt(&tmp).await;
         let (root, paths) = seeded_wiki(&tmp, 13);
-        let (task, pending) = spawn_pump_with(&state, root, &paths);
+        let (task, pending, _) = spawn_pump_with(&state, root, &paths);
 
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while pump_epoch(&state) < 3 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the pump must keep completing cycles while debt stays Hard");
+        tokio::time::sleep(PARKED).await;
 
         state.shutdown_token().cancel();
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -4368,14 +4258,8 @@ mod tests {
         let state = open_with_lasting_hard_debt(&tmp).await;
         let (root, paths) = seeded_wiki(&tmp, 3);
         let key = root.corpus.primary_corpus_key().expect("corpus key");
-        let (task, pending) = spawn_pump_with(&state, root, &paths);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while pump_epoch(&state) < 2 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the pump must retry while debt stays Hard");
+        let (task, pending, _) = spawn_pump_with(&state, root, &paths);
+        tokio::time::sleep(PARKED).await;
         assert_eq!(pending.lock().expect("pending mutex").len(), 3);
         state.clear_forced_hard_debt();
         wait_until_indexed(&state, &key, &paths).await;
@@ -4424,7 +4308,7 @@ mod tests {
         let (root, paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 1);
         let key = root.corpus.primary_corpus_key().expect("corpus key");
         let held = state.lock_corpus(std::slice::from_ref(&key)).await;
-        let (task, pending) = spawn_pump_with(&state, root, &paths);
+        let (task, pending, _) = spawn_pump_with(&state, root, &paths);
         wait_for_pending(&pending, true).await;
 
         state.force_hard_debt_for_tests();
@@ -4437,41 +4321,67 @@ mod tests {
         task.await.expect("pump task");
     }
 
-    /// A pass can hold the write lane for longer than the watchdog allows,
-    /// although debt is not `Hard`.
+    /// A maintenance pass can hold the write lane for a long time although
+    /// debt is not `Hard`. The pump waits, and newer changes of a file that is
+    /// already in the queue add nothing to it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_long_maintenance_pass_parks_changed_paths_and_keeps_the_pump_alive() {
+    async fn changes_coalesce_while_a_long_maintenance_pass_blocks_writes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let state = open_with_lasting_hard_debt(&tmp).await;
         state.clear_forced_hard_debt();
         let (root, paths) = seeded_wiki(&tmp, 3);
         let key = root.corpus.primary_corpus_key().expect("corpus key");
-        let held = state.lock_corpus(std::slice::from_ref(&key)).await;
-        let (task, pending) = spawn_pump_with(&state, root, &paths);
-        wait_for_pending(&pending, true).await;
-
-        // The pass starts after the pump admitted the batch, so the first path
-        // meets the held lane and not only the probe before the drain.
         let lane = state
             .acquire_maintenance_lane(state.shutdown_token())
             .await
             .expect("maintenance lane");
-        drop(held);
-        let before = pump_epoch(&state);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while pump_epoch(&state) < before + 3 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the pump must keep completing cycles during the pass");
-        assert_eq!(pending.lock().expect("pending mutex").len(), 3);
+        let (task, pending, wake) = spawn_pump_with(&state, root, &paths);
+        wait_for_pending(&pending, true).await;
 
+        {
+            let mut pending = pending.lock().expect("pending mutex");
+            for _ in 0..100 {
+                pending.insert_bounded(paths[0].clone());
+            }
+            let (waiting, since) = pending.waiting();
+            assert_eq!(waiting, 3, "a file that changes again counts once");
+            assert!(since.is_some());
+        }
+        wake.notify_one();
         drop(lane);
         wait_until_indexed(&state, &key, &paths).await;
+        wait_for_pending(&pending, true).await;
         state.shutdown_token().cancel();
         task.await.expect("pump task");
+    }
+
+    #[test]
+    fn waiting_time_runs_from_the_first_change_until_the_queue_is_empty() {
+        let mut pending = PendingPaths::default();
+        assert_eq!(pending.waiting(), (0, None));
+
+        pending.insert_bounded(PathBuf::from("/w/a.md"));
+        pending.insert_bounded(PathBuf::from("/w/b.md"));
+        let first_change = pending.since.expect("files wait");
+        let (paths, _) = pending.start_batch();
+        assert_eq!(
+            pending.waiting().0,
+            2,
+            "files in the batch are not finished"
+        );
+
+        pending.finish_batch(paths);
+        assert_eq!(pending.waiting().0, 2);
+        assert_eq!(
+            pending.since,
+            Some(first_change),
+            "deferred files still wait"
+        );
+
+        pending.start_batch();
+        pending.finish_batch(Vec::new());
+        assert_eq!(pending.waiting(), (0, None));
     }
 
     #[tokio::test]
@@ -4484,57 +4394,44 @@ mod tests {
         let (root, mut paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 4);
         paths.sort_unstable();
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        let deferred =
-            process_change_batch(&state, &[root], paths.clone(), &mut failures, &mut churn).await;
+        let deferred = process_change_batch(&state, &[root], paths.clone(), &mut failures).await;
 
         assert_eq!(deferred, paths);
-        assert_eq!(
-            pump_epoch(&state),
-            0,
-            "a refused path is not progress and must not beat",
-        );
     }
 
+    /// The daemon lock is free soon after shutdown, so a waiting write must
+    /// not start then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn process_change_batch_beats_once_per_finished_group() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+    async fn shutdown_ends_the_wait_for_a_busy_write_lane() {
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
-        let mut cfg = hallouminate_config::Config::default();
-        cfg.embeddings.enabled = false;
-        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
-        cfg.daemon.idle_exit_secs = 0;
-        let state = DaemonState::open(cfg, None).await.expect("open");
-        let (root, paths) = seeded_wiki(&tmp, MAX_COMMIT_FILES + 1);
-        let key = root.corpus.primary_corpus_key().expect("corpus key");
-        let roots = [root];
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = open_without_embeddings(&tmp, "ground").await;
+        let (root, mut paths) = seeded_wiki(&tmp, 2);
+        paths.sort_unstable();
+        let busy = state.write_lane().acquire_owned().await.expect("lane");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
+        let roots = [root];
+        let batch = process_change_batch(&state, &roots, paths.clone(), &mut failures);
+        tokio::pin!(batch);
+        tokio::time::timeout(Duration::from_millis(500), &mut batch)
+            .await
+            .expect_err("the batch must wait for the lane");
 
-        let held = state.lock_corpus(&[key]).await;
-        let stuck = tokio::time::timeout(
-            Duration::from_millis(300),
-            process_change_batch(&state, &roots, paths.clone(), &mut failures, &mut churn),
-        )
-        .await;
-        assert!(stuck.is_err(), "the held corpus lock must block the batch");
-        assert_eq!(
-            pump_epoch(&state),
-            0,
-            "a stuck group must not beat, or the watchdog misses a real hang",
-        );
-        drop(held);
+        state.shutdown_token().cancel();
+        drop(busy);
 
-        let deferred = process_change_batch(&state, &roots, paths, &mut failures, &mut churn).await;
-        assert_eq!(deferred, Vec::<PathBuf>::new());
-        assert_eq!(pump_epoch(&state), 2);
+        let deferred = tokio::time::timeout(Duration::from_secs(5), batch)
+            .await
+            .expect("shutdown must end the wait");
+        assert_eq!(deferred, paths);
+        assert_eq!(state.watcher_counters_snapshot(), (0, 0, 0));
     }
 
-    /// A group holds the write lane and sends no heartbeat while it embeds,
-    /// so large files must not pile up in one group.
+    /// A group holds the write lane while it embeds, so large files must not
+    /// pile up in one group.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn process_change_batch_splits_groups_by_bytes() {
+    async fn commit_groups_are_split_by_bytes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
         let state = open_without_embeddings(&tmp, "ground").await;
@@ -4544,16 +4441,18 @@ mod tests {
             let repeats = usize::try_from(MAX_COMMIT_BYTES).expect("fits") / line.len();
             std::fs::write(path, line.repeat(repeats * 3 / 5)).expect("write large page");
         }
-        let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
+        let roots = [root];
+        let mut events = paths.into_iter();
+        let mut carry = None;
+        let mut groups = 0;
+        while !next_commit_group(&state, &roots, &mut events, &mut carry)
+            .await
+            .is_empty()
+        {
+            groups += 1;
+        }
 
-        process_change_batch(&state, &[root], paths, &mut failures, &mut churn).await;
-
-        assert_eq!(
-            pump_epoch(&state),
-            3,
-            "two large pages must not share a commit"
-        );
+        assert_eq!(groups, 3, "two large pages must not share a commit");
     }
 
     async fn open_without_embeddings(tmp: &tempfile::TempDir, ground: &str) -> DaemonState {
@@ -4591,18 +4490,17 @@ mod tests {
         let key = root.corpus.primary_corpus_key().expect("corpus key");
         let roots = [root];
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
         let single = open_without_embeddings(&tmp, "single").await;
         let before = superseded_versions(&single).await;
         for path in &paths {
-            handle_changed_path(&single, &roots, path, &mut failures, &mut churn).await;
+            handle_changed_path(&single, &roots, path, &mut failures).await;
         }
         let single_versions = superseded_versions(&single).await - before;
 
         let burst = open_without_embeddings(&tmp, "burst").await;
         let before = superseded_versions(&burst).await;
-        process_change_batch(&burst, &roots, paths, &mut failures, &mut churn).await;
+        process_change_batch(&burst, &roots, paths, &mut failures).await;
         let burst_versions = superseded_versions(&burst).await - before;
 
         assert!(
@@ -4625,9 +4523,8 @@ mod tests {
         }
         let before = superseded_versions(&state).await;
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        process_change_batch(&state, &[root], paths, &mut failures, &mut churn).await;
+        process_change_batch(&state, &[root], paths, &mut failures).await;
 
         assert_eq!(superseded_versions(&state).await, before);
     }
@@ -4673,7 +4570,7 @@ mod tests {
             let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
             let wake = std::sync::Arc::new(tokio::sync::Notify::new());
             let mut pump = PumpState::test_default();
-            pump.debouncer = build_debouncer(&cfg, &state, wake, pending, false);
+            pump.debouncer = build_debouncer(&cfg, &state, wake, pending);
             pump.native_watch_hook = Some(hook.clone());
             let mut ticked = Self {
                 state,
@@ -4845,10 +4742,8 @@ mod tests {
         // The indexer rejects a file whose mtime is before 1970.
         set_mtime(&paths[2], UNIX_EPOCH - Duration::from_secs(60));
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        let deferred =
-            process_change_batch(&state, &[root], paths.clone(), &mut failures, &mut churn).await;
+        let deferred = process_change_batch(&state, &[root], paths.clone(), &mut failures).await;
 
         assert_eq!(deferred, Vec::<PathBuf>::new());
         let mut expected = Vec::new();
@@ -4886,8 +4781,7 @@ mod tests {
             roots.push(build_watch_root(&corpus, dir.to_str().unwrap()).expect("watch root"));
         }
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(&state, &roots, paths.clone(), &mut failures, &mut churn).await;
+        process_change_batch(&state, &roots, paths.clone(), &mut failures).await;
         for key in &keys {
             assert_eq!(indexed_hashes(&state, key).await.len(), 2);
         }
@@ -4898,7 +4792,7 @@ mod tests {
                 .expect("rewrite");
         }
         let before = indexed_hashes(&state, &keys[0]).await;
-        process_change_batch(&state, &roots, paths, &mut failures, &mut churn).await;
+        process_change_batch(&state, &roots, paths, &mut failures).await;
         for key in &keys {
             let indexed = indexed_hashes(&state, key).await;
             assert_eq!(indexed.len(), 1, "the deleted file must leave the index");
@@ -5164,7 +5058,7 @@ mod tests {
             .expect("live registration root");
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(&cfg, &state, wake, pending, false).expect("debouncer");
+        let debouncer = build_debouncer(&cfg, &state, wake, pending).expect("debouncer");
         let tracker = TaskTracker::new();
         let mut pump = PumpState {
             debouncer: Some(debouncer),
@@ -5316,7 +5210,7 @@ mod tests {
         let live_corpus = corpus("wiki", root.to_str().unwrap(), &["**/*.md"]);
         let key = live_corpus.primary_corpus_key().expect("corpus key");
 
-        let handle = spawn_corpus_watcher_with(&state, false, |_, _, _, _, _| None)
+        let handle = spawn_corpus_watcher_with(&state, |_, _, _, _| None)
             .expect("degraded watcher must still start a pump");
 
         register_runtime_corpora(&state, None, &[live_corpus], &cfg)
@@ -5452,9 +5346,8 @@ mod tests {
             None,
         )];
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
 
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         assert_eq!(
             state.watcher_counters_snapshot(),
             (0, 1, 0),
@@ -5464,7 +5357,7 @@ mod tests {
         // Same file, unchanged content and mtime: the stage-1 mtime gate
         // (ADR daemon-rework-003) sheds the event before any read — a skip,
         // not a reindex, so no counter moves.
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         assert_eq!(
             state.watcher_counters_snapshot(),
             (0, 1, 0),
@@ -5481,7 +5374,7 @@ mod tests {
             .expect("note mtime")
             + Duration::from_millis(10);
         set_mtime(&note, bumped);
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         assert_eq!(
             state.watcher_counters_snapshot(),
             (0, 2, 1),
@@ -5551,8 +5444,7 @@ body
         ];
 
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         for id in &ids {
             assert_eq!(
                 state.watch_registry().pending(id),
@@ -5565,7 +5457,7 @@ body
         {
             let link = corpus_dir.join("link.md");
             std::os::unix::fs::symlink(&note, &link).expect("create link");
-            handle_changed_path(&state, &roots, &link, &mut failures, &mut churn).await;
+            handle_changed_path(&state, &roots, &link, &mut failures).await;
             for id in &ids {
                 assert_eq!(
                     state.watch_registry().pending(id),
@@ -5633,23 +5525,13 @@ body
         );
     }
 
-    /// Churn wiring (G7, wiring task W3): consecutive zero-upsert reindexes
-    /// driven through `handle_changed_path` must trip the act-tier ladder —
-    /// recorded via `state.record_ladder_trip` as `ForceMaintenance` — and a
-    /// real upsert must reset the streak. Once-per-streak refire suppression
-    /// is pinned at unit level in churn.rs; this pins the wiring: config
-    /// thresholds → tracker → `LadderOutcome::Action` arm → trip snapshot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn consecutive_noop_reindexes_trip_force_maintenance_and_reset_on_upsert() {
+    async fn reindexes_without_a_content_change_are_counted_as_noops() {
         let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
-        use super::super::ladder::LadderAction;
-
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
         cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
-        cfg.daemon.churn_warn_at = 2;
-        cfg.daemon.churn_act_at = 3;
         let state = DaemonState::open(cfg, None).await.expect("open");
 
         let corpus_dir = tmp.path().join("wiki");
@@ -5664,12 +5546,6 @@ body
             None,
         )];
         let mut failures = disabled_coalescer();
-        // Mirrors the pump construction in `spawn_corpus_watcher`: thresholds
-        // come from the baseline daemon config, not test-local constants.
-        let baseline = state.baseline();
-        let mut churn =
-            ChurnTracker::new(baseline.daemon.churn_warn_at, baseline.daemon.churn_act_at);
-
         // A noop reindex = mtime moved (passes the stage-1 gate) but content
         // unchanged (indexer hash fast path upserts nothing).
         let bump_mtime = |path: &Path| {
@@ -5681,57 +5557,19 @@ body
             set_mtime(path, bumped);
         };
 
-        // Initial index: a real upsert; no trip.
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
-        assert_eq!(
-            state.last_ladder_trip(),
-            None,
-            "a real upsert must not trip the ladder",
-        );
-
-        // Two noops: streak 2 < act_at 3 — warn tier at most, no trip.
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         for _ in 0..2 {
             bump_mtime(&note);
-            handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+            handle_changed_path(&state, &roots, &note, &mut failures).await;
         }
-        assert_eq!(
-            state.last_ladder_trip(),
-            None,
-            "a noop streak below act_at must not trip the ladder",
-        );
-
-        // A real upsert (content rewritten) must reset the streak...
         std::fs::write(&note, "# Note\n\nrewritten body\n").expect("rewrite note");
         bump_mtime(&note);
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
 
-        // ...so two more noops stay below the threshold. Without the reset
-        // the streak would be 4 >= act_at 3 here and this assertion fails.
-        for _ in 0..2 {
-            bump_mtime(&note);
-            handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
-        }
-        assert_eq!(
-            state.last_ladder_trip(),
-            None,
-            "a real upsert must reset the noop streak; a trip here means reset-on-upsert is broken",
-        );
-
-        // Third consecutive noop reaches act_at: the act-tier trip is
-        // recorded as ForceMaintenance.
-        bump_mtime(&note);
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
-        let trip = state
-            .last_ladder_trip()
-            .expect("act threshold reached: the trip must be recorded on state");
-        match trip.action {
-            LadderAction::ForceMaintenance => {}
-            other => panic!("churn escalation must force maintenance, got {other:?}"),
-        }
         assert_eq!(
             state.watcher_counters_snapshot(),
-            (0, 7, 5),
-            "2 real + 5 noop reindexes must be counted (events stay 0: driven \
+            (0, 4, 2),
+            "2 real + 2 noop reindexes must be counted (events stay 0: driven \
              directly, not through the pump)",
         );
     }
@@ -5771,8 +5609,7 @@ body
             .primary_corpus_key()
             .expect("wiki corpus key");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
 
         let file_ref = canonicalize_or_passthrough(&note)
             .as_path()
@@ -5792,7 +5629,7 @@ body
             .expect("rewrite note");
         set_mtime(&note, indexed_mtime);
 
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
 
         assert_eq!(
             state.watcher_counters_snapshot(),
@@ -5862,8 +5699,7 @@ body
 
         // Baseline: the real file indexes and lands a snapshot row.
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
         let good = state
             .store()
             .get_file_snapshot(&corpus_key, &file_ref)
@@ -5880,7 +5716,7 @@ body
         std::fs::remove_file(&note).expect("rm note");
         std::os::unix::fs::symlink(&secret, &note).expect("symlink note -> secret");
 
-        handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+        handle_changed_path(&state, &roots, &note, &mut failures).await;
 
         // The reindex through the symlink must have been rejected. Vulnerable
         // code would `canonicalize` the in-corpus path (following the symlink)
@@ -6420,8 +6256,7 @@ body
             .expect("link dependency subtree");
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let mut debouncer =
-            build_debouncer(&cfg, &state, wake, pending, false).expect("build watcher");
+        let mut debouncer = build_debouncer(&cfg, &state, wake, pending).expect("build watcher");
 
         debouncer
             .watch(&link, RecursiveMode::Recursive)
@@ -6456,8 +6291,7 @@ body
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let pending_for_test = pending.clone();
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let mut debouncer =
-            build_debouncer(&cfg, &state, wake, pending, false).expect("build watcher");
+        let mut debouncer = build_debouncer(&cfg, &state, wake, pending).expect("build watcher");
         debouncer
             .watch(&root, RecursiveMode::Recursive)
             .expect("watch root");
@@ -6596,60 +6430,6 @@ body
         watcher.join().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn watcher_heartbeat_advances_during_quiet_pump_sleep() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = hallouminate_config::Config::default();
-        cfg.embeddings.enabled = false;
-        cfg.watch.reconcile_interval_secs = Some(3600);
-        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
-        let state = DaemonState::open(cfg.clone(), None)
-            .await
-            .expect("open daemon state");
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
-        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false)
-            .expect("build production watcher");
-        let tracker = TaskTracker::new();
-        let pump = PumpState {
-            debouncer: Some(debouncer),
-            installed: HashMap::new(),
-            roots: Vec::new(),
-            degraded_backend: HashSet::new(),
-            watch_retries: HashMap::new(),
-            unwatch_retries: HashMap::new(),
-            watched_directories: HashMap::new(),
-            #[cfg(test)]
-            native_watch_hook: None,
-        };
-        let task = tokio::spawn(run_pump(
-            state.clone(),
-            pump,
-            wake,
-            pending,
-            tracker,
-            PumpConfig {
-                reconcile_interval: Duration::from_secs(3600),
-                failure_reminder: Duration::ZERO,
-                churn_warn_at: u32::MAX,
-                churn_act_at: u32::MAX,
-            },
-            state.watch_registry().generation(),
-        ));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(60)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::WatcherPump)
-                > 0,
-            "quiet watcher pump must bump its heartbeat during the 60-second sleep"
-        );
-        state.shutdown_token().cancel();
-        task.await.expect("watcher pump task");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_parent_registration_preserves_recursive_descendant_delivery() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6728,69 +6508,6 @@ body
         watcher.join().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn registry_change_and_reconcile_timer_each_bump_watcher_heartbeat() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = hallouminate_config::Config::default();
-        cfg.embeddings.enabled = false;
-        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
-        let state = DaemonState::open(cfg.clone(), None)
-            .await
-            .expect("open daemon state");
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
-        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false)
-            .expect("build watcher");
-        let task = tokio::spawn(run_pump(
-            state.clone(),
-            PumpState {
-                debouncer: Some(debouncer),
-                installed: HashMap::new(),
-                roots: Vec::new(),
-                degraded_backend: HashSet::new(),
-                watch_retries: HashMap::new(),
-                unwatch_retries: HashMap::new(),
-                watched_directories: HashMap::new(),
-                #[cfg(test)]
-                native_watch_hook: None,
-            },
-            wake,
-            pending,
-            TaskTracker::new(),
-            PumpConfig {
-                reconcile_interval: Duration::from_secs(10),
-                failure_reminder: Duration::ZERO,
-                churn_warn_at: u32::MAX,
-                churn_act_at: u32::MAX,
-            },
-            state.watch_registry().generation(),
-        ));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(10)).await;
-        tokio::task::yield_now().await;
-        let after_timer = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::WatcherPump);
-        assert!(
-            after_timer > 0,
-            "reconcile timer must bump watcher heartbeat before registry changes"
-        );
-        let root = tmp.path().join("runtime-root");
-        std::fs::create_dir_all(&root).expect("create runtime root");
-        let runtime = corpus("runtime", root.to_str().unwrap(), &["**/*.md"]);
-        register_runtime_corpora(&state, None, &[runtime], &cfg).expect("register runtime corpus");
-        tokio::task::yield_now().await;
-        assert!(
-            state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::WatcherPump)
-                > after_timer,
-            "registry change must bump watcher heartbeat after the timer observation"
-        );
-        state.shutdown_token().cancel();
-        task.await.expect("watcher pump task");
-    }
-
     /// Regression test for the lost-signal defect: `WatchRegistry` used
     /// `notify_waiters`, which has no permit memory, so a registry change
     /// fired before the pump task was ever polled was dropped instead of
@@ -6809,8 +6526,8 @@ body
             .expect("open daemon state");
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default()));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false)
-            .expect("build watcher");
+        let debouncer =
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("build watcher");
         let task = tokio::spawn(run_pump(
             state.clone(),
             PumpState {
@@ -6830,8 +6547,6 @@ body
             PumpConfig {
                 reconcile_interval: Duration::from_secs(3600),
                 failure_reminder: Duration::ZERO,
-                churn_warn_at: u32::MAX,
-                churn_act_at: u32::MAX,
             },
             state.watch_registry().generation(),
         ));
@@ -6891,13 +6606,12 @@ body
             .watch_registry()
             .seed_baseline(configured, std::sync::Arc::new(cfg.clone()), roots);
         let pending = std::sync::Arc::new(std::sync::Mutex::new(PendingPaths {
-            paths: std::collections::HashSet::new(),
-            moved: std::collections::HashSet::new(),
             rescan: RescanRequest::Everything,
+            ..PendingPaths::default()
         }));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let debouncer = build_debouncer(&cfg, &state, wake.clone(), pending.clone(), false)
-            .expect("build watcher");
+        let debouncer =
+            build_debouncer(&cfg, &state, wake.clone(), pending.clone()).expect("build watcher");
         let task = tokio::spawn(run_pump(
             state.clone(),
             PumpState {
@@ -6917,8 +6631,6 @@ body
             PumpConfig {
                 reconcile_interval: Duration::from_secs(1),
                 failure_reminder: Duration::ZERO,
-                churn_warn_at: u32::MAX,
-                churn_act_at: u32::MAX,
             },
             state.watch_registry().generation(),
         ));
@@ -6948,8 +6660,10 @@ body
         task.await.expect("watcher pump task");
     }
 
+    /// `WatcherHandle::abort` must stop the old pump before a replacement
+    /// starts; otherwise both pumps would schedule reconciliations.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn startup_probe_stops_before_live_watcher_remains_active() {
+    async fn watcher_abort_waits_for_the_pump_before_a_replacement() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -6964,83 +6678,13 @@ body
             .await
             .expect("open daemon state");
 
-        let probe = spawn_corpus_watcher(&state).expect("startup capability probe watcher");
-        let probe_task = probe.task.abort_handle();
-        assert!(
-            !probe_task.is_finished(),
-            "startup probe must create a live pump before shutdown"
-        );
-        probe.abort().await;
-        assert!(
-            probe_task.is_finished(),
-            "startup probe abort must await its pump task"
-        );
-
-        let live = spawn_corpus_watcher(&state).expect("supervised live watcher");
-        let live_task = live.task.abort_handle();
-        assert!(
-            !live_task.is_finished(),
-            "supervised watcher must remain live after probe shutdown"
-        );
-        live.abort().await;
-        assert!(
-            live_task.is_finished(),
-            "live watcher shutdown must await its pump task"
-        );
-    }
-
-    /// `WatcherHandle::abort` must stop the old pump before a replacement is
-    /// started; otherwise both pumps would continue scheduling reconciliations.
-    #[tokio::test(start_paused = true)]
-    async fn watcher_abort_stops_pump_before_replacement() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = hallouminate_config::Config::default();
-        cfg.embeddings.enabled = false;
-        cfg.watch.reconcile_interval_secs = Some(1);
-        cfg.daemon.maintenance_interval_secs = 0;
-        cfg.daemon.idle_exit_secs = 0;
-        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
-        let state = DaemonState::open(cfg, None)
-            .await
-            .expect("open daemon state");
-
-        let first = spawn_corpus_watcher(&state).expect("initial watcher");
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        let previous = state
-            .heartbeat()
-            .epoch(super::super::heartbeat::TaskName::WatcherPump);
-        assert!(
-            previous > 0,
-            "initial watcher must complete a reconcile tick before replacement",
-        );
-
-        first.abort().await;
-
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::WatcherPump),
-            previous,
-            "an aborted watcher must not complete further pump cycles",
-        );
-        let replacement = spawn_corpus_watcher(&state).expect("replacement watcher");
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            state
-                .heartbeat()
-                .epoch(super::super::heartbeat::TaskName::WatcherPump)
-                > previous,
-            "the replacement watcher must complete pump cycles",
-        );
-
-        state.shutdown_token().cancel();
-        replacement.join().await;
+        for _ in 0..2 {
+            let watcher = spawn_corpus_watcher(&state).expect("watcher");
+            let pump = watcher.task.abort_handle();
+            assert!(!pump.is_finished(), "the pump must run until the abort");
+            watcher.abort().await;
+            assert!(pump.is_finished(), "abort must wait for the pump task");
+        }
     }
 
     /// Regression test for finding 1: a catch-up pass parked on the write
@@ -7123,7 +6767,7 @@ body
             use tracing_subscriber::layer::SubscriberExt;
             // A permanent permissive global default keeps the callsite
             // interest caches stable while parallel tests swap scoped
-            // subscribers (see `churn.rs` `captured_warns`).
+            // subscribers.
             static GLOBAL: std::sync::Once = std::sync::Once::new();
             GLOBAL.call_once(|| {
                 let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
@@ -7426,7 +7070,6 @@ body
                 &state,
                 std::sync::Arc::new(tokio::sync::Notify::new()),
                 std::sync::Arc::new(std::sync::Mutex::new(PendingPaths::default())),
-                false,
             )
             .expect("open inotify"),
         );
@@ -8334,12 +7977,11 @@ body
             None,
         )];
         let mut failures = FailureCoalescer::new(Duration::from_secs(60), MAX_FAILURE_SIGNATURES);
-        let mut churn = disabled_churn();
         let capture = LogCapture::default();
         let guard = capture.install();
 
         for _ in 0..5 {
-            handle_changed_path(&state, &roots, &note, &mut failures, &mut churn).await;
+            handle_changed_path(&state, &roots, &note, &mut failures).await;
         }
         drop(guard);
 
@@ -8518,15 +8160,7 @@ body
         let note = new_root.join("retargeted.md");
         std::fs::write(&note, "# Retargeted\n\npr786retargetedalive\n").expect("write new note");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         let selected = corpus("alias", alias.to_str().expect("utf8"), &["**/*.md"]);
         assert!(
             pr_786_followup_index_contains(&state, &selected, "pr786retargetedalive", &note).await,
@@ -8611,15 +8245,7 @@ body
         let note = docs.join("updated.txt");
         std::fs::write(&note, "# Updated\n\npr786followupcapacity\n").expect("write text");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         let updated = corpus(
             "existing",
             docs.to_str().expect("utf8"),
@@ -8657,14 +8283,7 @@ body
         );
         let extra_note = added.join("new.md");
         std::fs::write(&extra_note, "# New\n\npr786followupadmitted\n").expect("write extra note");
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![extra_note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![extra_note.clone()], &mut failures).await;
         let extra = corpus("extra", added.to_str().expect("utf8"), &["**/*.md"]);
         assert!(
             pr_786_followup_index_contains(&state, &extra, "pr786followupadmitted", &extra_note)
@@ -8865,15 +8484,7 @@ body
         let note = nested.join("note.md");
         std::fs::write(&note, "# Note\n\npr786followupouter\n").expect("write note");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         assert!(
             pr_786_followup_index_contains(&state, &outer, "pr786followupouter", &note).await,
             "missing alias must not steal the outer root's live event"
@@ -8885,14 +8496,7 @@ body
         let tracker = TaskTracker::new();
         let second = nested.join("second.md");
         std::fs::write(&second, "# Second\n\npr786followuprejected\n").expect("write second");
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![second.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![second.clone()], &mut failures).await;
         assert!(
             !pr_786_followup_index_contains(&state, &outer, "pr786followuprejected", &second).await,
             "live nested alias must reject Markdown without outer fallback"
@@ -8900,14 +8504,7 @@ body
         let inner = corpus("inner", alias.to_str().expect("utf8"), &["**/*.txt"]);
         let text = nested.join("owned.txt");
         std::fs::write(&text, "# Owned\n\npr786followupinner\n").expect("write text");
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![text.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![text.clone()], &mut failures).await;
         assert!(
             pr_786_followup_index_contains(&state, &inner, "pr786followupinner", &text).await,
             "live nested alias must own accepted text events"
@@ -8967,15 +8564,7 @@ body
         std::fs::write(&note, "# Note\n\npr786exactfileouter\n").expect("edit note");
         let outer = corpus("outer", docs.to_str().expect("utf8"), &["**/*.md"]);
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         assert!(
             pr_786_followup_index_contains(&state, &outer, "pr786exactfileouter", &note).await,
             "missing exact-file alias must yield the event to outer corpus"
@@ -8987,14 +8576,7 @@ body
         tracker.close();
         tracker.wait().await;
         std::fs::write(&note, "# Note\n\npr786exactfilereject\n").expect("edit note again");
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         assert!(
             !pr_786_followup_index_contains(&state, &outer, "pr786exactfilereject", &note).await,
             "live exact-file owner rejects Markdown without outer fallback"
@@ -9062,13 +8644,11 @@ body
         tracker.close();
         tracker.wait().await;
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
         process_change_batch(
             &state,
             &pump.roots,
             vec![note.clone(), live_note.clone()],
             &mut failures,
-            &mut churn,
         )
         .await;
         let store = state
@@ -9325,15 +8905,7 @@ body
         reconcile_ticks(&state, &mut pump, &tracker, &mut memo, 1);
         std::fs::write(&note, "# Note\n\npr786relocatededited\n").expect("edit target note");
         let mut failures = disabled_coalescer();
-        let mut churn = disabled_churn();
-        process_change_batch(
-            &state,
-            &pump.roots,
-            vec![note.clone()],
-            &mut failures,
-            &mut churn,
-        )
-        .await;
+        process_change_batch(&state, &pump.roots, vec![note.clone()], &mut failures).await;
         let edited =
             crate::dispatch::dispatch(&state, request(new_repo, "pr786relocatededited")).await;
         let DaemonResponse::Ok { result } = edited else {

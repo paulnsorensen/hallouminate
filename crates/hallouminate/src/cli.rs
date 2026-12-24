@@ -479,12 +479,10 @@ fn fallback_outcome<T>(result: &anyhow::Result<T>) -> Outcome {
 }
 
 /// Render a daemon [`StatusReport`](hallouminate_daemon::StatusReport) for
-/// `daemon status`: one line per fact, every wire field represented —
-/// per-task states, debt level, defer count, watcher counters (including
-/// noop_reindexes), and the last ladder trip. Names match the wire's
-/// snake_case so log greps and the JSON payload agree.
+/// `daemon status`: one line per fact, every wire field represented. Names
+/// match the wire's snake_case so log greps and the JSON payload agree.
 fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
-    use hallouminate_daemon::{DebtLevel, LadderAction, TaskName, TaskState, TripState};
+    use hallouminate_daemon::{DebtLevel, TaskName};
     use std::fmt::Write as _;
 
     fn task_name(task: TaskName) -> &'static str {
@@ -503,13 +501,9 @@ fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
     } else {
         out.push_str("tasks:\n");
         for entry in &report.per_task {
-            let state = match entry.state {
-                TaskState::Alive => "alive",
-                TaskState::Stalled => "stalled",
-            };
             let _ = writeln!(
                 out,
-                "  {}: {state} restarts={}",
+                "  {}: restarts={}",
                 task_name(entry.task),
                 entry.restarts,
             );
@@ -534,16 +528,20 @@ fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
             report.degraded_watch_roots,
         );
     }
-    match &report.trips {
-        TripState::None => out.push_str("last ladder trip: none\n"),
-        TripState::Tripped { action, at_secs } => {
-            let action = match action {
-                LadderAction::ForceMaintenance => "force_maintenance".to_string(),
-                LadderAction::RestartTask(task) => format!("restart_task({})", task_name(*task)),
-                LadderAction::WatchdogTrip => "watchdog_trip".to_string(),
-            };
-            let _ = writeln!(out, "last ladder trip: {action} at {at_secs}s uptime");
-        }
+    let _ = write!(out, "files waiting: {}", report.waiting_files);
+    if let Some(secs) = report.waiting_secs {
+        let _ = write!(out, " ({secs}s since the queue was empty)");
+    }
+    out.push('\n');
+    if let Some(secs) = report.maintenance_blocking_secs {
+        let _ = writeln!(out, "maintenance: blocking writes for {secs}s");
+    }
+    if report.recent_watchdog_aborts > 0 {
+        let _ = writeln!(
+            out,
+            "watchdog: stopped a frozen daemon {} time(s) in the hour before this start",
+            report.recent_watchdog_aborts,
+        );
     }
     out
 }
@@ -975,24 +973,17 @@ mod tests {
 
     #[test]
     fn daemon_status_render_covers_every_report_field() {
-        // WHY: the acceptance criterion is that `daemon status` reports
-        // per-task states, debt, defer count, watcher counters (including
-        // noop_reindexes), and trip state — a field silently dropped by the
-        // renderer would pass type-check but break the criterion.
-        use hallouminate_daemon::{
-            DebtLevel, LadderAction, StatusReport, TaskName, TaskState, TaskStatus, TripState,
-            WatcherCounters,
-        };
+        // WHY: a field silently dropped by the renderer would pass
+        // type-check but hide a fact that `daemon status` must report.
+        use hallouminate_daemon::{DebtLevel, StatusReport, TaskName, TaskStatus, WatcherCounters};
         let report = StatusReport {
             per_task: vec![
                 TaskStatus {
                     task: TaskName::Maintenance,
-                    state: TaskState::Alive,
                     restarts: 0,
                 },
                 TaskStatus {
                     task: TaskName::WatcherPump,
-                    state: TaskState::Stalled,
                     restarts: 3,
                 },
             ],
@@ -1003,11 +994,11 @@ mod tests {
                 reindexes: 5,
                 noop_reindexes: 2,
             },
-            trips: TripState::Tripped {
-                action: LadderAction::RestartTask(TaskName::WatcherPump),
-                at_secs: 321,
-            },
             degraded_watch_roots: 0,
+            waiting_files: 7,
+            waiting_secs: Some(320),
+            maintenance_blocking_secs: Some(41),
+            recent_watchdog_aborts: 2,
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -1016,12 +1007,14 @@ mod tests {
             [
                 "running",
                 "tasks:",
-                "  maintenance: alive restarts=0",
-                "  watcher_pump: stalled restarts=3",
+                "  maintenance: restarts=0",
+                "  watcher_pump: restarts=3",
                 "debt: soft",
                 "deferred maintenance passes: 4",
                 "watcher: events=12 reindexes=5 noop_reindexes=2",
-                "last ladder trip: restart_task(watcher_pump) at 321s uptime",
+                "files waiting: 7 (320s since the queue was empty)",
+                "maintenance: blocking writes for 41s",
+                "watchdog: stopped a frozen daemon 2 time(s) in the hour before this start",
             ],
         );
     }
@@ -1032,14 +1025,17 @@ mod tests {
         // `daemon status` -- the acceptance criterion is one explicit line
         // naming the fallback to periodic reconciliation, absent when the
         // count is zero (covered by the empty-report test below).
-        use hallouminate_daemon::{DebtLevel, StatusReport, TripState, WatcherCounters};
+        use hallouminate_daemon::{DebtLevel, StatusReport, WatcherCounters};
         let report = StatusReport {
             per_task: Vec::new(),
             debt: DebtLevel::Ok,
             defer_count: 0,
             watcher: WatcherCounters::default(),
-            trips: TripState::None,
             degraded_watch_roots: 2,
+            waiting_files: 0,
+            waiting_secs: None,
+            maintenance_blocking_secs: None,
+            recent_watchdog_aborts: 0,
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -1052,25 +1048,24 @@ mod tests {
                 "deferred maintenance passes: 0",
                 "watcher: events=0 reindexes=0 noop_reindexes=0",
                 "watcher: 2 registration(s) degraded — periodic reconciliation only",
-                "last ladder trip: none",
+                "files waiting: 0",
             ],
         );
     }
 
     #[test]
-    fn daemon_status_render_handles_empty_tasks_and_no_trip() {
-        // WHY: until wiring W1 plumbs the heartbeat registry, per_task is
-        // empty and no trip has been recorded — the renderer must say so
-        // explicitly rather than omit the sections (silent omission would be
-        // indistinguishable from a rendering bug).
-        use hallouminate_daemon::{DebtLevel, StatusReport, TripState, WatcherCounters};
+    fn daemon_status_render_handles_an_idle_report() {
+        use hallouminate_daemon::{DebtLevel, StatusReport, WatcherCounters};
         let report = StatusReport {
             per_task: Vec::new(),
             debt: DebtLevel::Ok,
             defer_count: 0,
             watcher: WatcherCounters::default(),
-            trips: TripState::None,
             degraded_watch_roots: 0,
+            waiting_files: 0,
+            waiting_secs: None,
+            maintenance_blocking_secs: None,
+            recent_watchdog_aborts: 0,
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -1082,7 +1077,7 @@ mod tests {
                 "debt: ok",
                 "deferred maintenance passes: 0",
                 "watcher: events=0 reindexes=0 noop_reindexes=0",
-                "last ladder trip: none",
+                "files waiting: 0",
             ],
         );
     }

@@ -9,7 +9,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::transport::{LocalListener, LocalStream};
 use futures_util::StreamExt;
@@ -26,9 +27,7 @@ use hallouminate_config::{self, Config};
 use super::dispatch::dispatch;
 use super::failure_log::log_error_response;
 use super::framing::{MAX_IPC_LINE_BYTES, ipc_lines};
-use super::heartbeat::TaskName;
-use super::ipc::{DaemonRequest, DaemonResponse, ErrorKind};
-use super::ladder::LadderAction;
+use super::ipc::{DaemonRequest, DaemonResponse, ErrorKind, TaskName};
 use super::oplog::{self, Outcome, Reason, RequestId};
 use super::socket::daemon_socket_path;
 use super::state::{DaemonState, IdleClock, WorkClass};
@@ -44,8 +43,6 @@ pub struct DaemonArgs {
 /// client that opens a connection and never writes, which would otherwise
 /// pin the framed-line read forever and leak the per-connection task.
 pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-type WatchdogAbort = Box<dyn FnOnce() + Send>;
 
 /// Cap on concurrently active connection handlers. Bounds memory/CPU from a
 /// client (or many clients) opening unlimited connections; excess
@@ -96,20 +93,16 @@ async fn serve_with_config(
     // trip streak imposes an escalating wait before the daemon may bind.
     // Distinct exit code so wrappers can tell "backing off" from failure;
     // never a permanent refusal — trips decay after a quiet window.
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let trip_path = watchdog::default_trip_state_path()?;
+    let backoff_floor = cfg.daemon.boot_backoff_floor_secs;
+    let backoff_cap = cfg.daemon.boot_backoff_cap_secs;
+    let now_unix = watchdog::unix_now_secs();
     if let watchdog::BootDecision::Backoff {
         retry_after_secs,
         backoff_secs,
         recent_trips,
-    } = watchdog::check_boot_backoff(
-        &watchdog::default_trip_state_path()?,
-        cfg.daemon.boot_backoff_floor_secs,
-        cfg.daemon.boot_backoff_cap_secs,
-        now_unix,
-    ) {
+    } = watchdog::check_boot_backoff(&trip_path, backoff_floor, backoff_cap, now_unix)
+    {
         tracing::error!(
             target: "hallouminate::daemon",
             retry_after_secs,
@@ -133,24 +126,10 @@ async fn serve_with_config(
         }
     };
     let state = DaemonState::open_with_socket(cfg, xdg_path, socket_path.to_path_buf()).await?;
+    state.set_recent_watchdog_aborts(
+        watchdog::trip_snapshot(&trip_path, backoff_floor, backoff_cap, now_unix).recent_trips,
+    );
     remove_stale_socket(socket_path).await;
-    // One-shot probe to learn whether the watcher backend is enabled. Stop and
-    // await the probe before the supervised factory creates the live instance.
-    let watcher_enabled = match super::watch::spawn_corpus_watcher_probe(&state) {
-        Some(handle) => {
-            if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, handle.abort())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    target: "hallouminate::daemon",
-                    "startup watcher probe teardown exceeded {SHUTDOWN_DRAIN_TIMEOUT:?}; continuing boot",
-                );
-            }
-            true
-        }
-        None => false,
-    };
     {
         let sup = state.supervisor().clone();
         let factory_state = state.clone();
@@ -183,13 +162,7 @@ async fn serve_with_config(
             super::dispatch::catch_up_index(factory_state.clone())
         });
     }
-    let trip_path = watchdog::default_trip_state_path()?;
-    spawn_watchdog_when_armed(
-        &state,
-        watcher_enabled,
-        trip_path,
-        Box::new(|| std::process::abort()),
-    );
+    spawn_watchdog(&state, trip_path, Box::new(|| std::process::abort()));
     let (result, shutdown_deadline): (anyhow::Result<()>, Instant) =
         match serve_on_listener(&state, socket_path, IDLE_READ_TIMEOUT).await {
             Ok(deadline) => (Ok(()), deadline),
@@ -311,9 +284,8 @@ fn spawn_idle_exit(state: &DaemonState, idle_exit_secs: u64) {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = sleep_with_idle_heartbeat(&state, Duration::from_secs(secs)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                 }
-                state.heartbeat().bump(TaskName::IdleExit);
                 if state.should_idle_exit(idle_exit_secs) {
                     tracing::info!(
                         target: "hallouminate::daemon",
@@ -328,99 +300,42 @@ fn spawn_idle_exit(state: &DaemonState, idle_exit_secs: u64) {
     });
 }
 
-/// Chunks the IdleExit sleep in ≤60s steps, bumping the heartbeat between
-/// chunks so an active daemon's IdleExit epoch stays well inside the
-/// default 300s watchdog stall window even at the default 900s
-/// `idle_exit_secs` -- otherwise a busy daemon that never idle-exits would
-/// self-abort ~`watchdog_stall_secs` after the watchdog arms. Mirrors
-/// `sleep_with_heartbeat` (maintenance.rs).
-async fn sleep_with_idle_heartbeat(state: &DaemonState, total: Duration) {
-    const CHUNK: Duration = Duration::from_secs(60);
-    let mut remaining = total;
-    while remaining > CHUNK {
-        tokio::time::sleep(CHUNK).await;
-        state.heartbeat().bump(TaskName::IdleExit);
-        remaining -= CHUNK;
-    }
-    tokio::time::sleep(remaining).await;
-}
-
-/// Self-arming watchdog start (ADR daemon-rework-005). A task joins the
-/// watchdog's monitored set only after its first heartbeat bump, so a task
-/// whose first cycle is slower than the stall window can't false-trip
-/// before it has run once. `watchdog::Watchdog` monitors a static task list
-/// from construction (curd 8's API), so arming happens here: wait for every
-/// *enabled* periodic loop to bump once, then spawn the watchdog. Tasks
-/// disabled at boot (maintenance_interval_secs == 0, idle_exit_secs == 0,
-/// no watchable corpus roots) are excluded entirely. CatchUp (one-shot) and
-/// Signal (bumps only on signals) are never monitored — a stall detector
-/// keyed on periodic heartbeats would always false-trip them.
-/// Fire-and-forget, tied to the daemon shutdown token, so it never blocks
-/// socket accept and tears down cleanly even mid-arming.
-/// WatcherPump's `recv_timeout(60s)` (watch.rs) and IdleExit's chunked
-/// sleep (`sleep_with_idle_heartbeat`, above) both bump their heartbeat well
-/// inside the default 300s stall window even on a fully-idle/active daemon,
-/// so neither false-trips once armed.
-fn spawn_watchdog_when_armed(
-    state: &DaemonState,
-    watcher_enabled: bool,
-    trip_path: PathBuf,
-    abort: WatchdogAbort,
-) {
-    let daemon = &state.baseline().daemon;
-    let stall_secs = daemon.watchdog_stall_secs;
-    let mut candidates: Vec<TaskName> = Vec::new();
-    if daemon.maintenance_interval_secs != 0 {
-        candidates.push(TaskName::Maintenance);
-    }
-    if watcher_enabled {
-        candidates.push(TaskName::WatcherPump);
-    }
-    if daemon.idle_exit_secs != 0 {
-        candidates.push(TaskName::IdleExit);
-    }
-    // `watchdog_stall_secs == 0` disables the watchdog subsystem entirely.
-    if stall_secs == 0 || candidates.is_empty() {
+/// Starts the watchdog and the task that sends its heartbeat (ADR
+/// daemon-rework-005). The task does no work of its own, so the heartbeat
+/// stops only when the runtime can run no task at all. The same task warns
+/// about work that takes longer than `watchdog_stall_secs`; zero disables
+/// both. The watchdog stops with the daemon's shutdown token.
+fn spawn_watchdog(state: &DaemonState, trip_path: PathBuf, abort: watchdog::TripAction) {
+    let stall_secs = state.baseline().daemon.watchdog_stall_secs;
+    if stall_secs == 0 {
         tracing::info!(
             target: "hallouminate::daemon",
-            stall_secs,
-            candidate_count = candidates.len(),
-            "watchdog disabled (no stall window or no monitorable tasks)",
+            "watchdog disabled (daemon.watchdog_stall_secs = 0)",
         );
         return;
     }
-    // Same cadence for the arming wait and the watchdog's own poll:
-    // stall/4 keeps detection latency within ~1.25x the stall window,
-    // clamped so tiny windows still poll and huge ones don't go quiet.
+    // A quarter of the window keeps detection latency within ~1.25x the
+    // window; the bounds keep tiny windows polling and huge ones not quiet.
     let poll = Duration::from_secs((stall_secs / 4).clamp(1, 60));
     let stall = Duration::from_secs(stall_secs);
+    let beat = Arc::new(AtomicU64::new(0));
+    let watchdog = watchdog::Watchdog::spawn(Arc::clone(&beat), stall, poll, trip_path, abort);
     let state = state.clone();
     tokio::spawn(async move {
         let shutdown = state.shutdown_token().clone();
-        let heartbeat = state.heartbeat().clone();
-        loop {
-            if candidates.iter().all(|task| heartbeat.epoch(*task) > 0) {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(poll) => {}
+        let mut warned_at = tokio::time::Instant::now();
+        // Twice per poll, so a poll never falls between two beats.
+        while shutdown
+            .run_until_cancelled(tokio::time::sleep(poll / 2))
+            .await
+            .is_some()
+        {
+            beat.fetch_add(1, Ordering::Relaxed);
+            if warned_at.elapsed() >= stall {
+                warned_at = tokio::time::Instant::now();
+                super::status::warn_about_slow_work(&state, stall);
             }
         }
-        let record_state = state.clone();
-        let watchdog = watchdog::Watchdog::spawn(
-            heartbeat,
-            candidates,
-            stall,
-            poll,
-            trip_path,
-            Box::new(move |_| {
-                let _ = record_state.try_record_ladder_trip(LadderAction::WatchdogTrip);
-                abort();
-            }),
-        );
-        shutdown.cancelled().await;
         watchdog.stop();
     });
 }
@@ -1841,65 +1756,73 @@ mod tests {
         );
     }
 
-    async fn watchdog_state() -> (tempfile::TempDir, DaemonState) {
-        let tmp = tempfile::tempdir().expect("tempdir");
+    async fn watchdog_state(tmp: &tempfile::TempDir) -> DaemonState {
         let mut cfg = Config::default();
         cfg.embeddings.enabled = false;
         cfg.storage.ground_dir = tmp.path().to_string_lossy().into_owned();
-        cfg.daemon.maintenance_interval_secs = 0;
-        cfg.daemon.idle_exit_secs = 1;
         cfg.daemon.watchdog_stall_secs = 1;
-        let state = DaemonState::open(cfg, None).await.expect("open");
-        state.heartbeat().bump(TaskName::IdleExit);
-        (tmp, state)
+        DaemonState::open(cfg, None).await.expect("open")
     }
 
-    #[tokio::test]
-    async fn watchdog_stall_records_watchdog_trip_before_the_abort_hook() {
-        let (tmp, state) = watchdog_state().await;
-        assert_eq!(state.last_ladder_trip(), None);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        spawn_watchdog_when_armed(
-            &state,
-            false,
-            tmp.path().join("watchdog-trips"),
-            Box::new(move || tx.send(()).expect("abort receiver dropped")),
-        );
-
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .expect("watchdog must trip within the timeout")
-            .expect("abort hook must fire");
-        assert_eq!(
-            state.last_ladder_trip().expect("trip recorded").action,
-            LadderAction::WatchdogTrip,
-        );
-        state.shutdown_token().cancel();
-        tokio::task::yield_now().await;
-    }
-
-    #[tokio::test]
-    async fn watchdog_abort_hook_fires_when_the_ladder_trip_slot_is_contended() {
-        let (tmp, state) = watchdog_state().await;
+    /// The daemon must die when no task can run any more.
+    #[test]
+    fn watchdog_aborts_when_every_runtime_worker_is_blocked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let trip_path = tmp.path().join("watchdog-trips");
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let state = runtime.block_on(async {
+            let state = watchdog_state(&tmp).await;
+            let abort = Box::new(move || tx.send(()).expect("abort receiver dropped"));
+            spawn_watchdog(&state, trip_path.clone(), abort);
+            state
+        });
+        rx.recv_timeout(Duration::from_secs(4))
+            .expect_err("a healthy runtime must not trip the watchdog");
 
-        spawn_watchdog_when_armed(
+        let release = Arc::new(std::sync::Barrier::new(3));
+        for _ in 0..2 {
+            let release = Arc::clone(&release);
+            runtime.spawn(async move { release.wait() });
+        }
+        let tripped = rx.recv_timeout(Duration::from_secs(10));
+        // Before the assertion: a runtime drop waits for its blocked workers.
+        release.wait();
+        tripped.expect("a frozen runtime must trip the watchdog");
+        assert!(
+            trip_path.exists(),
+            "the trip must be on disk for the next boot"
+        );
+        state.shutdown_token().cancel();
+    }
+
+    /// One stuck write blocks the other writes, but not the daemon.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watchdog_ignores_a_stuck_task_that_blocks_all_writes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = watchdog_state(&tmp).await;
+        let _stuck = state
+            .write_lane()
+            .acquire_owned()
+            .await
+            .expect("write lane");
+        let trip_path = tmp.path().join("watchdog-trips");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_watchdog(
             &state,
-            false,
-            tmp.path().join("watchdog-trips"),
+            trip_path.clone(),
             Box::new(move || tx.send(()).expect("abort receiver dropped")),
         );
-        tokio::task::yield_now().await;
 
-        {
-            let trip = state.lock_ladder_trip();
-            rx.recv_timeout(Duration::from_secs(5))
-                .expect("watchdog must trip despite lock contention");
-            assert_eq!(*trip, None);
-        }
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect_err("a stuck task must not abort the daemon");
+        assert!(!trip_path.exists());
         state.shutdown_token().cancel();
-        tokio::task::yield_now().await;
     }
 
     // A missing socket is the normal first-boot case: pre-bind cleanup must
@@ -2130,43 +2053,6 @@ mod tests {
         // lock never becomes acquirable and exhausts the budget below.
         let replacement = acquire_released_lock(&lock_path);
         drop(replacement);
-    }
-
-    /// PR #270 cure (correctness:blocker): on an active daemon that never
-    /// idle-exits, `secs_until_idle` returns up to `idle_exit_secs` (900s
-    /// default) every iteration, so a single unchunked sleep would starve
-    /// IdleExit's heartbeat well past `watchdog_stall_secs` (300s default)
-    /// and the watchdog would `abort()` a healthy daemon. The chunked sleep
-    /// must keep the epoch moving at least every 60s regardless.
-    #[tokio::test(start_paused = true)]
-    async fn idle_exit_epoch_advances_at_least_every_60s_during_a_long_sleep() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = Config::default();
-        cfg.embeddings.enabled = false;
-        cfg.storage.ground_dir = tmp.path().to_string_lossy().into_owned();
-        let state = DaemonState::open(cfg, None).await.expect("open");
-
-        let sleep_task = tokio::spawn({
-            let state = state.clone();
-            async move {
-                sleep_with_idle_heartbeat(&state, Duration::from_secs(900)).await;
-            }
-        });
-        tokio::task::yield_now().await;
-
-        let mut previous = state.heartbeat().epoch(TaskName::IdleExit);
-        for _ in 0..14 {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            tokio::task::yield_now().await;
-            let current = state.heartbeat().epoch(TaskName::IdleExit);
-            assert!(
-                current > previous,
-                "IdleExit epoch must advance at least every 60s during a long idle-exit sleep"
-            );
-            previous = current;
-        }
-
-        sleep_task.await.expect("idle-exit sleep task");
     }
 
     #[test]

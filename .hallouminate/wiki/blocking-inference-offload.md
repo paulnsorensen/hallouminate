@@ -68,8 +68,8 @@ gap rather than queuing for the whole bulk index.
 See also: [ort-arena-retention](ort-arena-retention.md) for why resident
 arena memory makes process topology matter,
 [daemon-and-cli](daemon-and-cli.md) for the request-concurrency model, and
-[supervisor-restart-ladder](supervisor-restart-ladder.md) for how a stuck
-`spawn_blocking` task interacts with the watchdog rather than this offload
-layer.
+[daemon-failure-handling](daemon-failure-handling.md) for why a stuck
+`spawn_blocking` task does not stop the daemon, and when `daemon status`
+shows it.
 
 _Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-08-30 · Supersedes: —_

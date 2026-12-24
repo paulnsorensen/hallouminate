@@ -1,18 +1,10 @@
 //! Task supervisor (ADR daemon-rework G5): owns the daemon's long-lived
 //! loops. `spawn(name, factory)` monitors the task's `JoinError` — panics
 //! and cancellations are observed and logged distinctly, never unwrapped.
-//! A panicked task is rebuilt via its factory and restarted with
-//! exponential backoff; restarts are counted against an OTP-style
-//! intensity cap (`restart_intensity_cap` per `restart_intensity_window`),
-//! and exceeding the cap escalates through the seeded [`Ladder`] to the
-//! escalation hook instead of killing the daemon. All five `server.rs`
-//! loops (`Maintenance`, `CatchUp`, `WatcherPump`, `IdleExit`, `Signal`) are
-//! wired through this supervisor's `spawn`.
-//!
-//! Restart visibility: the supervisor keeps per-task restart counters
-//! (`restart_count`) for status reporting. It deliberately does not bump
-//! the heartbeat registry on restart — a crash-looping task must still
-//! look stalled to the watchdog, not alive.
+//! A panicked task is rebuilt via its factory and restarted, forever, after
+//! a delay that doubles from one second to one minute. A crash loop costs at
+//! most one restart each minute and shows in the per-task restart count of
+//! `daemon status`.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -23,29 +15,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::heartbeat::TaskName;
-use super::ladder::{Ladder, LadderAction, LadderOutcome};
+pub(crate) use super::ipc::TaskName;
 
 /// First restart happens this long after a panic.
 const BACKOFF_FLOOR: Duration = Duration::from_secs(1);
-/// Backoff (and the cap-exceeded cool-down) never exceeds this.
+/// The delay before a restart never exceeds this.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
-
-/// Target-free action carried by the shared supervisor ladder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupervisorAction {
-    RestartCurrentTask,
-}
-
-/// Called when a task's restart intensity has crossed the ladder's
-/// `act_at` threshold. The supervisor converts `RestartCurrentTask` into
-/// `LadderAction::RestartTask(name)` for the task that crossed the threshold.
-/// The hook records the trip and logs; it does not itself abort or restart
-/// beyond the supervisor's normal backoff. Stall-triggered aborts are the
-/// watchdog's separate responsibility.
-///
-/// The hook runs from the monitor task and must not panic or block.
-pub(crate) type EscalationHook = Arc<dyn Fn(TaskName, LadderAction) + Send + Sync>;
+/// A task that ran this long before it panicked starts again at the floor.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(60);
 
 const TASK_COUNT: usize = 5;
 
@@ -73,34 +50,17 @@ impl Default for RestartCounters {
     }
 }
 
-/// Supervises long-lived daemon tasks: restart-on-panic with backoff,
-/// intensity-capped, ladder-escalated past the cap.
+/// Supervises long-lived daemon tasks: restart-on-panic with backoff.
 pub(crate) struct Supervisor {
-    restart_intensity_cap: u32,
-    restart_intensity_window: Duration,
-    ladder: Ladder<SupervisorAction>,
-    escalate: EscalationHook,
     shutdown: CancellationToken,
     restarts: Arc<RestartCounters>,
 }
 
 impl Supervisor {
-    /// `restart_intensity_cap` / `restart_intensity_window` come from
-    /// `DaemonConfig`; `shutdown` is the daemon's shutdown token
-    /// (`DaemonState::shutdown_token`). `escalate` receives the ladder's
-    /// action when a task exceeds the cap persistently.
-    pub(crate) fn new(
-        restart_intensity_cap: u32,
-        restart_intensity_window: Duration,
-        ladder: Ladder<SupervisorAction>,
-        escalate: EscalationHook,
-        shutdown: CancellationToken,
-    ) -> Self {
+    /// `shutdown` is the daemon's shutdown token
+    /// (`DaemonState::shutdown_token`).
+    pub(crate) fn new(shutdown: CancellationToken) -> Self {
         Self {
-            restart_intensity_cap,
-            restart_intensity_window,
-            ladder,
-            escalate,
             shutdown,
             restarts: Arc::new(RestartCounters::default()),
         }
@@ -123,17 +83,11 @@ impl Supervisor {
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let cap = self.restart_intensity_cap;
-        let window = self.restart_intensity_window;
-        let ladder = self.ladder;
-        let escalate = Arc::clone(&self.escalate);
         let shutdown = self.shutdown.clone();
         let restarts = Arc::clone(&self.restarts);
 
         tokio::spawn(async move {
-            let mut recent_panics: Vec<Instant> = Vec::new();
             let mut consecutive_quick_panics: u32 = 0;
-            let mut escalation_strikes: u32 = 0;
             loop {
                 let started = Instant::now();
                 let mut handle = tokio::spawn(factory());
@@ -183,68 +137,16 @@ impl Supervisor {
                     }
                 }
 
-                // Panic path: restart with backoff under the intensity cap.
-                let now = Instant::now();
-                if now.duration_since(started) >= window {
-                    // A healthy stretch of uptime resets both the backoff
-                    // curve and the escalation strikes.
+                if started.elapsed() >= HEALTHY_UPTIME {
                     consecutive_quick_panics = 0;
-                    escalation_strikes = 0;
                 }
                 consecutive_quick_panics += 1;
-                recent_panics.push(now);
-                recent_panics.retain(|t| now.duration_since(*t) <= window);
-                restarts.counts[slot(name)].fetch_add(1, Ordering::Relaxed);
-
-                // Once escalated, stay escalated: escalation is sticky via
-                // `escalation_strikes`, independent of how the cool-down
-                // (capped at BACKOFF_CAP) compares to the intensity window,
-                // so the ladder keeps firing for a permanent crash loop even
-                // when the pruned count alone would stay under the cap. Any
-                // quick panic while strikes are outstanding is a further
-                // strike; only healthy uptime (the reset above) de-escalates.
-                let delay = if recent_panics.len() as u32 > cap || escalation_strikes > 0 {
-                    escalation_strikes += 1;
-                    tracing::error!(
-                        target: "hallouminate::daemon",
-                        task = ?name,
-                        restarts_in_window = recent_panics.len(),
-                        cap,
-                        strike = escalation_strikes,
-                        "restart intensity cap exceeded"
-                    );
-                    match ladder.evaluate(escalation_strikes) {
-                        LadderOutcome::Nothing => {}
-                        LadderOutcome::Warn => {
-                            tracing::warn!(
-                                target: "hallouminate::daemon",
-                                task = ?name,
-                                strike = escalation_strikes,
-                                "escalation ladder warning: task is crash-looping"
-                            );
-                        }
-                        LadderOutcome::Action(action) => {
-                            let action = match action {
-                                SupervisorAction::RestartCurrentTask => {
-                                    LadderAction::RestartTask(name)
-                                }
-                            };
-                            tracing::error!(
-                                target: "hallouminate::daemon",
-                                task = ?name,
-                                action = ?action,
-                                "escalation ladder action triggered"
-                            );
-                            escalate(name, action);
-                        }
-                    }
-                    BACKOFF_CAP
-                } else {
-                    backoff_for(consecutive_quick_panics)
-                };
+                let restart = restarts.counts[slot(name)].fetch_add(1, Ordering::Relaxed) + 1;
+                let delay = backoff_for(consecutive_quick_panics);
                 tracing::warn!(
                     target: "hallouminate::daemon",
                     task = ?name,
+                    restart,
                     delay_secs = delay.as_secs_f64(),
                     "restarting supervised task after backoff"
                 );
@@ -292,29 +194,9 @@ mod tests {
 
     use super::*;
 
-    const WINDOW: Duration = Duration::from_secs(60);
-
-    fn no_escalation() -> EscalationHook {
-        Arc::new(|task, action| {
-            panic!("unexpected escalation for {task:?}: {action:?}");
-        })
-    }
-
-    fn ladder(warn_at: u32, act_at: u32) -> Ladder<SupervisorAction> {
-        Ladder {
-            warn_at,
-            act_at,
-            action: SupervisorAction::RestartCurrentTask,
-        }
-    }
-
-    fn supervisor(cap: u32, escalate: EscalationHook, shutdown: CancellationToken) -> Supervisor {
-        Supervisor::new(cap, WINDOW, ladder(1, 2), escalate, shutdown)
-    }
-
     #[tokio::test(start_paused = true)]
     async fn panicked_task_is_restarted_until_it_settles() {
-        let sup = supervisor(100, no_escalation(), CancellationToken::new());
+        let sup = Supervisor::new(CancellationToken::new());
         let attempts = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&attempts);
         sup.spawn(TaskName::WatcherPump, move || {
@@ -343,7 +225,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn restart_backoff_doubles_per_consecutive_panic() {
-        let sup = supervisor(100, no_escalation(), CancellationToken::new());
+        let sup = Supervisor::new(CancellationToken::new());
         let starts: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&starts);
         sup.spawn(TaskName::Maintenance, move || {
@@ -371,7 +253,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn healthy_uptime_resets_the_backoff_curve() {
-        let sup = supervisor(100, no_escalation(), CancellationToken::new());
+        let sup = Supervisor::new(CancellationToken::new());
         let starts: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&starts);
         let attempts = Arc::new(AtomicU32::new(0));
@@ -386,7 +268,7 @@ mod tests {
                     // back at the floor.
                     0 => panic!("quick"),
                     1 => {
-                        tokio::time::sleep(WINDOW + Duration::from_secs(1)).await;
+                        tokio::time::sleep(HEALTHY_UPTIME + Duration::from_secs(1)).await;
                         panic!("after healthy uptime");
                     }
                     2 => panic!("quick again"),
@@ -400,7 +282,7 @@ mod tests {
         assert_eq!(starts.len(), 4, "expected exactly three restarts");
         assert_eq!(
             starts[2] - starts[1],
-            WINDOW + Duration::from_secs(1) + BACKOFF_FLOOR,
+            HEALTHY_UPTIME + Duration::from_secs(1) + BACKOFF_FLOOR,
             "a panic after healthy uptime must back off at the floor again \
              (without the reset this gap would be a 2s second-step backoff)",
         );
@@ -413,7 +295,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn normal_exit_is_not_restarted() {
-        let sup = supervisor(100, no_escalation(), CancellationToken::new());
+        let sup = Supervisor::new(CancellationToken::new());
         let attempts = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&attempts);
         let monitor = sup.spawn(TaskName::IdleExit, move || {
@@ -429,7 +311,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_stops_the_task_without_restart() {
         let shutdown = CancellationToken::new();
-        let sup = supervisor(100, no_escalation(), shutdown.clone());
+        let sup = Supervisor::new(shutdown.clone());
         let attempts = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&attempts);
         let monitor = sup.spawn(TaskName::Signal, move || {
@@ -449,7 +331,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_during_backoff_cancels_the_restart() {
         let shutdown = CancellationToken::new();
-        let sup = supervisor(100, no_escalation(), shutdown.clone());
+        let sup = Supervisor::new(shutdown.clone());
         let attempts = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&attempts);
         let monitor = sup.spawn(TaskName::WatcherPump, move || {
@@ -467,101 +349,6 @@ mod tests {
             attempts.load(Ordering::SeqCst),
             1,
             "no restart may happen once shutdown fired",
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn exceeding_the_intensity_cap_escalates_through_the_ladder() {
-        let fired: Arc<Mutex<Vec<(TaskName, LadderAction)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&fired);
-        let escalate: EscalationHook = Arc::new(move |task, action| {
-            sink.lock().unwrap().push((task, action));
-        });
-        // Cap 2-in-60s; ladder warns on strike 1, acts on strike 2.
-        let sup = Supervisor::new(2, WINDOW, ladder(1, 2), escalate, CancellationToken::new());
-        let attempts = Arc::new(AtomicU32::new(0));
-        let seen = Arc::clone(&attempts);
-        let monitor = sup.spawn(TaskName::WatcherPump, move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-            async { panic!("crash loop") }
-        });
-
-        tokio::time::sleep(Duration::from_secs(300)).await;
-        let fired = fired.lock().unwrap();
-        assert!(
-            fired.len() >= 2,
-            "a persistent crash loop must keep re-firing the ladder's action \
-             (one strike per cool-down), not fire it once and settle; got {}",
-            fired.len(),
-        );
-        for entry in fired.iter() {
-            assert_eq!(
-                entry,
-                &(
-                    TaskName::WatcherPump,
-                    LadderAction::RestartTask(TaskName::WatcherPump)
-                )
-            );
-        }
-        assert!(
-            !monitor.is_finished(),
-            "the supervisor must keep the monitor alive past the cap — the daemon survives",
-        );
-        assert!(
-            attempts.load(Ordering::SeqCst) > 3,
-            "restarts must continue (cool-down paced) after escalation",
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn restarts_exactly_at_the_cap_do_not_escalate() {
-        let fired: Arc<Mutex<Vec<(TaskName, LadderAction)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&fired);
-        let escalate: EscalationHook = Arc::new(move |task, action| {
-            sink.lock().unwrap().push((task, action));
-        });
-        let sup = Supervisor::new(2, WINDOW, ladder(1, 2), escalate, CancellationToken::new());
-        let attempts = Arc::new(AtomicU32::new(0));
-        let seen = Arc::clone(&attempts);
-        sup.spawn(TaskName::IdleExit, move || {
-            let attempt = seen.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if attempt < 2 {
-                    panic!("boom {attempt}");
-                }
-                std::future::pending::<()>().await
-            }
-        });
-
-        tokio::time::sleep(Duration::from_secs(120)).await;
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert!(
-            fired.lock().unwrap().is_empty(),
-            "the cap is exclusive: exactly cap restarts in the window must not escalate",
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn strike_one_warns_without_firing_the_action() {
-        let fired: Arc<Mutex<Vec<(TaskName, LadderAction)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&fired);
-        let escalate: EscalationHook = Arc::new(move |task, action| {
-            sink.lock().unwrap().push((task, action));
-        });
-        // act_at 100 is unreachable in this test's horizon: only warns fire.
-        let sup = Supervisor::new(
-            2,
-            WINDOW,
-            ladder(1, 100),
-            escalate,
-            CancellationToken::new(),
-        );
-        sup.spawn(TaskName::WatcherPump, || async { panic!("crash loop") });
-
-        tokio::time::sleep(Duration::from_secs(120)).await;
-        assert!(
-            fired.lock().unwrap().is_empty(),
-            "warn-level strikes must not invoke the escalation hook",
         );
     }
 

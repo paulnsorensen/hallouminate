@@ -168,7 +168,7 @@ negotiation handshake.
 | `hallouminate index [--corpus NAME]` | bulk index one or all corpora |
 | `hallouminate ground "<query>" [...]` | semantic search; `--format outline\|json\|json-pretty`, `--full`, `--top-files N`, `--chunks-per-file N`, `--limit N`, `--snippet-chars N` |
 | `hallouminate serve` | stdio MCP server (auto-spawns daemon if down) |
-| `hallouminate daemon [--config PATH]` | run the daemon in the foreground; `daemon status` renders per-task `restarts=N` — see [supervisor-restart-ladder](supervisor-restart-ladder.md) — and one `watcher: N registration(s) degraded` line when `StatusReport.degraded_watch_roots > 0`, which means the native watcher never started and those roots reindex on the periodic reconcile tick only |
+| `hallouminate daemon [--config PATH]` | run the daemon in the foreground; `daemon status` renders per-task `restarts=N`, the number of changed files that wait, and how long maintenance blocks writes — see [daemon-failure-handling](daemon-failure-handling.md) — and one `watcher: N registration(s) degraded` line when `StatusReport.degraded_watch_roots > 0`, which means the native watcher never started and those roots reindex on the periodic reconcile tick only |
 | `hallouminate config init\|show\|validate\|download` | config inspection / scaffolding |
 | `hallouminate hook install\|uninstall [--repo PATH]` | per-repo discovery hook install |
 | `hallouminate --version` | prints `hallouminate X.Y.Z (<build label>)`, for example `(stable)`, `(nightly)`, `(crates-io)`, or `(dev)`; see [[build-channel-paths]] |

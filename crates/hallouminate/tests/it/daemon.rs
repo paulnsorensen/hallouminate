@@ -2420,9 +2420,8 @@ async fn status_reports_running_then_not_running_across_shutdown() {
     unsafe { std::env::set_var("HALLOUMINATE_SOCKET", &socket) };
 
     // End-to-end acceptance (curd 9): the Status IPC round trip must carry
-    // the full report — per-task states, debt, defer count, watcher counters
-    // including noop_reindexes, and trip state — from DaemonState storage.
-    // A fresh daemon has recorded nothing, so every field is default-shaped.
+    // the full report from DaemonState storage. A fresh daemon has recorded
+    // nothing, so every field is default-shaped.
     match hallouminate_daemon::status()
         .await
         .expect("status ok while running")
@@ -2443,10 +2442,8 @@ async fn status_reports_running_then_not_running_across_shutdown() {
                 report.watcher,
                 hallouminate_daemon::WatcherCounters::default()
             );
-            match report.trips {
-                hallouminate_daemon::TripState::None => {}
-                other => panic!("fresh daemon must report no ladder trip, got {other:?}"),
-            }
+            assert_eq!(report.waiting_files, 0);
+            assert_eq!(report.recent_watchdog_aborts, 0);
         }
         hallouminate_daemon::DaemonStatus::NotRunning => {
             panic!("status must be Running against a live daemon")
