@@ -226,13 +226,17 @@ fn check_splice(doc: &str, body: &str, a: u8, b: u8) {
         return;
     };
     assert!(
-        is_single_insertion(doc, body.trim_matches('\n'), &spliced),
+        is_single_insertion(doc, body.trim_matches(['\r', '\n']), &spliced),
         "splice did not insert exactly one block into the unchanged document"
     );
     assert!(
-        doc.ends_with("\n\n") || !spliced.ends_with("\n\n"),
+        ends_with_blank_line(doc) || !ends_with_blank_line(&spliced),
         "splice added a blank line at the end of the document"
     );
+}
+
+fn ends_with_blank_line(text: &str) -> bool {
+    text.replace("\r\n", "\n").ends_with("\n\n")
 }
 
 /// `edited` is `doc` with `body`, padded by at most two newlines on each

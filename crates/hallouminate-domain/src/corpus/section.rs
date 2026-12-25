@@ -90,18 +90,24 @@ impl std::fmt::Display for MatchError {
 
 // ── separate_block ───────────────────────────────────────────────────────────
 
-/// Pad `fragment` so one blank line separates it from `before` and `after`,
-/// counting the newlines those neighbours already have. When only newlines
-/// follow, the fragment ends the file with a single newline. An empty
+const LINE_ENDINGS: [char; 2] = ['\r', '\n'];
+/// Pad `fragment` with only the newlines that are missing between it and its
+/// neighbours: two on each side, or one when nothing but newlines follows. A
+/// CRLF pair counts as one newline. Surplus newlines in `before` and `after`
+/// stay, because a splice never changes text outside the fragment. An empty
 /// fragment stays empty.
 fn separate_block(before: &str, fragment: &str, after: &str) -> String {
-    let fragment = fragment.trim_matches('\n');
+    let fragment = fragment.trim_matches(LINE_ENDINGS);
     if fragment.is_empty() {
         return String::new();
     }
-    let leading = before.len() - before.trim_end_matches('\n').len();
-    let trailing = after.len() - after.trim_start_matches('\n').len();
-    let wanted: usize = if trailing == after.len() { 1 } else { 2 };
+    let text_before = before.trim_end_matches(LINE_ENDINGS);
+    let text_after = after.trim_start_matches(LINE_ENDINGS);
+    let leading = before[text_before.len()..].matches('\n').count();
+    let trailing = after[..after.len() - text_after.len()]
+        .matches('\n')
+        .count();
+    let wanted: usize = if text_after.is_empty() { 1 } else { 2 };
     format!(
         "{}{fragment}{}",
         "\n".repeat(2usize.saturating_sub(leading)),
@@ -572,6 +578,38 @@ mod tests {
                 Position::Append,
                 "y",
                 "# A\nx\n\ny\n\n# B\n",
+            ),
+        ];
+        for (doc, position, fragment, expected) in cases {
+            let result = splice_under_heading(doc, "A", position, fragment).unwrap();
+            assert_eq!(result, expected, "{position:?} {fragment:?} into {doc:?}");
+        }
+    }
+
+    // ── T22: a CRLF pair counts as one newline ────────────────────────────────
+    #[test]
+    fn t22_splice_counts_crlf_as_one_newline() {
+        // WHY: counting only `\n` runs sees no blank line in `\r\n\r\n`, so the
+        // splice adds a surplus one to pages with Windows line endings.
+        let cases = [
+            ("# A\r\n\r\n", Position::Prepend, "y", "# A\r\n\ny\r\n"),
+            (
+                "# A\r\n\r\nx\r\n\r\n",
+                Position::Append,
+                "y\r\n\r\n",
+                "# A\r\n\r\nx\r\n\r\ny\n",
+            ),
+            (
+                "# A\r\n\r\nx\r\n",
+                Position::Prepend,
+                "y",
+                "# A\r\n\ny\n\r\nx\r\n",
+            ),
+            (
+                "# A\r\n\r\nx\r\n",
+                Position::Append,
+                "\r\n",
+                "# A\r\n\r\nx\r\n",
             ),
         ];
         for (doc, position, fragment, expected) in cases {

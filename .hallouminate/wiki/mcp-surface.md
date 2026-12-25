@@ -239,10 +239,12 @@ requiring the file to already exist
 | `replace_lines` `{start, end}` (1-based, inclusive) | the replacement body for that range | out of range; `start > end` |
 | `replace_match` | the replacement for the UNIQUE literal occurrence | 0 matches (not found); >1 (ambiguous) |
 
-An `under_heading` splice adds only the newlines that are missing: one blank
-line separates the fragment from its neighbours, and a fragment at the end of
-the file ends with one newline. A surplus newline there makes `git diff --check`
-report `new blank line at EOF`.
+An `under_heading` splice adds only the newlines that are missing: enough for
+one blank line between the fragment and its neighbours, or one newline when the
+fragment ends the file. A CRLF pair counts as one newline. The splice never
+removes text outside the fragment, so surplus newlines that the page already has
+stay. An added blank line at the end would make `git diff --check` report
+`new blank line at EOF`.
 
 Prefer these over `overwrite: true` for a targeted change — re-sending a
 whole page to fix one paragraph is how concurrent authors clobber each
