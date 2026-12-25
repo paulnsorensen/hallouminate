@@ -88,17 +88,25 @@ impl std::fmt::Display for MatchError {
     }
 }
 
-// ── normalize_block ──────────────────────────────────────────────────────────
+// ── separate_block ───────────────────────────────────────────────────────────
 
-/// Ensure the fragment is surrounded by blank lines so it never fuses onto
-/// an adjacent line or heading. Specifically:
-/// - A leading `\n` is prepended so a splice never attaches the fragment's
-///   first line to the preceding heading or paragraph.
-/// - A trailing `\n\n` is appended so the next heading / body starts on
-///   its own line.
-fn normalize_block(fragment: &str) -> String {
-    let trimmed = fragment.trim_end_matches('\n');
-    format!("\n{trimmed}\n\n")
+/// Pad `fragment` so one blank line separates it from `before` and `after`,
+/// counting the newlines those neighbours already have. When only newlines
+/// follow, the fragment ends the file with a single newline. An empty
+/// fragment stays empty.
+fn separate_block(before: &str, fragment: &str, after: &str) -> String {
+    let fragment = fragment.trim_matches('\n');
+    if fragment.is_empty() {
+        return String::new();
+    }
+    let leading = before.len() - before.trim_end_matches('\n').len();
+    let trailing = after.len() - after.trim_start_matches('\n').len();
+    let wanted: usize = if trailing == after.len() { 1 } else { 2 };
+    format!(
+        "{}{fragment}{}",
+        "\n".repeat(2usize.saturating_sub(leading)),
+        "\n".repeat(wanted.saturating_sub(trailing)),
+    )
 }
 
 // ── Mode 2: section splice ───────────────────────────────────────────────────
@@ -166,13 +174,9 @@ pub fn splice_under_heading(
         Position::Append => section_end,
     };
 
-    let block = normalize_block(fragment);
-    Ok(format!(
-        "{}{}{}",
-        &doc[..insert_at],
-        block,
-        &doc[insert_at..]
-    ))
+    let (before, after) = doc.split_at(insert_at);
+    let block = separate_block(before, fragment, after);
+    Ok(format!("{before}{block}{after}"))
 }
 
 use super::collect_heading_text;
@@ -257,7 +261,7 @@ mod tests {
         let result = splice_under_heading(doc, "Section A", Position::Append, "New line.").unwrap();
         // Fragment lands before "## Section B"
         assert!(
-            result.contains("Existing body.\n\n\nNew line.\n\n## Section B"),
+            result.contains("Existing body.\n\nNew line.\n\n## Section B"),
             "fragment must be before Section B; got: {result:?}"
         );
         // Rest is byte-identical
@@ -275,10 +279,9 @@ mod tests {
         // existing body — not at the end of the section.
         let doc = "## Section A\n\nExisting body.\n";
         let result = splice_under_heading(doc, "Section A", Position::Prepend, "First!").unwrap();
-        // Byte-exact: heading + blank + fragment + blank + original body (normalize_block
-        // prepends \n and appends \n\n; existing blank after heading survives).
+        // Byte-exact: one blank line on each side of the fragment.
         assert_eq!(
-            result, "## Section A\n\nFirst!\n\n\nExisting body.\n",
+            result, "## Section A\n\nFirst!\n\nExisting body.\n",
             "prepend must produce exact heading\\n\\nfragment\\n\\n shape: {result:?}"
         );
     }
@@ -291,10 +294,9 @@ mod tests {
         let doc = "## Only Section\n\nSome text.\n";
         let result =
             splice_under_heading(doc, "Only Section", Position::Append, "New line.").unwrap();
-        // doc ends with \n, normalize_block prepends \n → two \n total (one blank line)
-        assert!(
-            result.ends_with("Some text.\n\nNew line.\n\n"),
-            "fragment must be at EOF; got: {result:?}"
+        assert_eq!(
+            result, "## Only Section\n\nSome text.\n\nNew line.\n",
+            "fragment must end the file with one newline"
         );
     }
 
@@ -361,10 +363,10 @@ mod tests {
         let doc = "Section A\n---------\n\nExisting body.\n";
         let result =
             splice_under_heading(doc, "Section A", Position::Prepend, "Before body!").unwrap();
-        // Byte-exact: underline + blank + fragment + blank + original body (insert
-        // point is after underline line; normalize_block prepends \n, appends \n\n).
+        // Byte-exact: the insert point is after the underline line, with one
+        // blank line on each side of the fragment.
         assert_eq!(
-            result, "Section A\n---------\n\nBefore body!\n\n\nExisting body.\n",
+            result, "Section A\n---------\n\nBefore body!\n\nExisting body.\n",
             "prepend after setext underline must produce exact shape: {result:?}"
         );
     }
@@ -479,7 +481,7 @@ mod tests {
     // ── T16: newline hygiene — fragment lands with surrounding blank lines ──────
     #[test]
     fn t16_newline_hygiene_no_line_fusion() {
-        // WHY: normalize_block must ensure the spliced fragment never fuses
+        // WHY: separate_block must ensure the spliced fragment never fuses
         // onto an adjacent line — surrounding blank lines are required.
         let doc = "## Section\n\nExisting.\n";
         let result = splice_under_heading(doc, "Section", Position::Append, "Fragment").unwrap();
@@ -543,5 +545,38 @@ mod tests {
             splice_under_heading(doc, "x", Position::Append, "y").unwrap_err(),
             SectionError::NotFound
         );
+    }
+
+    // ── T21: a splice adds only the newlines that are missing ─────────────────
+    #[test]
+    fn t21_splice_adds_only_missing_newlines() {
+        // WHY: a surplus newline at EOF makes `git diff --check` and markdown
+        // linters reject the page; a missing one fuses two paragraphs.
+        let cases = [
+            ("# A\n\nx\n", Position::Append, "y", "# A\n\nx\n\ny\n"),
+            ("# A\n\nx", Position::Append, "y", "# A\n\nx\n\ny\n"),
+            ("# A\n\nx\n\n", Position::Append, "y", "# A\n\nx\n\ny\n"),
+            (
+                "# A\n\nx\n",
+                Position::Append,
+                "\n\ny\n\n",
+                "# A\n\nx\n\ny\n",
+            ),
+            ("# A\n\nx\n", Position::Append, "\n", "# A\n\nx\n"),
+            ("# A", Position::Prepend, "y", "# A\n\ny\n"),
+            ("# A\n", Position::Prepend, "y", "# A\n\ny\n"),
+            ("# A\n\n", Position::Prepend, "y", "# A\n\ny\n"),
+            ("# A\nx\n", Position::Prepend, "y", "# A\n\ny\n\nx\n"),
+            (
+                "# A\nx\n# B\n",
+                Position::Append,
+                "y",
+                "# A\nx\n\ny\n\n# B\n",
+            ),
+        ];
+        for (doc, position, fragment, expected) in cases {
+            let result = splice_under_heading(doc, "A", position, fragment).unwrap();
+            assert_eq!(result, expected, "{position:?} {fragment:?} into {doc:?}");
+        }
     }
 }

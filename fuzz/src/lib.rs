@@ -225,19 +225,26 @@ fn check_splice(doc: &str, body: &str, a: u8, b: u8) {
     let Ok(spliced) = splice_under_heading(doc, heading, position, body) else {
         return;
     };
-    let block = format!("\n{}\n\n", body.trim_end_matches('\n'));
     assert!(
-        is_single_insertion(doc, &block, &spliced),
+        is_single_insertion(doc, body.trim_matches('\n'), &spliced),
         "splice did not insert exactly one block into the unchanged document"
+    );
+    assert!(
+        doc.ends_with("\n\n") || !spliced.ends_with("\n\n"),
+        "splice added a blank line at the end of the document"
     );
 }
 
-/// `edited` is `doc` with `block` inserted at one byte offset.
-fn is_single_insertion(doc: &str, block: &str, edited: &str) -> bool {
-    let (doc, block, edited) = (doc.as_bytes(), block.as_bytes(), edited.as_bytes());
-    if edited.len() != doc.len() + block.len() {
-        return false;
+/// `edited` is `doc` with `body`, padded by at most two newlines on each
+/// side, inserted at one byte offset. An empty `body` inserts nothing.
+fn is_single_insertion(doc: &str, body: &str, edited: &str) -> bool {
+    if body.is_empty() {
+        return edited == doc;
     }
+    let (doc, body, edited) = (doc.as_bytes(), body.as_bytes(), edited.as_bytes());
+    let Some(inserted) = edited.len().checked_sub(doc.len()) else {
+        return false;
+    };
     let mut prefix = 0;
     for (original, changed) in doc.iter().zip(edited) {
         if original != changed {
@@ -253,8 +260,17 @@ fn is_single_insertion(doc: &str, block: &str, edited: &str) -> bool {
         suffix += 1;
     }
     for offset in doc.len() - suffix..=prefix {
-        if edited[offset..offset + block.len()] == *block {
-            return true;
+        let block = &edited[offset..offset + inserted];
+        for leading in 0..=2 {
+            let Some(rest) = block.strip_prefix(&b"\n\n"[..leading]) else {
+                continue;
+            };
+            let Some(trailing) = rest.strip_prefix(body) else {
+                continue;
+            };
+            if b"\n\n".starts_with(trailing) {
+                return true;
+            }
         }
     }
     false

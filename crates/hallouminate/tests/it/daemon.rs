@@ -5568,13 +5568,9 @@ g = toml::Value::String(ground.display().to_string()),
 
     // Verify the composed content is on disk.
     let on_disk = std::fs::read_to_string(corpus_root.join("wiki.md")).unwrap();
-    assert!(
-        on_disk.contains("Added bullet."),
-        "spliced content must be on disk: {on_disk:?}"
-    );
-    assert!(
-        on_disk.contains("Original content."),
-        "original content must be preserved: {on_disk:?}"
+    assert_eq!(
+        on_disk, "## Notes\n\nOriginal content.\n\nAdded bullet.\n",
+        "section write must keep the original and end with one newline"
     );
 }
 

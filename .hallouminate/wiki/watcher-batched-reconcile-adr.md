@@ -36,4 +36,3 @@ Registrations for deleted temp directories and removed worktrees used to stay fo
 [^restart-recovery]: `crates/hallouminate-daemon/src/watch/mod.rs`: `build_reconcile_ops`, `apply_reconcile_ops`, and `degrade_installed`.
 
 _Source: PR #535 review and native registration recovery; pins bumped by PR #734; missing-root retirement by PR #786 · Updated: 2026-11-15 · Supersedes: clearing installed registrations after stream restart failure._
-

@@ -26,6 +26,7 @@ for each release window.
 ### Fixed
 
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
+- MCP: `add_markdown` with `under_heading` no longer leaves a blank line at the end of the file or doubled blank lines around the inserted text
 - Daemon: the watchdog aborts the daemon only when the whole process is frozen; before, one long index or maintenance step could abort a daemon that still worked
 - Daemon: a burst of changes no longer blocks writes for about five minutes; only old index versions that maintenance can delete count toward the write limit, maintenance starts early to delete them, and `[daemon].debt_version_ceiling` (default 2500) bounds all old versions
 - Daemon: files that change together are indexed in groups of up to 16, one database commit for each group, so a burst leaves far fewer old index versions; when a group fails, each file is retried alone
