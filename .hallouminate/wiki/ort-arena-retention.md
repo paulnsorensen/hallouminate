@@ -102,4 +102,3 @@ _Source: live-daemon footprint/vmmap/malloc_history investigation, 2026-09-12 ·
 - `ort` rc.15 adds a separate macOS failure: its default device policy
   runs the graph on CoreML (~21 GB). Every session also sets
   `PreferCPU`. See [[ort-coreml-device-policy]].
-

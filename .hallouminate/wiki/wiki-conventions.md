@@ -271,4 +271,3 @@ auto-index only touches the marker block.
 [^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:46-56
 
 _Source: issue #288 contextual-retrieval research and PR #954 · Updated: 2026-12-15 · Supersedes: —_
-

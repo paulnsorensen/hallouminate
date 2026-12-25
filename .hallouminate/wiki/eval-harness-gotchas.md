@@ -186,4 +186,3 @@ re-baseline that drops `top_chunk_pass` further without a matching lance
 note is worth a second look.
 
 _Source: PR #314, PR #439 · Updated: 2026-09-01 · Supersedes: —_
-
