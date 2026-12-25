@@ -7,7 +7,9 @@ GitHub release notes for this project ship only install/download links, not
 change descriptions, so entries below are condensed from merged PR titles
 for each release window.
 
-## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.14.0...HEAD)
+## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.0...HEAD)
+
+## [0.15.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.0) - 2026-12-25
 
 ### Added
 
@@ -22,6 +24,7 @@ for each release window.
 - Skills: `wiki-init` saves only explicitly approved interview excerpts on a linked source page
 - Daemon: the watcher no longer scans every corpus root each minute or after each file change; it indexes a changed file directly, scans a root when a change needs it (a new or moved directory, new ignore rules, lost events), and scans every root each 15 minutes. Set `[watch].full_scan_interval_secs` to change that interval
 - Daemon: `daemon status` shows how many changed files wait (not the folders that wait for a rescan after a very large burst), how long the queue has not been empty, how long maintenance has blocked writes, and recent watchdog aborts; the daemon logs a warning when changed files wait, or maintenance blocks writes, longer than `[daemon].watchdog_stall_secs`
+- Dependencies: calamine 0.40, zip 9.10.0, rmcp 3.16.0, fastembed 7.8.2, tokio 1.55.0, rustls 0.23.49, Starlight 0.43.3, Astro 7.5.2, pnpm 12.30.1
 
 ### Fixed
 
