@@ -91,6 +91,7 @@ impl std::fmt::Display for MatchError {
 // ── separate_block ───────────────────────────────────────────────────────────
 
 const LINE_ENDINGS: [char; 2] = ['\r', '\n'];
+
 /// Pad `fragment` with only the newlines that are missing between it and its
 /// neighbours: two on each side, or one when nothing but newlines follows. A
 /// CRLF pair counts as one newline. Surplus newlines in `before` and `after`

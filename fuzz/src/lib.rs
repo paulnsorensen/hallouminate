@@ -240,7 +240,8 @@ fn ends_with_blank_line(text: &str) -> bool {
 }
 
 /// `edited` is `doc` with `body`, padded by at most two newlines on each
-/// side, inserted at one byte offset. An empty `body` inserts nothing.
+/// side, inserted at one byte offset and separated from the text around it.
+/// An empty `body` inserts nothing.
 fn is_single_insertion(doc: &str, body: &str, edited: &str) -> bool {
     if body.is_empty() {
         return edited == doc;
@@ -272,12 +273,38 @@ fn is_single_insertion(doc: &str, body: &str, edited: &str) -> bool {
             let Some(trailing) = rest.strip_prefix(body) else {
                 continue;
             };
-            if b"\n\n".starts_with(trailing) {
+            if !b"\n\n".starts_with(trailing) {
+                continue;
+            }
+            let start = offset + leading;
+            if is_separated(&edited[..start], &edited[start + body.len()..]) {
                 return true;
             }
         }
     }
     false
+}
+
+/// A blank line separates an inserted body from the text on each side. At the
+/// end of the document one newline is enough.
+fn is_separated(before: &[u8], after: &[u8]) -> bool {
+    let (above, _) = line_break_run(before.iter().rev());
+    let (below, at_end) = line_break_run(after.iter());
+    above >= 2 && (below >= 2 || (at_end && below == 1))
+}
+
+/// Counts the newlines before the first other byte, and reports whether the
+/// input ended first. A CR is part of its line ending, so it does not count.
+fn line_break_run<'a>(bytes: impl Iterator<Item = &'a u8>) -> (usize, bool) {
+    let mut newlines = 0;
+    for byte in bytes {
+        match byte {
+            b'\n' => newlines += 1,
+            b'\r' => {}
+            0..=9 | 11..=12 | 14.. => return (newlines, false),
+        }
+    }
+    (newlines, true)
 }
 
 fn check_line_range(doc: &str, body: &str, a: u8, b: u8) {
