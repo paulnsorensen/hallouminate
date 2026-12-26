@@ -60,7 +60,12 @@ Prebuilts cover Apple-silicon macOS (`aarch64-apple-darwin`) and x86_64 /
 aarch64 Linux (glibc ≥ 2.39), plus x86_64 Windows (MSVC). Re-run the install command any time to upgrade.
 
 On x64 Windows, install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe),
-then use npm as above or run the native installer in PowerShell:
+then use npm as above or run the native installer in PowerShell.
+
+The installer accepts `RemoteSigned`, `Unrestricted`, and `Bypass` execution
+policies. If `Get-ExecutionPolicy` reports another policy and your local policy
+permits it, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned`
+first to enable the installer for the current session.
 
 ```powershell
 irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
@@ -69,8 +74,8 @@ irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallo
 The PowerShell installer adds its installation directory (normally
 `$HOME\.cargo\bin` or `$env:CARGO_HOME\bin` if set) to your user PATH. Open a
 new PowerShell window and run `hallouminate --version`. Restart your MCP client
-as well so it can launch `hallouminate serve`. Windows ARM64 has no native
-prebuilt.
+from an environment with the updated PATH so it can launch `hallouminate serve`.
+Windows ARM64 has no native prebuilt.
 
 Other installation options:
 

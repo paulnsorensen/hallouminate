@@ -66,7 +66,11 @@ step 4.
      https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.sh | sh
    ```
 
-   On Windows x64, run in PowerShell:
+   On Windows x64, use PowerShell. The installer accepts `RemoteSigned`,
+   `Unrestricted`, and `Bypass` execution policies. If `Get-ExecutionPolicy`
+   reports another policy and local policy permits it, run
+   `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` first to
+   enable the installer for the current session.
 
    ```powershell
    irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
@@ -162,7 +166,7 @@ plugin route when available:
 
 The hallouminate MCP tools (`ground`, `add_markdown`, `read_markdown`,
 etc.) appear after the harness reloads its plugins or MCP servers. On Windows,
-fully restart the harness after installing the binary so it inherits the updated
+fully restart the harness from a new shell or another process with the updated
 user PATH. If the tools have not loaded in this session, use the CLI for the
 remaining phases.
 

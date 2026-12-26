@@ -34,8 +34,8 @@ The `install` skill walks you from zero to a working wiki:
    [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 3. **MCP** — the bundled `.mcp.json` registers `hallouminate serve`
    declaratively; `claude mcp add --scope user` survives as the user-scope
-   fallback. Restart the harness after a Windows install to pick up the
-   updated user PATH.
+   fallback. After a Windows install, restart the harness from an environment
+   with the updated user PATH.
 4. **Config** — `hallouminate config init` + `validate`.
 5. **Socratic discovery** — asks where the wiki should live, what to capture
    first, who reads it, and how to handle git.

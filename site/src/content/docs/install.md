@@ -46,7 +46,12 @@ or an older glibc, build from source with cargo below.
 
 Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 The npm package uses the matching Windows ZIP release. Alternatively, run the
-native installer in PowerShell (no WSL or Rust toolchain required):
+native installer in PowerShell (no WSL or Rust toolchain required).
+
+The installer accepts `RemoteSigned`, `Unrestricted`, and `Bypass` execution
+policies. If `Get-ExecutionPolicy` reports another policy and your local policy
+permits it, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned`
+first to enable the installer for the current session.
 
 ```powershell
 irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
@@ -60,8 +65,8 @@ to pick up the change and verify the installation:
 hallouminate --version
 ```
 
-Restart your MCP client after installation so it inherits the updated PATH
-and can launch `hallouminate serve`. Windows ARM64 has no native prebuilt.
+Restart your MCP client from an environment with the updated PATH so it can
+launch `hallouminate serve`. Windows ARM64 has no native prebuilt.
 
 ## From crates.io
 
