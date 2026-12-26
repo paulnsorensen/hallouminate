@@ -28,6 +28,7 @@ for each release window.
 
 ### Fixed
 
+- Releases: `prepare-release` and `release` now refresh the rolling `nightly` tag while still rejecting changed version tags.
 - Wiki audit: Saving an answer no longer sends two copies of a large page to the daemon
 - MCP: `add_markdown` with `under_heading` adds only the newlines that are missing around the inserted text; before, it always added a blank line, also at the end of the file. Blank lines that are already in the file stay
 - Daemon: the watchdog aborts the daemon only when the whole process is frozen; before, one long index or maintenance step could abort a daemon that still worked
