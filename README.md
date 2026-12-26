@@ -49,25 +49,40 @@ npm install -g hallouminate   # persistent — puts `hallouminate` on PATH
 npx hallouminate --version    # or one-off, no global install
 ```
 
-Alternatives that fetch the same prebuilts, in cascade order:
+On macOS and Linux, the prebuilt installer is also available:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.sh | sh
-cargo binstall hallouminate          # same prebuilts, via dist-manifest.json
-cargo install hallouminate --locked  # source build — needs Rust + protoc
 ```
 
 Prebuilts cover Apple-silicon macOS (`aarch64-apple-darwin`) and x86_64 /
 aarch64 Linux (glibc ≥ 2.39), plus x86_64 Windows (MSVC). Re-run the install command any time to upgrade.
 
-On Windows, use `npx hallouminate --help` or install from PowerShell:
+On x64 Windows, install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe),
+then use npm as above or run the native installer in PowerShell.
+
+The installer accepts `RemoteSigned`, `Unrestricted`, and `Bypass` execution
+policies. If `Get-ExecutionPolicy` reports another policy and your local policy
+permits it, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned`
+first to enable the installer for the current session.
 
 ```powershell
 irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
 ```
 
-Windows binaries require the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+The PowerShell installer adds its installation directory (normally
+`$HOME\.cargo\bin` or `$env:CARGO_HOME\bin` if set) to your user PATH. Open a
+new PowerShell window and run `hallouminate --version`. Restart your MCP client
+from an environment with the updated PATH so it can launch `hallouminate serve`.
+Windows ARM64 has no native prebuilt.
+
+Other installation options:
+
+```sh
+cargo binstall hallouminate          # same prebuilts, via dist-manifest.json
+cargo install hallouminate --locked  # source build — needs Rust + protoc
+```
 
 Source builds need `protoc` (the `lancedb` build dependency:
 `brew install protobuf` / `apt install protobuf-compiler`); from a git

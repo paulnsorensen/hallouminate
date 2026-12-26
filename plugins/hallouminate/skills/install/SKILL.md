@@ -21,23 +21,25 @@ home and skip the "where" question in Phase 5.
 
 ## Phase 1 — Platform check
 
-Run `uname -sm`. Prebuilt binaries exist for:
+On macOS or Linux, run `uname -sm`. On native Windows, run
+`[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture` in
+PowerShell. Prebuilt binaries exist for:
 
-| `uname -sm` | target |
+| Platform check | target |
 | --- | --- |
 | `Darwin arm64` | aarch64-apple-darwin |
 | `Linux aarch64` | aarch64-unknown-linux-gnu |
 | `Linux x86_64` | x86_64-unknown-linux-gnu |
+| Windows `X64` | x86_64-pc-windows-msvc |
 
-Two platforms need special handling — tell the user plainly, don't silently
-fall through:
-
+- **Windows x64**: native prebuilt binaries and the MCP server are supported.
+  Use PowerShell for the installer and ensure the
+  [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+  is installed. No WSL or Rust toolchain is required for prebuilt installs.
+- **Windows ARM64**: no native release artifact is published.
 - **Intel macOS (`Darwin x86_64`)**: no prebuilt — the `ort` (ONNX Runtime)
   dependency ships no x86_64-darwin binary. Say so loudly and go straight to
   the source build (Phase 2, step 4), which needs Rust and `protoc`.
-- **Windows**: unsupported entirely (prebuilt *and* source) — the daemon is
-  Unix-only (Unix domain socket + `flock`). Point at
-  <https://github.com/paulnsorensen/hallouminate/issues/48> and stop.
 
 ## Phase 2 — Install the binary (cascade)
 
@@ -57,28 +59,46 @@ step 4.
 
 2. **Prebuilt installer (no node needed):**
 
+   On macOS and Linux:
+
    ```sh
    curl --proto '=https' --tlsv1.2 -LsSf \
      https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.sh | sh
    ```
 
+   On Windows x64, use PowerShell. The installer accepts `RemoteSigned`,
+   `Unrestricted`, and `Bypass` execution policies. If `Get-ExecutionPolicy`
+   reports another policy and local policy permits it, run
+   `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` first to
+   enable the installer for the current session.
+
+   ```powershell
+   irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
+   ```
+
    The installer downloads the prebuilt for the detected platform and prints
-   where it installed (typically `~/.cargo/bin` if you have one, else
-   `~/.local/bin`). Make sure that directory is on PATH.
+   its installation directory (typically `~/.cargo/bin` or `~/.local/bin` on
+   macOS and Linux). On Windows this is normally `$HOME\.cargo\bin`
+   (or `$env:CARGO_HOME\bin` if set); the installer adds it to the user PATH.
+   Restart the shell or refresh its PATH using the directory printed by the
+   installer, then run `hallouminate --version` before continuing.
 
 3. **cargo binstall (if already installed):** `cargo binstall hallouminate`
    — fetches the same prebuilt via the Release's `dist-manifest.json`.
 
 4. **Source build (fallback; required on Intel macOS):** needs `cargo`
    (<https://rustup.rs>) and `protoc` (`brew install protobuf` on macOS,
-   `sudo apt-get install -y protobuf-compiler` on Debian/Ubuntu). Then:
+   `sudo apt-get install -y protobuf-compiler` on Debian/Ubuntu, or
+   `choco install protoc` on Windows with Chocolatey). On Windows x64, also
+   install the MSVC Rust toolchain and Visual Studio C++ Build Tools with the
+   Windows SDK. Then:
 
    ```sh
    cargo install hallouminate --locked
    ```
 
    This compiles native dependencies and takes a few minutes. Cargo installs
-   to `~/.cargo/bin`, which must be on PATH.
+   to `~/.cargo/bin` by default, which must be on PATH.
 
 ## Phase 3 — Make the MCP tools available
 
@@ -145,8 +165,10 @@ plugin route when available:
   stdio.
 
 The hallouminate MCP tools (`ground`, `add_markdown`, `read_markdown`,
-etc.) appear after the harness reloads its plugins or MCP servers. If they have
-not loaded in this session, use the CLI for the remaining phases.
+etc.) appear after the harness reloads its plugins or MCP servers. On Windows,
+fully restart the harness from a new shell or another process with the updated
+user PATH. If the tools have not loaded in this session, use the CLI for the
+remaining phases.
 
 Every MCP tool call takes a required `cwd` argument: the absolute path of
 your own active checkout. In a git worktree, this can differ from the
@@ -201,8 +223,9 @@ an existing wiki.
 
 **Narrate the first daemon spawn.** The first `hallouminate index` / `ground` /
 `serve` after install auto-spawns a background daemon — the single owner of the
-LanceDB ground directory; CLI and MCP talk to it over a Unix socket. Tell the
-user this once so the background process isn't a surprise, and where to look:
+LanceDB ground directory. CLI and MCP talk to it over a Unix socket on macOS
+and Linux or an account-restricted named pipe on Windows. Tell the user this
+once so the background process isn't a surprise, and where to look:
 `hallouminate daemon status` / `stop` / `restart`, with early-startup errors
 landing in `~/.local/state/hallouminate/daemon-bootstrap.log`. The README's
 "How the daemon works" section has the full lifecycle.

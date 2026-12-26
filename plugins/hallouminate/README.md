@@ -24,15 +24,18 @@ starts the same workflow.
 
 The `install` skill walks you from zero to a working wiki:
 
-1. **Platform check** — prebuilt targets, with loud fallbacks for Intel macOS
-   (source build) and Windows (unsupported, #48).
+1. **Platform check** — prebuilt targets on Apple Silicon macOS, x64/arm64
+   Linux and x64 Windows. Intel macOS requires a source build.
 2. **Install** — prebuilt-binary cascade: `npm install -g hallouminate`
-   (preferred) → `hallouminate-installer.sh` → `cargo binstall` →
+   (preferred) → `hallouminate-installer.sh` (macOS/Linux) or
+   `hallouminate-installer.ps1` (Windows) → `cargo binstall` →
    `cargo install --locked` source fallback. No Rust toolchain or `protoc`
-   needed on supported targets.
+   needed on supported prebuilt targets. Windows requires the
+   [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 3. **MCP** — the bundled `.mcp.json` registers `hallouminate serve`
    declaratively; `claude mcp add --scope user` survives as the user-scope
-   fallback.
+   fallback. After a Windows install, restart the harness from an environment
+   with the updated user PATH.
 4. **Config** — `hallouminate config init` + `validate`.
 5. **Socratic discovery** — asks where the wiki should live, what to capture
    first, who reads it, and how to handle git.
