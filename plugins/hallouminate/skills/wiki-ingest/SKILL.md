@@ -22,10 +22,9 @@ harness's original directory. Pass the same `cwd` to every call in this skill.
   material into atomic claims, decides route vs.
   merge vs. overwrite vs. new, judges contradictions, and writes the final entries.
   Every judgment call lives here.
-- **Locators = haiku-tier** (the cheapest model). One sub-agent per candidate
-  claim/topic runs `ground` to find the nearest existing page and returns the
-  match, its similarity score, and relevant lines. Locators do not draft or check
-  drafts.
+- **Locators = lightweight sub-agents.** One per atomic claim runs `ground` to
+  find the nearest existing page and returns the match, its similarity score,
+  and relevant lines. Locators do not draft or check drafts.
 - **Optional source drafting:** A new source page alone can use a separate drafter
   and checker. Both are read-only. Follow the check in Phase 4 before any write.
 
@@ -122,12 +121,13 @@ yet located a page. Phase 3 binds the expected corpus-relative page and required
 frozen probe after it decides the claim. Drafting and the repair pass must use these unchanged
 probes; do not generate them from the finished prose.
 
-## Phase 2 — Locate (haiku, parallel)
+## Phase 2 — Locate (parallel)
 
-Dispatch one fresh-context, read-only, haiku-tier sub-agent per atomic claim, all **in a single
-message** so they run in parallel (for example Claude `Agent(...)`, Codex `spawn_agent`, OMP
-`task(...)`). When the host has no sub-agent tool, the root runs the same contract inline for
-each claim. Each sub-agent follows this contract:
+Dispatch one fresh-context, read-only locator per atomic claim in parallel. Use the
+lowest-cost model the harness offers that can call `ground` and `read_markdown`.
+If model selection is unavailable, use the harness's default sub-agent if it has
+both tools. If no suitable sub-agent is available, the root runs the same contract
+inline for each claim. Each locator follows this contract:
 
 > Run `ground { query: "<claim topic>", corpus: "<corpus>", top_files: 3, chunks_per_file: 3, cwd }`.
 > Return the best-matching existing page: its **corpus-relative path**, the file-level
