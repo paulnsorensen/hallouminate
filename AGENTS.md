@@ -4,10 +4,16 @@ Project-specific guidance for coding agents working in `hallouminate`.
 
 ## Local verification
 
-Use `just verify` as the canonical local gate. With no arguments it runs the
-full fmt, clippy, build, and test sequence. Route focused Cargo checks through
-the same lease, for example `just verify cargo test -p hallouminate --test it
-verification_gate`. `just ci` and `just llm` are compatibility routes.
+Run only tests that exercise the changed code. For bug fixes, show the
+focused test failing before the fix and passing after it. Skip local
+checks for prose-only changes.
+
+Leave the full suite and repository-wide checks to CI. Do not run
+`just verify` without arguments, `just ci`, or `just llm` locally unless
+explicitly requested. Keep mandatory hooks enabled.
+
+Route focused Cargo checks through the verification lease, for example
+`just verify cargo test -p hallouminate --test it verification_gate`.
 
 Never launch raw compiler/linker-heavy Cargo gates concurrently in this
 repository or its linked worktrees. Nested reviewers must wait for the active
