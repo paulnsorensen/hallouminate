@@ -110,7 +110,7 @@ query and authoring workflows use strong reasoning roots with focused fan-out.
   search per sub-question; the opus root synthesizes and verifies citations.
 - **`wiki-ingest`** — fold new sources/facts into an existing wiki: route to
   the page each claim extends, merge, create-new only when novel, and never
-  blend contradictions. Haiku locates via `ground`; the opus root decides
+  blend contradictions. Lightweight locators use `ground`; the root decides
   and writes.
 - **`wiki-harvest-memory`** — explicit invocation only. Curate durable,
   repository-specific facts from local Claude Code or Codex memories, require
