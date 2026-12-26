@@ -22,17 +22,13 @@ without any global install — the first run pays the binary download.
 ## Prebuilt-binary installer
 
 Same prebuilts without npm — downloads `hallouminate` for your platform and
-adds it to your PATH:
+adds it to your PATH. On macOS and Linux:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.sh | sh
 ```
 
-Verify it:
-
-```sh
-hallouminate --version
-```
+Verify the installation with `hallouminate --version`.
 
 Prebuilt binaries are published for each release:
 
@@ -46,14 +42,26 @@ Prebuilt binaries are published for each release:
 Re-run the one-liner any time to upgrade to the latest release. On Intel Mac,
 or an older glibc, build from source with cargo below.
 
-On Windows, `npx hallouminate --help` uses the matching ZIP release. A native
-PowerShell installer is also available:
+### Windows (x64)
+
+Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+The npm package uses the matching Windows ZIP release. Alternatively, run the
+native installer in PowerShell (no WSL or Rust toolchain required):
 
 ```powershell
 irm https://github.com/paulnsorensen/hallouminate/releases/latest/download/hallouminate-installer.ps1 | iex
 ```
 
-Windows binaries require the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+The installer adds its installation directory (normally `$HOME\.cargo\bin` or
+`$env:CARGO_HOME\bin` if set) to your user PATH. Open a new PowerShell window
+to pick up the change and verify the installation:
+
+```powershell
+hallouminate --version
+```
+
+Restart your MCP client after installation so it inherits the updated PATH
+and can launch `hallouminate serve`. Windows ARM64 has no native prebuilt.
 
 ## From crates.io
 
@@ -75,8 +83,8 @@ cost of compiling native dependencies (a few minutes).
 cargo install hallouminate --locked
 ```
 
-The binary installs to `~/.cargo/bin/hallouminate` (make sure that's on your
-PATH).
+The binary installs to `~/.cargo/bin/hallouminate` (`hallouminate.exe` on
+Windows) by default. Make sure `~/.cargo/bin` is on your PATH.
 
 ## From source
 
@@ -88,7 +96,8 @@ cd hallouminate
 cargo build --release
 ```
 
-The binary lands in `target/release/hallouminate`.
+The binary lands in `target/release/hallouminate` (`target/release/hallouminate.exe`
+on Windows).
 
 ## Install for your harness
 
