@@ -899,6 +899,22 @@ async fn lifecycle_commands_without_daemon_write_unavailable_rows() {
     }
 }
 
+/// Writes the config of a [`DaemonProcess`]: a store under `root`, no
+/// embeddings, and the TOML text `extra`. Returns the XDG config home.
+pub(crate) fn write_daemon_config(root: &Path, extra: &str) -> PathBuf {
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(xdg.join("hallouminate")).expect("mkdir config dir");
+    std::fs::write(
+        xdg.join("hallouminate/config.toml"),
+        format!(
+            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n{extra}",
+            toml_path(&root.join("ground"))
+        ),
+    )
+    .expect("write baseline config");
+    xdg
+}
+
 /// A `hallouminate daemon` child process on an isolated socket.
 pub(crate) struct DaemonProcess {
     child: Child,
@@ -1025,16 +1041,7 @@ async fn acceptance_demonstration_joins_rows_on_request_id() {
         "# Config layering\n\nThe repository config layering merges the repo layer over the XDG baseline.\n",
     )
     .expect("write wiki page");
-    let xdg = tmp.path().join("xdg");
-    std::fs::create_dir_all(xdg.join("hallouminate")).expect("mkdir config dir");
-    std::fs::write(
-        xdg.join("hallouminate/config.toml"),
-        format!(
-            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n",
-            toml_path(&tmp.path().join("ground"))
-        ),
-    )
-    .expect("write baseline config");
+    let xdg = write_daemon_config(tmp.path(), "");
     // `Mcp` points its child at this state home; the daemon shares it.
     let state_home = xdg.join("state-home");
     let daemon = DaemonProcess::start(tmp.path(), &xdg, &state_home).await;
@@ -1082,16 +1089,7 @@ async fn disabled_log_daemon_process_writes_no_row() {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".hallouminate")).expect("mkdir repo layer");
     std::fs::write(repo.join(".hallouminate/config.toml"), "").expect("write repo layer");
-    let xdg = tmp.path().join("xdg");
-    std::fs::create_dir_all(xdg.join("hallouminate")).expect("mkdir config dir");
-    std::fs::write(
-        xdg.join("hallouminate/config.toml"),
-        format!(
-            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n\n[logging]\noperations = false\n",
-            toml_path(&tmp.path().join("ground"))
-        ),
-    )
-    .expect("write baseline config");
+    let xdg = write_daemon_config(tmp.path(), "\n[logging]\noperations = false\n");
     let state_home = tmp.path().join("state-home");
     let daemon = DaemonProcess::start(tmp.path(), &xdg, &state_home).await;
 
@@ -1130,16 +1128,7 @@ async fn clean_stop_writes_queued_daemon_rows_before_exit() {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".hallouminate")).expect("mkdir repo layer");
     std::fs::write(repo.join(".hallouminate/config.toml"), "").expect("write repo layer");
-    let xdg = tmp.path().join("xdg");
-    std::fs::create_dir_all(xdg.join("hallouminate")).expect("mkdir config dir");
-    std::fs::write(
-        xdg.join("hallouminate/config.toml"),
-        format!(
-            "[storage]\nground_dir = {}\n\n[embeddings]\nenabled = false\n",
-            toml_path(&tmp.path().join("ground"))
-        ),
-    )
-    .expect("write baseline config");
+    let xdg = write_daemon_config(tmp.path(), "");
     let state_home = tmp.path().join("state-home");
     let daemon =
         DaemonProcess::start_with_env(tmp.path(), &xdg, &state_home, &[(WRITE_DELAY_ENV, "1000")])

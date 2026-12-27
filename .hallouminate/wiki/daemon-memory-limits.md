@@ -19,10 +19,11 @@ the whole process.
 ## Cause 1: the allocator keeps freed memory
 
 The memory allocator of the operating system does not return all freed memory
-of the daemon. glibc creates up to eight heaps for each CPU, which is 192 on a
-machine with 24 CPUs. Each heap keeps the freed memory of one search or index
-run for later use. This is why the same work used 6.3 GB with 24 CPUs and
-2.8 GB with 4 CPUs.
+of the hallouminate daemon. glibc creates up to eight heaps for each CPU, which
+is 192 on a machine with 24 CPUs. Each heap keeps the freed memory of one search
+or index run for later use. This is why the same work used 6.3 GB with 24 CPUs
+and 2.8 GB with 4 CPUs. Users of Lance reported the same growth, and Lance
+closed the report without a fix.[^lance-issue]
 
 - Linux with glibc: the `hallouminate` binary uses jemalloc as its global
   allocator.[^allocator] The feature `unprefixed_malloc_on_supported_platforms`
@@ -35,11 +36,11 @@ run for later use. This is why the same work used 6.3 GB with 24 CPUs and
 
 ## Cause 2: the LanceDB caches keep entries of replaced files
 
-LanceDB caches index and metadata parts for each file, and its default limits
-are 6 GiB and 1 GiB. Each write replaces index files. The entries of the old
-files stay in the cache until the limit evicts them, so in a daemon that
-indexes all day the caches grow far beyond the size of the store. Lance has no
-plan to change this.[^lance-issue]
+In the hallouminate daemon, LanceDB caches index and metadata parts for each
+file, and its default limits are 6 GiB and 1 GiB. Each write replaces index
+files. The entries of the old files stay in the cache until the limit evicts
+them, so in a daemon that indexes all day the caches grow far beyond the size
+of the store.
 
 The adapter opens LanceDB with its own `Session`, which limits the index cache
 to 512 MB and the metadata cache to 128 MB.[^caches] The limits apply to each
@@ -48,14 +49,15 @@ for each.
 
 ## One of the two fixes is not enough on Linux
 
-With only the cache limits, glibc still keeps freed memory. With only jemalloc,
-the caches still grow: a replay with 400 rounds reached 2.1 GB and was still
-rising.
+On Linux the hallouminate daemon needs both jemalloc and the LanceDB cache
+limits to keep its memory low. With only the cache limits, glibc still keeps
+freed memory. With only jemalloc, the caches still grow: a replay with 400
+rounds reached 2.1 GB and was still rising.
 
 ## Measurements
 
-One replay round is 16 searches, 4 at a time, and one file edit that the
-daemon reindexes.
+The memory of the hallouminate daemon was measured with a replay. One replay
+round is 16 searches, 4 at a time, and one file edit that the daemon reindexes.
 
 Linux x86-64 with 24 CPUs, both daemons at the same time, 1,000 rounds:
 
@@ -83,6 +85,8 @@ MB:[^replay]
   same idle result: 2099, 1427 and 753 MB.
 - Windows: the cache limits bring almost the whole gain, so the daemon has only
   these limits. The last column includes a rejected call, see below.
+- Memory can rise for a short time after the load ends. Linux x86-64 with the
+  allocator fix used 1644 MB after 30 s idle, and 984 MB after 120 s.
 - Do not compare the mean search time of single runs on these runners. It
   depends mostly on how long the daemon indexes during the run.
 
@@ -92,19 +96,21 @@ Windows.
 
 ## Rejected alternatives
 
-Measured on Linux and rejected:
+Other ways to limit the memory of the hallouminate daemon were measured and
+rejected. The Linux figures are the memory after 250 replay rounds (200 for
+`malloc_trim`) with 24 CPUs and the LanceDB cache limits, where jemalloc used
+1.0 to 1.2 GB:
 
 - `MALLOC_ARENA_MAX`, set by each user: the default must work without setup.
-- A built-in limit of 16 glibc heaps: 2.4 GB where jemalloc used 1.2 GB.
+- A built-in limit of 16 glibc heaps: 2.4 GB.
+- mimalloc: 3.5 to 4.6 GB.
 - `malloc_trim` every 30 seconds: 2.7 GB. Before glibc 2.44 it does not return
   the memory of every heap.[^trim]
-- mimalloc: 3.5 to 4.6 GB.
 
-Measured on Windows and rejected:
-
-- `HeapSetInformation` with `HeapOptimizeResources` every 30
-  seconds:[^heap-optimize] at most 80 MB less than the cache limits alone. That
-  gain does not justify the unsafe code.
+On Windows, `HeapSetInformation` with `HeapOptimizeResources` every 30
+seconds[^heap-optimize] was measured in the 750-round replay above. It saved at
+most 80 MB more than the cache limits alone in an idle daemon, and under load
+there was no clear difference. That gain does not justify the unsafe code.
 
 ## Related
 
@@ -116,7 +122,7 @@ Measured on Windows and rejected:
 [^features]: `tikv-jemallocator` in `crates/hallouminate/Cargo.toml`.
 [^release]: `crates/hallouminate-daemon/src/memory_release.rs`.
 [^heap-optimize]: <https://support.microsoft.com/help/3073576> describes the retention and the call.
-[^lance-issue]: <https://github.com/lance-format/lance/issues/7242>, closed as not planned.
+[^lance-issue]: <https://github.com/lance-format/lance/issues/7242>, closed as not planned. It reports the glibc heaps of the Python package.
 [^caches]: `INDEX_CACHE_BYTES` and `METADATA_CACHE_BYTES` in `crates/hallouminate-adapters/src/lance.rs`.
 [^replay]: Workflow run <https://github.com/paulnsorensen/hallouminate/actions/runs/52085336991> of PR #1012. The script is `.github/temp/memory_replay.py` at commit `76318611`; it was deleted before the merge.
 [^trim]: <https://sourceware.org/bugzilla/show_bug.cgi?id=30769>.
