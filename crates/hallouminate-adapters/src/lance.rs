@@ -38,6 +38,15 @@ const META_FILENAME: &str = "meta.toml";
 const STORE_LOCK_FILENAME: &str = "store.lock";
 /// Separate advisory guard proving that `store.lock` metadata is current.
 const STORE_LOCK_DIAGNOSTICS_FILENAME: &str = "store.lock.diagnostics";
+/// Memory limit of LanceDB's index cache, which defaults to 6 GiB.
+///
+/// Each write replaces index files, and the entries of the replaced files stay
+/// cached until the limit evicts them. In a long-running daemon the cache can
+/// therefore grow far beyond the size of the store.
+const INDEX_CACHE_BYTES: usize = 512 << 20;
+/// Memory limit of LanceDB's metadata cache, which defaults to 1 GiB and grows
+/// like [`INDEX_CACHE_BYTES`].
+const METADATA_CACHE_BYTES: usize = 128 << 20;
 
 /// Diagnostic metadata written into a successfully acquired store lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1534,7 +1543,10 @@ impl LanceStore {
         let uri = ground_dir.to_str().ok_or_else(|| {
             HallouminateError::Config(format!("non-utf8 ground dir: {}", ground_dir.display()))
         })?;
+        let session =
+            lancedb::Session::new(INDEX_CACHE_BYTES, METADATA_CACHE_BYTES, Arc::default());
         let connection = lancedb::connect(uri)
+            .session(Arc::new(session))
             .execute()
             .await
             .map_err(map_lance_err)?;
@@ -3487,6 +3499,29 @@ mod tests {
             assert_ne!(
                 *embedding_thread, runtime_thread,
                 "embedding must run on Tokio's blocking pool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_store_limits_the_lancedb_caches_of_both_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+
+        for table in [&store.table, &store.files] {
+            let dataset = table.dataset().expect("local table");
+            let dataset = dataset.get().await.expect("open dataset");
+            let caches = dataset.session().cache_diagnostics();
+            assert_eq!(
+                caches.index.backend.capacity_bytes,
+                Some(INDEX_CACHE_BYTES as u64)
+            );
+            assert_eq!(
+                caches.metadata.backend.capacity_bytes,
+                Some(METADATA_CACHE_BYTES as u64)
             );
         }
     }

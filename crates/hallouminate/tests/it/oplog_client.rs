@@ -900,7 +900,7 @@ async fn lifecycle_commands_without_daemon_write_unavailable_rows() {
 }
 
 /// A `hallouminate daemon` child process on an isolated socket.
-struct DaemonProcess {
+pub(crate) struct DaemonProcess {
     child: Child,
     socket: PathBuf,
     log: PathBuf,
@@ -919,7 +919,7 @@ impl DaemonProcess {
 
     /// Starts the daemon like [`Self::start`], with the extra environment
     /// variables `env`.
-    async fn start_with_env(
+    pub(crate) async fn start_with_env(
         root: &Path,
         xdg: &Path,
         state_home: &Path,
@@ -960,6 +960,12 @@ impl DaemonProcess {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Self { child, socket, log }
+    }
+
+    /// Returns the process ID of the running daemon.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id().expect("daemon is running")
     }
 
     /// Stops the daemon with `hallouminate daemon stop` and waits for the

@@ -9,6 +9,10 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.0...HEAD)
 
+### Fixed
+
+- Daemon: memory use no longer grows to several gigabytes on a busy machine; LanceDB caches are limited to 640 MB, Linux builds for glibc use the jemalloc allocator, and on macOS and Windows the daemon returns freed memory to the system every 30 seconds
+
 ## [0.15.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.0) - 2026-12-25
 
 ### Added
