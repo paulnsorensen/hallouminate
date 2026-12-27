@@ -9,11 +9,12 @@ sources:
 ---
 # Daemon memory limits
 
-A busy daemon used 6 to 10 GB although it needed about 1 GB. Two causes add up:
-the memory allocator kept freed memory, and the LanceDB caches kept entries of
-files that no longer existed. The daemon now limits the caches on every
-platform, uses jemalloc on Linux, and asks macOS and Windows to take freed
-memory back. No user has to set a limit.
+A busy daemon on Linux used 6 to 10 GB although it needed about 1 GB. Two
+causes add up: the memory allocator kept freed memory, and the LanceDB caches
+kept entries of files that no longer existed. The daemon now limits the caches
+of each store on every platform, uses jemalloc on Linux, and asks macOS and
+Windows to take freed memory back. No user has to set a limit. None of this is
+a hard limit for the whole process.
 
 ## Cause 1: the allocator keeps freed memory
 
@@ -41,7 +42,9 @@ indexes all day the caches grow far beyond the size of the store. Lance has no
 plan to change this.[^lance-issue]
 
 The adapter opens LanceDB with its own `Session`, which limits the index cache
-to 512 MB and the metadata cache to 128 MB.[^caches]
+to 512 MB and the metadata cache to 128 MB.[^caches] The limits apply to each
+store. A daemon that serves more than one `ground_dir` has one set of caches
+for each.
 
 ## One of the two fixes is not enough
 
