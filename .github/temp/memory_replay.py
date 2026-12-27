@@ -25,8 +25,8 @@ SOURCES = {"wiki": ".hallouminate/wiki", "docs": "docs", "plugins": "plugins"}
 SEARCHES = 16
 SAMPLE_ROUNDS = 10
 MAX_SECONDS = 30 * 60
-# Two release intervals of the daemon.
-IDLE_SECONDS = 60
+# Four release intervals of the daemon.
+IDLE_SECONDS = (0, 30, 60, 120)
 MB = 1024 * 1024
 
 
@@ -189,6 +189,7 @@ def replay(label, binary, rounds, env, work, files, daemon):
         if daemon.poll() is not None:
             raise SystemExit(f"{label}: the daemon exited with {daemon.returncode}")
         return memory_mb(daemon)
+
     rng = random.Random(7)
     samples = {}
     latencies = []
@@ -208,9 +209,12 @@ def replay(label, binary, rounds, env, work, files, daemon):
             path = rng.choice(files[rng.choice(sorted(files))])
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n## Round {number}\n\nEdit {rng.random()} for the watcher.\n")
-    time.sleep(IDLE_SECONDS)
-    idle = sample()
-    print(f"{label} after {IDLE_SECONDS} s idle: {idle:.0f} MB", flush=True)
+    idle = {}
+    stopped = time.monotonic()
+    for seconds in IDLE_SECONDS:
+        time.sleep(max(0, stopped + seconds - time.monotonic()))
+        idle[seconds] = sample()
+        print(f"{label} after {seconds} s idle: {idle[seconds]:.0f} MB", flush=True)
     return {
         "label": label,
         "samples": samples,
@@ -228,7 +232,8 @@ def summary(out):
     print("| Round | " + " | ".join(result["label"] for result in results) + " |")
     print("|---|" + "---|" * len(results))
     rows = [(number, [result["samples"].get(number) for result in results]) for number in rounds[::5]]
-    rows.append((f"after {IDLE_SECONDS} s idle", [result["idle"] for result in results]))
+    for seconds in map(str, IDLE_SECONDS):
+        rows.append((f"after {seconds} s idle", [result["idle"][seconds] for result in results]))
     rows.append(("highest", [max(result["samples"].values()) for result in results]))
     rows.append(("mean search, ms", [result["mean_ms"] for result in results]))
     rows.append(("failed searches", [result["failures"] for result in results]))
