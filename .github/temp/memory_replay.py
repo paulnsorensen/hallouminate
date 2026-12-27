@@ -24,7 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 SOURCES = {"wiki": ".hallouminate/wiki", "docs": "docs", "plugins": "plugins"}
 SEARCHES = 16
 SAMPLE_ROUNDS = 10
-MAX_SECONDS = 30 * 60
+MAX_SECONDS = 50 * 60
 # Four release intervals of the daemon.
 IDLE_SECONDS = (0, 30, 60, 120)
 MB = 1024 * 1024
@@ -235,6 +235,7 @@ def summary(out):
     for seconds in map(str, IDLE_SECONDS):
         rows.append((f"after {seconds} s idle", [result["idle"][seconds] for result in results]))
     rows.append(("highest", [max(result["samples"].values()) for result in results]))
+    rows.append(("mean", [statistics.fmean(result["samples"].values()) for result in results]))
     rows.append(("mean search, ms", [result["mean_ms"] for result in results]))
     rows.append(("failed searches", [result["failures"] for result in results]))
     rows.append(("rounds completed", [result["rounds"] for result in results]))

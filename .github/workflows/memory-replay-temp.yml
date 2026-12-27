@@ -23,7 +23,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BASELINE: v0.15.0
-  ROUNDS: "250"
+  ROUNDS: "750"
 
 jobs:
   # The job name, the cache key and the compiler variables equal those of
