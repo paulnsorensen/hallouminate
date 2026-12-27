@@ -154,6 +154,8 @@ def run(label, binary, rounds, out):
         raise SystemExit("the daemon could not return freed memory")
     if result["failures"]:
         raise SystemExit(f"{result['failures']} searches failed")
+    if result["rounds"] < rounds:
+        raise SystemExit(f"only {result['rounds']} of {rounds} rounds ran within the time limit")
 
 
 def replay(label, binary, rounds, env, work, files, daemon):
@@ -183,6 +185,10 @@ def replay(label, binary, rounds, env, work, files, daemon):
             print(query, done.stderr[-500:], flush=True)
         return done.returncode, (time.monotonic() - begin) * 1000
 
+    def sample():
+        if daemon.poll() is not None:
+            raise SystemExit(f"{label}: the daemon exited with {daemon.returncode}")
+        return memory_mb(daemon)
     rng = random.Random(7)
     samples = {}
     latencies = []
@@ -191,10 +197,10 @@ def replay(label, binary, rounds, env, work, files, daemon):
     with ThreadPoolExecutor(4) as pool:
         for number in range(rounds + 1):
             if number % SAMPLE_ROUNDS == 0:
-                samples[number] = memory_mb(daemon)
+                samples[number] = sample()
                 elapsed = time.monotonic() - started
                 print(f"{label} round {number}: {samples[number]:.0f} MB, {elapsed:.0f} s", flush=True)
-                if elapsed > MAX_SECONDS:
+                if number == rounds or elapsed > MAX_SECONDS:
                     break
             for code, latency in pool.map(ground, rng.choices(queries, k=SEARCHES)):
                 failures += code != 0
@@ -203,7 +209,7 @@ def replay(label, binary, rounds, env, work, files, daemon):
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n## Round {number}\n\nEdit {rng.random()} for the watcher.\n")
     time.sleep(IDLE_SECONDS)
-    idle = memory_mb(daemon)
+    idle = sample()
     print(f"{label} after {IDLE_SECONDS} s idle: {idle:.0f} MB", flush=True)
     return {
         "label": label,
@@ -211,6 +217,7 @@ def replay(label, binary, rounds, env, work, files, daemon):
         "idle": idle,
         "mean_ms": statistics.fmean(latencies),
         "failures": failures,
+        "rounds": number,
     }
 
 
@@ -225,6 +232,7 @@ def summary(out):
     rows.append(("highest", [max(result["samples"].values()) for result in results]))
     rows.append(("mean search, ms", [result["mean_ms"] for result in results]))
     rows.append(("failed searches", [result["failures"] for result in results]))
+    rows.append(("rounds completed", [result["rounds"] for result in results]))
     for name, values in rows:
         cells = ["" if value is None else f"{value:.0f}" for value in values]
         print(f"| {name} | " + " | ".join(cells) + " |")
