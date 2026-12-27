@@ -46,22 +46,45 @@ to 512 MB and the metadata cache to 128 MB.[^caches] The limits apply to each
 store. A daemon that serves more than one `ground_dir` has one set of caches
 for each.
 
-## One of the two fixes is not enough
+## One of the two fixes is not enough on Linux
 
-With only the cache limit, glibc still keeps freed memory. With only jemalloc,
+With only the cache limits, glibc still keeps freed memory. With only jemalloc,
 the caches still grow: a replay with 400 rounds reached 2.1 GB and was still
 rising.
 
-## Measured on Linux
+## Measurements
 
 One replay round is 16 searches, 4 at a time, and one file edit that the
-daemon reindexes. The machine had 24 CPUs. Both daemons ran at the same time,
-for 1,000 rounds.
+daemon reindexes.
+
+Linux x86-64 with 24 CPUs, both daemons at the same time, 1,000 rounds:
 
 | Build | Memory at the end | After 30 s idle | Mean search |
 |---|---|---|---|
 | Before | 8289 MB, still rising | 8318 MB | 218 ms |
 | jemalloc and cache limits | 1293 to 2012 MB, flat | 1154 MB | 192 ms |
+
+GitHub runners with 3 or 4 CPUs, one daemon after the other, 750 rounds, in
+MB:[^replay]
+
+| System | Moment | v0.15.0 | Cache limits only | Both fixes |
+|---|---|---|---|---|
+| Linux x86-64 | highest under load | 3018 | 2766 | 1520 |
+| Linux x86-64 | 120 s idle | 3017 | 2718 | 984 |
+| Linux ARM | highest under load | 2978 | 2686 | 1947 |
+| Linux ARM | 120 s idle | 2971 | 2651 | 1080 |
+| macOS ARM | highest under load | 2504 | 2680 | 2899 |
+| macOS ARM | 120 s idle | 2264 | 1767 | 928 |
+| Windows x86-64 | highest under load | 1461 | 1020 | 1082 |
+| Windows x86-64 | 120 s idle | 1343 | 836 | 759 |
+
+- macOS: the call lowers only the memory of an idle daemon. Under load all three
+  builds move between 0.4 and 2.9 GB. An earlier run with 250 rounds gave the
+  same idle result: 2099, 1427 and 753 MB.
+- Windows: the cache limits bring almost the whole gain. The call adds at most
+  80 MB.
+- Do not compare the mean search time of single runs on these runners. It
+  depends mostly on how long the daemon indexes during the run.
 
 Count the memory that belongs to the process alone: `RssAnon` plus `VmSwap` in
 `/proc/<pid>/status` on Linux, `footprint <pid>` on macOS, and private bytes on
@@ -89,4 +112,5 @@ rejected:
 [^release]: `crates/hallouminate-daemon/src/memory_release.rs`. Microsoft describes the retention and the call at <https://support.microsoft.com/help/3073576>.
 [^lance-issue]: <https://github.com/lance-format/lance/issues/7242>, closed as not planned.
 [^caches]: `INDEX_CACHE_BYTES` and `METADATA_CACHE_BYTES` in `crates/hallouminate-adapters/src/lance.rs`.
+[^replay]: Workflow run <https://github.com/paulnsorensen/hallouminate/actions/runs/52085336991> of PR #1012. The script is `.github/temp/memory_replay.py` at commit `76318611`; it was deleted before the merge.
 [^trim]: <https://sourceware.org/bugzilla/show_bug.cgi?id=30769>.
