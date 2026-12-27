@@ -12,9 +12,9 @@ sources:
 A busy daemon on Linux used 6 to 10 GB although it needed about 1 GB. Two
 causes add up: the memory allocator kept freed memory, and the LanceDB caches
 kept entries of files that no longer existed. The daemon now limits the caches
-of each store on every platform, uses jemalloc on Linux, and asks macOS and
-Windows to take freed memory back. No user has to set a limit. None of this is
-a hard limit for the whole process.
+of each store on every platform, uses jemalloc on Linux, and asks macOS to take
+freed memory back. No user has to set a limit. None of this is a hard limit for
+the whole process.
 
 ## Cause 1: the allocator keeps freed memory
 
@@ -28,10 +28,10 @@ run for later use. This is why the same work used 6.3 GB with 24 CPUs and
   allocator.[^allocator] The feature `unprefixed_malloc_on_supported_platforms`
   also replaces `malloc` for ONNX Runtime, which is C++ code.[^features]
   `background_threads` returns freed memory while the daemon is idle.
-- macOS and Windows: the daemon asks the system allocator every 30 seconds to
-  return freed memory.[^release] macOS has `malloc_zone_pressure_relief` for
-  this, and Windows has `HeapSetInformation` with `HeapOptimizeResources`.
-- musl Linux: nothing. No release uses musl.
+- macOS: the daemon calls `malloc_zone_pressure_relief` every 30 seconds, which
+  asks the system allocator to return freed memory.[^release]
+- Windows and musl Linux: nothing. Windows does not need it, and no release uses
+  musl.
 
 ## Cause 2: the LanceDB caches keep entries of replaced files
 
@@ -67,7 +67,7 @@ Linux x86-64 with 24 CPUs, both daemons at the same time, 1,000 rounds:
 GitHub runners with 3 or 4 CPUs, one daemon after the other, 750 rounds, in
 MB:[^replay]
 
-| System | Moment | v0.15.0 | Cache limits only | Both fixes |
+| System | Moment | v0.15.0 | Cache limits only | With the allocator fix |
 |---|---|---|---|---|
 | Linux x86-64 | highest under load | 3018 | 2766 | 1520 |
 | Linux x86-64 | 120 s idle | 3017 | 2718 | 984 |
@@ -81,8 +81,8 @@ MB:[^replay]
 - macOS: the call lowers only the memory of an idle daemon. Under load all three
   builds move between 0.4 and 2.9 GB. An earlier run with 250 rounds gave the
   same idle result: 2099, 1427 and 753 MB.
-- Windows: the cache limits bring almost the whole gain. The call adds at most
-  80 MB.
+- Windows: the cache limits bring almost the whole gain, so the daemon has only
+  these limits. The last column includes a rejected call, see below.
 - Do not compare the mean search time of single runs on these runners. It
   depends mostly on how long the daemon indexes during the run.
 
@@ -92,14 +92,19 @@ Windows.
 
 ## Rejected alternatives
 
-These other fixes for the memory of the daemon were measured on Linux and
-rejected:
+Measured on Linux and rejected:
 
 - `MALLOC_ARENA_MAX`, set by each user: the default must work without setup.
 - A built-in limit of 16 glibc heaps: 2.4 GB where jemalloc used 1.2 GB.
 - `malloc_trim` every 30 seconds: 2.7 GB. Before glibc 2.44 it does not return
   the memory of every heap.[^trim]
 - mimalloc: 3.5 to 4.6 GB.
+
+Measured on Windows and rejected:
+
+- `HeapSetInformation` with `HeapOptimizeResources` every 30
+  seconds:[^heap-optimize] at most 80 MB less than the cache limits alone. That
+  gain does not justify the unsafe code.
 
 ## Related
 
@@ -109,7 +114,8 @@ rejected:
 
 [^allocator]: `ALLOCATOR` in `crates/hallouminate/src/main.rs`.
 [^features]: `tikv-jemallocator` in `crates/hallouminate/Cargo.toml`.
-[^release]: `crates/hallouminate-daemon/src/memory_release.rs`. Microsoft describes the retention and the call at <https://support.microsoft.com/help/3073576>.
+[^release]: `crates/hallouminate-daemon/src/memory_release.rs`.
+[^heap-optimize]: <https://support.microsoft.com/help/3073576> describes the retention and the call.
 [^lance-issue]: <https://github.com/lance-format/lance/issues/7242>, closed as not planned.
 [^caches]: `INDEX_CACHE_BYTES` and `METADATA_CACHE_BYTES` in `crates/hallouminate-adapters/src/lance.rs`.
 [^replay]: Workflow run <https://github.com/paulnsorensen/hallouminate/actions/runs/52085336991> of PR #1012. The script is `.github/temp/memory_replay.py` at commit `76318611`; it was deleted before the merge.

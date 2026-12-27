@@ -11,7 +11,7 @@ for each release window.
 
 ### Fixed
 
-- Daemon: a busy daemon holds much less memory on Linux, where it could grow to several gigabytes; each index store limits its LanceDB caches to 640 MB, Linux builds for glibc use the jemalloc allocator, and on macOS and Windows the daemon asks the system every 30 seconds to take back freed memory
+- Daemon: a busy daemon holds much less memory on Linux, where it could grow to several gigabytes; each index store limits its LanceDB caches to 640 MB, Linux builds for glibc use the jemalloc allocator, and on macOS the daemon asks the system every 30 seconds to take back freed memory
 
 ## [0.15.0](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.0) - 2026-12-25
 
