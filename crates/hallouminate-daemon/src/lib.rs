@@ -29,6 +29,8 @@ mod framing;
 mod ipc;
 mod lifecycle;
 mod maintenance;
+#[cfg(target_os = "macos")]
+mod memory_release;
 pub mod oplog;
 mod pressure;
 mod report;

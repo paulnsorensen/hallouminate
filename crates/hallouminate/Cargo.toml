@@ -31,6 +31,10 @@ chrono.workspace = true
 schemars.workspace = true
 rmcp = { version = "3.0", features = ["server", "macros", "transport-io", "schemars"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# Unprefixed, so that the linked C++ code (ONNX Runtime) uses jemalloc too.
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
+
 [target.'cfg(windows)'.dependencies]
 same-file = "1"
 

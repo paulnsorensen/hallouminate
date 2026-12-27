@@ -9,6 +9,8 @@ mod cross_repo_union;
 mod daemon;
 mod fixture_e2e;
 mod ground_lexical_fallback;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod heap;
 mod lancedb_integration;
 mod mcp_serve;
 mod model_mismatch;

@@ -163,6 +163,8 @@ async fn serve_with_config(
         });
     }
     spawn_watchdog(&state, trip_path, Box::new(|| std::process::abort()));
+    #[cfg(target_os = "macos")]
+    super::memory_release::spawn_memory_release(state.shutdown_token().clone());
     let (result, shutdown_deadline): (anyhow::Result<()>, Instant) =
         match serve_on_listener(&state, socket_path, IDLE_READ_TIMEOUT).await {
             Ok(deadline) => (Ok(()), deadline),
