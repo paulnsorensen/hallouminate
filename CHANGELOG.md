@@ -7,7 +7,13 @@ GitHub release notes for this project ship only install/download links, not
 change descriptions, so entries below are condensed from merged PR titles
 for each release window.
 
-## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.0...HEAD)
+## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.1...HEAD)
+
+## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
+
+### Changed
+
+- Dependencies: notify 9.0.1
 
 ### Fixed
 
