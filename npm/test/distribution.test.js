@@ -422,6 +422,13 @@ pub fn sync(path: &Path) -> bool {
 }
 `;
 
+const PLATFORM_MODULE = `#[cfg(windows)]
+mod platform {
+    pub fn first() {}
+
+${RUST.match(/pub fn shared[\s\S]*?\n}\n/)[0].replace(/^(?=.)/gm, "    ")}}
+`;
+
 test("Windows job runs for Windows-affected changes", { skip: process.platform === "win32" }, () => {
   const lib = "crates/hallouminate/src/lib.rs";
   const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
@@ -430,11 +437,15 @@ test("Windows job runs for Windows-affected changes", { skip: process.platform =
     "platform code removed": [{ [lib]: RUST }, { [lib]: RUST.replace(/^ +#\[cfg\(windows\)\]\n.*\n/m, "") }],
     "platform code added": [{ [lib]: RUST }, { [lib]: `${RUST}\n#[cfg(unix)]\nfn only_unix() {}\n` }],
     "new file with platform code": [{}, { [lib]: RUST }],
+    "function with a wrapped platform attribute": [RUST, RUST.replace("== 10", "== 11")].map((text) => ({ [lib]: text.replace("#[cfg(windows)]", "#[cfg(any(\n        windows,\n        miri\n    ))]") })),
+    "function in a platform module": [{ [lib]: PLATFORM_MODULE }, { [lib]: PLATFORM_MODULE.replace("fourth = 4", "fourth = 5") }],
     "Windows module": [{ "crates/a/src/transport/windows.rs": "fn pipe() {}\n" }, { "crates/a/src/transport/windows.rs": "fn pipe() { }\n" }],
     "crate manifest": [{}, { "crates/a/Cargo.toml": "[package]\n" }],
     "lock file": [{}, { "Cargo.lock": "version = 4\n" }],
     "verification script": [{}, { "scripts/verify.py": "\n" }],
     "Windows job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace("timeout-minutes: 90", "timeout-minutes: 91") }],
+    "workflow environment": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/^  CARGO_TERM_COLOR: always$/m, "  CARGO_TERM_COLOR: never") }],
+    "workflow permissions": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/^  contents: read$/m, "  contents: none") }],
     "affected file after an unaffected file": [{ "README.md": "a\n" }, { "README.md": "b\n", "rust-toolchain.toml": "[toolchain]\n" }],
   };
   for (const [name, [before, after]] of Object.entries(cases)) {
@@ -449,8 +460,10 @@ test("Windows job is skipped for other changes", { skip: process.platform === "w
   const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
   const cases = {
     "function without platform code": [{ [lib]: RUST }, { [lib]: RUST.replace("first = 1", "first = 5") }],
+    "function after a platform module": [{ [lib]: `${PLATFORM_MODULE}\n${RUST}` }, { [lib]: `${PLATFORM_MODULE}\n${RUST.replace("first = 1", "first = 5")}` }],
     "new file without platform code": [{}, { [lib]: "pub fn shared() {}\n" }],
     "pin bump in another job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/nextest@[0-9.]+/, "nextest@9.9.9") }],
+    "workflow schedule": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/cron: "[^"]*"/, 'cron: "1 1 * * *"') }],
     "npm launcher": [{}, { "npm/run.js": "\n" }],
     "plugin and docs": [{}, { "plugins/hallouminate/plugin.json": "{}\n", "README.md": "a\n" }],
     "fuzz target": [{}, { "fuzz/Cargo.toml": "\n", "fuzz/fuzz_targets/a.rs": RUST }],

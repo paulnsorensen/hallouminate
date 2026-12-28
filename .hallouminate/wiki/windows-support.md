@@ -43,9 +43,9 @@ The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just ver
 
 - On a pull request and on a push to `main`, `setup` runs the Windows job only when the diff touches Windows-affected code (`windows_affected` in `ci.yml`). Each other path skips it. A diff that Git cannot read runs every job.
 - Windows-affected code is one of these:
-  - A Rust change whose function or surrounding item has platform code: `cfg` with `windows` or `unix`, `target_os`, `std::os::`, `windows_sys`, `winapi`, or `MAIN_SEPARATOR`. A Rust file with `windows` in its path always counts.
+  - A Rust change whose function has platform code, or whose enclosing item has a platform attribute (`#[cfg(windows)] mod x`). Platform code is `cfg` with `windows` or `unix`, `target_os`, `std::os::`, `windows_sys`, `winapi`, or `MAIN_SEPARATOR`. A Rust file with `windows` in its path always counts.
   - A crate manifest, `Cargo.lock`, `rust-toolchain.toml`, or `.cargo/`. A release bump changes these files, so each release commit gets a Windows run.
-  - The Windows job in `ci.yml`, `justfile`, `scripts/verify.py`, or `tests/bdd/tokenizer.toml`. An action bump in another job of `ci.yml` does not count.
+  - The Windows job in `ci.yml` or the top-level `env`, `permissions`, and `defaults` that it inherits, `justfile`, `scripts/verify.py`, or `tests/bdd/tokenizer.toml`. An action bump in another job of `ci.yml` does not count.
 - The daily schedule (05:23 UTC) and `workflow_dispatch` always run Windows. A Rust change with no platform code near it can still break Windows, for example with a `/`-only path in a new test. That break shows first in the daily run. To check a branch early, run `gh workflow run ci.yml --ref <branch>`.
 - Why the filter is narrow: before 2026-12-28, every Rust file and every `ci.yml` change ran Windows. A replay of the new filter over the runs since 2026-12-07 skips 106 of 195 successful pull request runs (about 50 of 108 hours). Seven of the 10 failed pull request runs were intermittent tests on action bumps, and the filter skips those. It keeps the three failed runs on Rust or dependency changes.
 - The job limit is 90 minutes. A run with no build cache takes about 60 minutes, because `just verify` builds with one Cargo job. A job cancelled at the limit saves no cache, so each later run is cold too.

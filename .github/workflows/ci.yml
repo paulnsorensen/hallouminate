@@ -166,28 +166,55 @@ jobs:
 
           # Rust code that differs by platform. The Windows build can break when
           # a changed function, or the item around the change, has this code.
-          platform_code='cfg(_attr)?!?\(.*(windows|unix)|target_(os|family|env)|std::os::|windows_sys|winapi|MAIN_SEPARATOR'
+          platform_code='cfg(_attr)?!?\([^][;{}]*(windows|unix)|target_(os|family|env)|std::os::|windows_sys|winapi|MAIN_SEPARATOR'
           attributes="$(mktemp)" patch="$(mktemp)" list="$(mktemp)"
           # Git needs this driver to find the function around a Rust change.
           echo '*.rs diff=rust' >"$attributes"
 
-          windows_job() {
-            git show "$1:.github/workflows/ci.yml" | awk '/^  windows:$/ { on = 1; print; next } /^  [^ ]/ { on = 0 } on'
+          # Read a diff of the whole file. For each change inside an item with a
+          # platform attribute, print the attribute. This finds a function in
+          # `#[cfg(windows)] mod x`, where the function has no platform code.
+          # rustfmt aligns the last line of an item with its attribute.
+          gating_attributes() {
+            awk '
+              { text = substr($0, 2); match(text, /^ */); indent = RLENGTH }
+              gate == "" && (attribute != "" || text ~ /^ *#\[cfg/) {
+                if (attribute == "") start = indent
+                attribute = attribute text
+                if (text !~ /\]/) next
+                if (attribute ~ /windows|unix|target_(os|family|env)/) { gate = attribute; level = start }
+                attribute = ""
+                next
+              }
+              gate != "" && /^[+-]/ { print gate }
+              gate != "" && text ~ /[^ ]/ && (indent < level || (indent == level && text ~ /^ *[}]|[;,]$/)) { gate = "" }'
+          }
+
+          # The Windows job and the top-level settings that it inherits.
+          windows_config() {
+            git show "$1:.github/workflows/ci.yml" | awk '
+              /^[^ #]/ { top = $1; on = (top ~ /^(env|permissions|defaults):$/) }
+              top == "jobs:" && /^  [^ ]/ { on = /^  windows:$/ }
+              on'
           }
 
           # Return 0 when the change to this path can break the Windows job.
           windows_affected() {
             case "$1" in
-              # Only the Windows job itself, not a pin bump in another job.
-              .github/workflows/ci.yml) ! cmp -s <(windows_job "$base") <(windows_job HEAD) ;;
+              # Only the config of the Windows job, not a pin bump in another job.
+              .github/workflows/ci.yml) ! cmp -s <(windows_config "$base") <(windows_config HEAD) ;;
               fuzz/*) return 1 ;;
               Cargo.toml | */Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/*) return 0 ;;
               justfile | scripts/verify.py | tests/bdd/tokenizer.toml) return 0 ;;
               *windows*.rs) return 0 ;;
               *.rs)
-                git -c core.attributesFile="$attributes" diff --no-renames --function-context \
-                  "$base" HEAD -- ":(literal)$1" >"$patch" || return 0
-                grep -qE "$platform_code" "$patch"
+                {
+                  git -c core.attributesFile="$attributes" diff --no-renames --function-context \
+                    "$base" HEAD -- ":(literal)$1" &&
+                    git diff --no-renames --unified=1000000 "$base" HEAD -- ":(literal)$1" | gating_attributes
+                } >"$patch" || return 0
+                # One line, because rustfmt wraps a long attribute.
+                grep -qE "$platform_code" <<<"$(tr '\n' ' ' <"$patch")"
                 ;;
               *) return 1 ;;
             esac
