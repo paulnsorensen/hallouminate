@@ -113,3 +113,5 @@
 
 - 2026-12-07 · dependency-logjam-prevention · new-page · dependency-update-policy.md · the December 2026 advisory log-jam, the bans-only required deny check, the non-blocking advisories job, the re-check issue, the Renovate security and lockfile settings, and Dependabot limited to security updates.
 - 2026-12-07 · dependency-logjam-prevention · merged · index.md · listed dependency-update-policy.
+
+- 2026-12-28 · scope-windows-verification · merged · windows-support.md · the Windows CI job runs only for Windows-affected code, on pull requests and on pushes to `main`; the daily run is the backstop.

@@ -41,9 +41,13 @@ Each rule below caused a compile error or a test failure when `main`'s Unix-only
 
 The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just verify` on `windows-2025`: fmt, clippy with warnings denied, build, and tests. The required check `build & test` needs the jobs `setup`, `build-test-matrix`, `windows`, `verification-lease`, and `npm-installer`. It fails when one of them fails or is cancelled. A skip passes only when `setup` succeeded and chose to skip that job.
 
-- On a pull request, `setup` runs the Windows job only when the diff (`git diff HEAD^1 HEAD` on the PR merge commit) touches a path that is not in its safe list (`windows_safe` in `ci.yml`). The safe list holds docs, `site/`, the wiki, skill text, other workflow files, and the Python BDD tooling. Every other path, `ci.yml` itself, and any error run Windows. The account runs at most 20 jobs at once, and this job took 14 of them on 2026-12-07.
-- A push to `main`, the daily schedule (05:23 UTC), and `workflow_dispatch` always run Windows. A Windows-only break from a safe-listed path therefore shows first on `main` or in the daily run.
-
+- On a pull request and on a push to `main`, `setup` runs the Windows job only when the diff touches Windows-affected code (`windows_affected` in `ci.yml`). Each other path skips it. A diff that Git cannot read runs every job.
+- Windows-affected code is one of these:
+  - A Rust change whose function or surrounding item has platform code: `cfg` with `windows` or `unix`, `target_os`, `std::os::`, `windows_sys`, `winapi`, or `MAIN_SEPARATOR`. A Rust file with `windows` in its path always counts.
+  - A crate manifest, `Cargo.lock`, `rust-toolchain.toml`, or `.cargo/`. A release bump changes these files, so each release commit gets a Windows run.
+  - The Windows job in `ci.yml`, `justfile`, `scripts/verify.py`, or `tests/bdd/tokenizer.toml`. An action bump in another job of `ci.yml` does not count.
+- The daily schedule (05:23 UTC) and `workflow_dispatch` always run Windows. A Rust change with no platform code near it can still break Windows, for example with a `/`-only path in a new test. That break shows first in the daily run. To check a branch early, run `gh workflow run ci.yml --ref <branch>`.
+- Why the filter is narrow: before 2026-12-28, every Rust file and every `ci.yml` change ran Windows. A replay of the new filter over the runs since 2026-12-07 skips 106 of 195 successful pull request runs (about 50 of 108 hours). Seven of the 10 failed pull request runs were intermittent tests on action bumps, and the filter skips those. It keeps the three failed runs on Rust or dependency changes.
 - The job limit is 90 minutes. A run with no build cache takes about 60 minutes, because `just verify` builds with one Cargo job. A job cancelled at the limit saves no cache, so each later run is cold too.
 - `protoc` comes from `arduino/setup-protoc`. On 2026-11-29 the Chocolatey feed returned 504 and `choco install` exited 0 with nothing installed.
 - The job fetches the tokenizer once and runs the tests with `HF_HUB_OFFLINE=1`.
@@ -71,4 +75,4 @@ The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just ver
 - [[operations-log-implementation]] — the log writer whose torn-row repair needed the truncation fix.
 - [[per-process-log-files]] — the log rotation that needed the truncation fix.
 
-_Source: PRs #621, #622, #623, #624; CI runs 46312456826 (all Windows tests), 46301664624 (release archive), 46318227984 (Windows MSVC verification); issue #846 · Updated: 2026-11-30 · Supersedes: —_
+_Source: PRs #621, #622, #623, #624; CI runs 46312456826 (all Windows tests), 46301664624 (release archive), 46318227984 (Windows MSVC verification); issue #846; `.github/workflows/ci.yml` · Updated: 2026-12-28 · Supersedes: —_

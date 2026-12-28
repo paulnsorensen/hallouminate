@@ -360,3 +360,117 @@ test("AC-20 required build gate passes only success or a chosen skip", { skip: p
   assert.equal(passes({ SETUP: "failure", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "", WANT_LEASE: "", WANT_NPM: "" }), false);
   assert.equal(passes({ SETUP: "cancelled", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "false", WANT_LEASE: "false", WANT_NPM: "false" }), false);
 });
+
+const CI_YML = path.join(__dirname, "../../.github/workflows/ci.yml");
+
+// Commits `before`, then `after`, and runs the real `setup` filter script on
+// that diff. A null file is absent. Returns the outputs of the step.
+function pickJobs(before, after, { event = "pull_request", beforeSha } = {}) {
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const block = ci.match(/^      - id: pick\n[\s\S]*?^        run: \|\n((?:          .*\n|\n)+)/m)[1];
+  const script = block.replace(/^ {10}/gm, "");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-pick-"));
+  try {
+    const repo = path.join(root, "repo");
+    const output = path.join(root, "output");
+    fs.mkdirSync(repo);
+    const git = (...args) => run("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: repo }).trim();
+    const commit = (files) => {
+      for (const [name, text] of Object.entries(files)) {
+        const file = path.join(repo, name);
+        fs.rmSync(file, { force: true });
+        if (text === null) continue;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text);
+      }
+      git("add", "-A");
+      git("commit", "--quiet", "--allow-empty", "--no-verify", "-m", "change");
+      return git("rev-parse", "HEAD");
+    };
+    git("init", "--quiet");
+    const first = commit({ "seed.txt": "seed\n", ...before });
+    for (const files of [after].flat()) commit(files);
+    run("bash", ["-c", script], {
+      cwd: repo,
+      env: { ...process.env, EVENT_NAME: event, BEFORE: beforeSha ?? first, LABELS: "[]", GITHUB_OUTPUT: output },
+    });
+    return Object.fromEntries(fs.readFileSync(output, "utf8").trim().split("\n").map((line) => line.split(/=(.*)/s)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const RUST = `use std::path::Path;
+
+pub fn shared() -> u32 {
+    let first = 1;
+    let second = 2;
+    let third = 3;
+    let fourth = 4;
+    first + second + third + fourth
+}
+
+pub fn sync(path: &Path) -> bool {
+    let ready = path.exists();
+    #[cfg(windows)]
+    let ready = ready && path.is_dir();
+    let first = 1;
+    let second = 2;
+    let third = 3;
+    let fourth = 4;
+    ready && first + second + third + fourth == 10
+}
+`;
+
+test("Windows job runs for Windows-affected changes", { skip: process.platform === "win32" }, () => {
+  const lib = "crates/hallouminate/src/lib.rs";
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const cases = {
+    "function with platform code": [{ [lib]: RUST }, { [lib]: RUST.replace("== 10", "== 11") }],
+    "platform code removed": [{ [lib]: RUST }, { [lib]: RUST.replace(/^ +#\[cfg\(windows\)\]\n.*\n/m, "") }],
+    "platform code added": [{ [lib]: RUST }, { [lib]: `${RUST}\n#[cfg(unix)]\nfn only_unix() {}\n` }],
+    "new file with platform code": [{}, { [lib]: RUST }],
+    "Windows module": [{ "crates/a/src/transport/windows.rs": "fn pipe() {}\n" }, { "crates/a/src/transport/windows.rs": "fn pipe() { }\n" }],
+    "crate manifest": [{}, { "crates/a/Cargo.toml": "[package]\n" }],
+    "lock file": [{}, { "Cargo.lock": "version = 4\n" }],
+    "verification script": [{}, { "scripts/verify.py": "\n" }],
+    "Windows job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace("timeout-minutes: 90", "timeout-minutes: 91") }],
+    "affected file after an unaffected file": [{ "README.md": "a\n" }, { "README.md": "b\n", "rust-toolchain.toml": "[toolchain]\n" }],
+  };
+  for (const [name, [before, after]] of Object.entries(cases)) {
+    for (const event of ["pull_request", "push"]) {
+      assert.equal(pickJobs(before, after, { event }).windows, "true", `${name} on ${event}`);
+    }
+  }
+});
+
+test("Windows job is skipped for other changes", { skip: process.platform === "win32" }, () => {
+  const lib = "crates/hallouminate/src/lib.rs";
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const cases = {
+    "function without platform code": [{ [lib]: RUST }, { [lib]: RUST.replace("first = 1", "first = 5") }],
+    "new file without platform code": [{}, { [lib]: "pub fn shared() {}\n" }],
+    "pin bump in another job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/nextest@[0-9.]+/, "nextest@9.9.9") }],
+    "npm launcher": [{}, { "npm/run.js": "\n" }],
+    "plugin and docs": [{}, { "plugins/hallouminate/plugin.json": "{}\n", "README.md": "a\n" }],
+    "fuzz target": [{}, { "fuzz/Cargo.toml": "\n", "fuzz/fuzz_targets/a.rs": RUST }],
+  };
+  for (const [name, [before, after]] of Object.entries(cases)) {
+    for (const event of ["pull_request", "push"]) {
+      assert.equal(pickJobs(before, after, { event }).windows, "false", `${name} on ${event}`);
+    }
+  }
+});
+
+test("Windows job covers whole pushes and fails open", { skip: process.platform === "win32" }, () => {
+  const docs = { "README.md": "a\n" };
+  assert.equal(pickJobs({}, [{ "Cargo.lock": "version = 4\n" }, docs], { event: "push" }).windows, "true");
+  assert.equal(pickJobs({}, docs, { event: "push", beforeSha: "0".repeat(40) }).windows, "true");
+  assert.equal(pickJobs({}, {}).windows, "true");
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    assert.deepEqual(pickJobs({}, docs, { event }), { os: '["ubuntu-latest","macos-latest"]', windows: "true", npm: "true", lease: "true" });
+  }
+  // A push to main still runs the npm installer and verification lease jobs.
+  assert.deepEqual(pickJobs({}, docs, { event: "push" }), { os: '["ubuntu-latest","macos-latest"]', windows: "false", npm: "true", lease: "true" });
+  assert.deepEqual(pickJobs({}, docs), { os: '["ubuntu-latest"]', windows: "false", npm: "false", lease: "false" });
+});
