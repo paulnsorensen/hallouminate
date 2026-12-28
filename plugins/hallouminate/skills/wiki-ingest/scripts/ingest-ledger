@@ -9,7 +9,7 @@ uses only the standard library and needs Python 3.11 or later.
 
 from __future__ import annotations
 
-import difflib
+import argparse
 import hashlib
 import inspect
 import json
@@ -17,11 +17,8 @@ import math
 import os
 import re
 import sys
-import tempfile
-import traceback
-from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import NoReturn
 from urllib.parse import urlsplit, urlunsplit
 
 SOURCE_ID_LENGTH = 16
@@ -352,167 +349,52 @@ def title_rank(ground_json: Path, *, expect: str) -> dict[str, object]:
     return {"rank": rank, "top3": paths[:TOP_RANKED], "status": "ok" if rank == 1 else "warning"}
 
 
-class Command(NamedTuple):
-    """A handler and its flags; the first flag is also the positional argument."""
-
-    handler: Callable[..., dict[str, object]]
-    usage: str
-    flags: dict[str, type]
-    required: tuple[str, ...]
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise CliError(message)
 
 
-COMMANDS = {
-    "check": Command(check, "[OPTIONS] SOURCE", {"--source": Path, "--ledger": Path}, ("--source",)),
-    "source-key": Command(
-        source_key, "[OPTIONS] SOURCES-DIR", {"--sources-dir": Path, "--url": str, "--slug": str}, ("--sources-dir",)
-    ),
-    "title-rank": Command(
-        title_rank, "--expect STR GROUND-JSON", {"--ground-json": Path, "--expect": str}, ("--ground-json", "--expect")
-    ),
-}
-HELP_FLAGS = frozenset({"--help", "-h"})
-VERSION_FLAG = "--version"
-VERSION = "0.0.0"
-# Accepted anywhere and ignored: agents pass them by habit.
-IGNORED_FLAGS = frozenset({"--json", "--full"})
+def parse_args() -> argparse.Namespace:
+    parser = Parser(
+        prog="ingest-ledger",
+        description="Check the wiki-ingest log.md ledger, source-page identity, and source-title rank.",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(metavar="COMMAND", required=True)
+    subparsers = {}
+    for name, handler in (("check", check), ("source-key", source_key), ("title-rank", title_rank)):
+        description = inspect.getdoc(handler)
+        subparsers[name] = commands.add_parser(
+            name,
+            help=description.splitlines()[0],
+            description=description,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            allow_abbrev=False,
+        )
+        subparsers[name].set_defaults(handler=handler)
+    subparsers["check"].add_argument("source", type=Path)
+    subparsers["check"].add_argument("--ledger", type=Path)
+    subparsers["source-key"].add_argument("sources_dir", type=Path)
+    subparsers["source-key"].add_argument("--url")
+    subparsers["source-key"].add_argument("--slug")
+    subparsers["title-rank"].add_argument("ground_json", type=Path)
+    subparsers["title-rank"].add_argument("--expect", required=True)
+    return parser.parse_args()
 
 
-def is_option(token: str) -> bool:
-    """Report whether TOKEN is an option; a negative number is a value."""
-    if not token.startswith("-"):
-        return False
-    try:
-        float(token)
-    except ValueError:
-        return True
-    return False
-
-
-def closest(word: str, candidates: list[str]) -> str | None:
-    return next(iter(difflib.get_close_matches(word, candidates, n=1)), None)
-
-
-def unknown_option(option: str, command: Command) -> CliError:
-    message = f"Unknown option: {option}."
-    if not option.startswith("--") and len(option) > 2:
-        return CliError(f"{message} {option[:2]} is not a recognized option.")
-    match = closest(option, list(command.flags))
-    return CliError(f"{message} Did you mean {match}?" if match else message)
-
-
-def bind(name: str, options: list[str], operands: list[str]) -> dict[str, object]:
-    """Return the handler arguments. OPERANDS are the tokens after `--`."""
-    command = COMMANDS[name]
-    needs_value = 'Command "{}" parameter {} requires an argument.'
-    values: dict[str, str] = {}
-    loose: list[str] = []
-    tokens = iter(options)
-    for token in tokens:
-        typed, equals, value = token.partition("=")
-        flag = typed.replace("_", "-")
-        if flag not in command.flags:
-            loose.append(token)
-            continue
-        if not equals:
-            value = next(tokens, "-")
-            if is_option(value):
-                raise CliError(needs_value.format(name, typed))
-        if flag in values:
-            raise CliError(f"Parameter {flag} specified multiple times.")
-        values[flag] = value
-
-    positional = next(iter(command.flags))
-    if positional not in values:
-        if loose and is_option(loose[0]):
-            raise unknown_option(loose[0], command)
-        source = loose or operands
-        if source:
-            values[positional] = source.pop(0)
-    loose += operands
-    for flag in command.required:
-        if flag not in values:
-            message = needs_value.format(name, flag)
-            match = closest(flag, [token for token in loose if is_option(token)])
-            raise CliError(f"{message} Did you mean {flag} instead of {match}?" if match else message)
-    for token in loose:
-        if is_option(token):
-            raise unknown_option(token.partition("=")[0], command)
-    if loose:
-        raise CliError(f"Unused Tokens: {loose}.")
-    return {flag[2:].replace("-", "_"): command.flags[flag](value) for flag, value in values.items()}
-
-
-def help_text(name: str | None) -> str:
-    if name is None:
-        lines = [
-            "Usage: ingest-ledger COMMAND",
-            "",
-            "Check the wiki-ingest log.md ledger, source-page identity, and source-title rank.",
-            "",
-            "Commands:",
-        ]
-        for command_name, command in COMMANDS.items():
-            summary = inspect.getdoc(command.handler).splitlines()[0]
-            lines.append(f"  {command_name:<11} {summary}")
-    else:
-        command = COMMANDS[name]
-        lines = [f"Usage: ingest-ledger {name} {command.usage}", "", inspect.getdoc(command.handler), "", "Parameters:"]
-        for index, (flag, kind) in enumerate(command.flags.items()):
-            label = f"{flag[2:].upper()} {flag}" if index == 0 else f"{flag} {'PATH' if kind is Path else 'STR'}"
-            lines.append(f"  {label:<25} [required]" if flag in command.required else f"  {label}")
-    return "\n".join([*lines, "", "--help (-h) shows this message. --version shows the version."])
-
-
-def respond(argv: list[str]) -> str:
-    """Run the command that ARGV names and return its stdout text."""
-    end = argv.index("--") if "--" in argv else len(argv)
-    options = [token for token in argv[:end] if token not in IGNORED_FLAGS]
-    wants_help = not HELP_FLAGS.isdisjoint(options)
-    if VERSION_FLAG in options and not wants_help:
-        return VERSION
-    words = [token for token in options if token not in HELP_FLAGS and token != VERSION_FLAG]
-    name = words[0] if words else None
-    if name is None and not options and end < len(argv):
-        name = "--"
-    if name is not None and name not in COMMANDS:
-        match = closest(name, list(COMMANDS))
-        hint = f' Did you mean "{match}"?' if match else ""
-        raise CliError(f'Unknown command "{name}".{hint} Available commands: {", ".join(COMMANDS)}.')
-    if wants_help:
-        return help_text(name)
-    if name is None:
-        raise CliError("command required")
-    return json.dumps(COMMANDS[name].handler(**bind(name, words[1:], argv[end + 1 :])), indent=2)
-
-
-def report(error: dict[str, object]) -> int:
-    print(json.dumps(error), file=sys.stderr)
-    return error["exit_code"]
-
-
-def report_unexpected(exc: Exception) -> int:
-    """Report EXC with the path of a file that holds its traceback, when that file can be written."""
-    error: dict[str, object] = {"error": f"{type(exc).__name__}: {exc}", "exit_code": 1}
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", errors="backslashreplace", prefix="ingest-ledger-", suffix=".traceback", delete=False
-        ) as handle:
-            handle.write(traceback.format_exc())
-        error["traceback"] = handle.name
-    except OSError:
-        pass
-    return report(error)
+def report(message: str, exit_code: int) -> int:
+    print(json.dumps({"error": message, "exit_code": exit_code}), file=sys.stderr)
+    return exit_code
 
 
 def main() -> int:
     try:
-        print(respond(sys.argv[1:]))
+        args = vars(parse_args())
+        print(json.dumps(args.pop("handler")(**args), indent=2))
     except CliError as exc:
-        return report({"error": str(exc), "exit_code": exc.exit_code})
-    except KeyboardInterrupt:
-        return report({"error": "interrupted", "exit_code": 130})
+        return report(str(exc), exc.exit_code)
     except Exception as exc:
-        return report_unexpected(exc)
+        return report(f"{type(exc).__name__}: {exc}", 1)
     return 0
 
 
