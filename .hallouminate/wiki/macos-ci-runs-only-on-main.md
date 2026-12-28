@@ -1,6 +1,6 @@
 # macOS CI runs only on main
 
-The CI `build & test` matrix runs macOS only on a push to `main` or on a PR with the `ci:macos` label. A PR without the label gets a green required check with no macOS leg. A macOS-only failure therefore shows first on `main`, after the merge. From 2026-11-26 to 2026-11-29, every `main` run failed this way while all PRs were green.
+The CI `build & test` matrix runs macOS only on a push to `main`, on the daily schedule, on `workflow_dispatch`, or on a PR with the `ci:macos` label. A PR without the label gets a green required check with no macOS leg. A macOS-only failure therefore shows first on `main`, after the merge. From 2026-11-26 to 2026-11-29, every `main` run failed this way while all PRs were green.
 
 Add the `ci:macos` label to a PR that touches paths, file systems, sockets, temporary directories, or process behavior. Check the `main` run after each merge.
 
@@ -9,7 +9,6 @@ Add the `ci:macos` label to a PR that touches paths, file systems, sockets, temp
 - The `setup` job in `.github/workflows/ci.yml` picks the OS list (the `os` output of its `pick` step). The same step picks the Windows job; see [[windows-support]].
 - A pull request gets `["ubuntu-latest"]`. A PR with the label `ci:macos`, and every other event, gets `["ubuntu-latest","macos-latest"]`.
 - The workflow has no `labeled` trigger since 2026-12-07. Dependabot adds its labels one by one after it opens a PR, and each label started one more full run on the same commit (five runs on PR #892). Adding `ci:macos` takes effect on the next push, or on a close and reopen.
-- A push to `main`, the daily schedule, and `workflow_dispatch` also run macOS.
 - Why: this keeps PR wall-clock time and macOS runner minutes down.
 
 ## Why the required check stays green
