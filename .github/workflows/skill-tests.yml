@@ -1,0 +1,39 @@
+# Tests for the scripts that skills ship (plugins/hallouminate/skills/*/scripts).
+# The tests run on Python 3.11, the oldest version that the skills support.
+name: skill-tests
+
+on:
+  pull_request:
+    paths:
+      - "plugins/hallouminate/skills/**"
+      - ".github/workflows/skill-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "plugins/hallouminate/skills/**"
+      - ".github/workflows/skill-tests.yml"
+  workflow_dispatch:
+
+# A new push to a PR cancels the older run. Runs on main never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ingest-ledger:
+    name: ingest-ledger CLI tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - name: ingest-ledger CLI tests
+        working-directory: plugins/hallouminate/skills/wiki-ingest
+        run: uv run --no-project --python 3.11 python -m unittest discover -s tests -v

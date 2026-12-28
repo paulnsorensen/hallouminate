@@ -9,13 +9,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "ingest_ledger.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "ingest-ledger"
 HELLO_ID = "64ec88ca00b268e5"
 
 
 def cli(*args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+    """Run the shipped script with no site-packages, so a third-party import fails every test."""
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
+        [sys.executable, "-I", "-S", str(SCRIPT), *args],
         input=stdin,
         capture_output=True,
         check=False,
@@ -538,6 +539,76 @@ class IngestLedgerTest(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"cannot read ledger", result.stderr)
 
+
+class ArgumentContractTest(CliCase):
+    def test_usage_errors_are_one_json_line(self) -> None:
+        commands = "Available commands: check, source-key, title-rank."
+        for args, message in (
+            ((), "command required"),
+            (("--json",), "command required"),
+            (("nope",), f'Unknown command "nope". {commands}'),
+            (("source_key",), f'Unknown command "source_key". Did you mean "source-key"? {commands}'),
+            (("check",), 'Command "check" parameter --source requires an argument.'),
+            (("check", "s.md", "--ledger"), 'Command "check" parameter --ledger requires an argument.'),
+            (("check", "s.md", "--ledger", "-"), 'Command "check" parameter --ledger requires an argument.'),
+            (("check", "s.md", "--nope=1"), "Unknown option: --nope."),
+            (("check", "s.md", "--led", "log.md"), "Unknown option: --led. Did you mean --ledger?"),
+            (("check", "s.md", "-ledger", "log.md"), "Unknown option: -ledger. -l is not a recognized option."),
+            (("check", "s.md", "log.md"), "Unused Tokens: ['log.md']."),
+            (("check", "s.md", "--ledger=a", "--ledger=b"), "Parameter --ledger specified multiple times."),
+            (("title-rank", "g.json"), 'Command "title-rank" parameter --expect requires an argument.'),
+            (
+                ("title-rank", "g.json", "--exp", "a.md"),
+                'Command "title-rank" parameter --expect requires an argument. Did you mean --expect instead of --exp?',
+            ),
+            (("source-key", "s", "--url", "a", "--slug", "b"), "pass --url or --slug, not both"),
+        ):
+            with self.subTest(args=args):
+                result = cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr.decode(), json.dumps({"error": message, "exit_code": 2}) + "\n")
+
+    def test_equivalent_argument_forms(self) -> None:
+        self.page("a.md", source_page("A", "Canonical source: https://a.example/x"))
+        sources = str(self.sources)
+        expected = self.key("--slug", "a")
+        self.assertEqual(expected["status"], "unique")
+        for args in (
+            ("source-key", "--slug=a", sources),
+            ("source-key", "--sources-dir", sources, "--slug", "a"),
+            ("source-key", f"--sources_dir={sources}", "--slug", "a"),
+            ("source-key", "--slug", "a", "--", sources),
+            ("--json", "source-key", sources, "--full", "--slug", "a"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.ok(*args), expected)
+
+    def test_help_and_version(self) -> None:
+        for args, usage in (
+            (("--help",), "Usage: ingest-ledger COMMAND"),
+            (("check", "-h"), "Usage: ingest-ledger check [OPTIONS] SOURCE"),
+            (("--help", "source-key"), "Usage: ingest-ledger source-key [OPTIONS] SOURCES-DIR"),
+            (("title-rank", "--help"), "Usage: ingest-ledger title-rank --expect STR GROUND-JSON"),
+            (("--version",), "0.0.0"),
+        ):
+            with self.subTest(args=args):
+                result = cli(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.decode().splitlines()[0], usage)
+
+    def test_unexpected_exception_reports_a_traceback_file(self) -> None:
+        path = self.root / "digits.json"
+        path.write_text('{"docs": {"/a": {"score": %s}}}' % ("1" * 5000), encoding="utf-8")
+        result = cli("title-rank", str(path), "--expect", "a")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        error = json.loads(result.stderr)
+        self.assertEqual(error["exit_code"], 1)
+        self.assertTrue(error["error"].startswith("ValueError: "), error)
+        saved = Path(error["traceback"])
+        self.addCleanup(saved.unlink)
+        self.assertIn("Traceback (most recent call last)", saved.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

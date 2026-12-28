@@ -9,6 +9,10 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.1...HEAD)
 
+### Changed
+
+- Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
+
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
 ### Changed
