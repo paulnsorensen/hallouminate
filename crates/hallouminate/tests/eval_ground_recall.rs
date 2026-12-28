@@ -1744,6 +1744,7 @@ fn wiki_ingest_helper_failure_blocks_the_source() {
     }
     for retired in [
         "uv run --locked --project",
+        "`uv` fallback",
         "ingest_ledger.py",
         "a launcher failure",
         "means the launcher",

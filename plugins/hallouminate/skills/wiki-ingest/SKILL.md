@@ -349,7 +349,7 @@ itself. Resolve a clash at most once per claim. Read every page that claims the 
 **Source pages first.** Write source pages before the topic pages that cite them:
 
 1. Write each new or changed source page in the write set. For each one with a canonical URL, run
-   `source-key --url` again, or its `uv` fallback. A slug source needs no second check, because
+   `source-key --url` again. A slug source needs no second check, because
    the pre-write lookup settled its identity.
    - The check passes when the result is `unique` and lists the page just written.
    - When the result is `clash`, resolve it with **Resolve a URL clash**.
