@@ -360,3 +360,156 @@ test("AC-20 required build gate passes only success or a chosen skip", { skip: p
   assert.equal(passes({ SETUP: "failure", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "", WANT_LEASE: "", WANT_NPM: "" }), false);
   assert.equal(passes({ SETUP: "cancelled", BUILD_TEST: "skipped", ...skipped, WANT_WINDOWS: "false", WANT_LEASE: "false", WANT_NPM: "false" }), false);
 });
+
+const CI_YML = path.join(__dirname, "../../.github/workflows/ci.yml");
+
+// Commits `before`, then `after`, and runs the real `setup` filter script on
+// that diff. A null file is absent. Returns the outputs of the step.
+// `lostBlob` names a file whose first version Git cannot read. `shallow` runs
+// the script in a depth 2 clone, like the CI checkout.
+function pickJobs(before, after, { event = "pull_request", beforeSha, lostBlob, shallow = false } = {}) {
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const block = ci.match(/^      - id: pick\n[\s\S]*?^        run: \|\n((?:          .*\n|\n)+)/m)[1];
+  const script = block.replace(/^ {10}/gm, "");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hallouminate-pick-"));
+  try {
+    const repo = path.join(root, "repo");
+    const output = path.join(root, "output");
+    fs.mkdirSync(repo);
+    const git = (...args) => run("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: repo }).trim();
+    const commit = (files) => {
+      for (const [name, text] of Object.entries(files)) {
+        const file = path.join(repo, name);
+        fs.rmSync(file, { force: true });
+        if (text === null) continue;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text);
+      }
+      git("add", "-A");
+      git("commit", "--quiet", "--allow-empty", "--no-verify", "-m", "change");
+      return git("rev-parse", "HEAD");
+    };
+    git("init", "--quiet");
+    const first = commit({ "seed.txt": "seed\n", ...before });
+    for (const files of [after].flat()) commit(files);
+    if (lostBlob) {
+      const blob = git("rev-parse", `${first}:${lostBlob}`);
+      fs.rmSync(path.join(repo, ".git/objects", blob.slice(0, 2), blob.slice(2)));
+    }
+    const checkout = shallow ? path.join(root, "shallow") : repo;
+    if (shallow) git("clone", "--quiet", "--depth=2", `file://${repo}`, checkout);
+    run("bash", ["-c", script], {
+      cwd: checkout,
+      env: { ...process.env, EVENT_NAME: event, BEFORE: beforeSha ?? first, LABELS: "[]", GITHUB_OUTPUT: output },
+    });
+    return Object.fromEntries(fs.readFileSync(output, "utf8").trim().split("\n").map((line) => line.split(/=(.*)/s)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const RUST = `use std::path::Path;
+
+pub fn shared() -> u32 {
+    let first = 1;
+    let second = 2;
+    let third = 3;
+    let fourth = 4;
+    first + second + third + fourth
+}
+
+pub fn sync(path: &Path) -> bool {
+    let ready = path.exists();
+    #[cfg(windows)]
+    let ready = ready && path.is_dir();
+    let first = 1;
+    let second = 2;
+    let third = 3;
+    let fourth = 4;
+    ready && first + second + third + fourth == 10
+}
+`;
+
+test("Windows job runs for Windows-affected changes", { skip: process.platform === "win32" }, () => {
+  const lib = "crates/hallouminate/src/lib.rs";
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const cases = {
+    "function with platform code": [{ [lib]: RUST }, { [lib]: RUST.replace("== 10", "== 11") }],
+    "platform code removed": [{ [lib]: RUST }, { [lib]: RUST.replace(/^ +#\[cfg\(windows\)\]\n.*\n/m, "") }],
+    "platform code added": [{ [lib]: RUST }, { [lib]: `${RUST}\n#[cfg(unix)]\nfn only_unix() {}\n` }],
+    "new file with platform code": [{}, { [lib]: RUST }],
+    "function with a wrapped platform attribute": [RUST, RUST.replace("== 10", "== 11")].map((text) => ({ [lib]: text.replace("#[cfg(windows)]", "#[cfg(any(\n        windows,\n        miri\n    ))]") })),
+    "Rust file with a NUL byte": [{ [lib]: `${RUST}// \0\n` }, { [lib]: `${RUST.replace("== 10", "== 11")}// \0\n` }],
+    "Rust files marked as binary": [{ ".gitattributes": "*.rs -diff\n", [lib]: RUST }, { [lib]: RUST.replace("== 10", "== 11") }],
+    "file name that Git quotes": [{}, { 'crates/a/src/quote".rs': RUST }],
+    "Windows module": [{ "crates/a/src/transport/windows.rs": "fn pipe() {}\n" }, { "crates/a/src/transport/windows.rs": "fn pipe() { }\n" }],
+    "Windows module renamed": [{ "crates/a/src/windows.rs": "fn pipe() {}\n" }, { "crates/a/src/windows.rs": null, "crates/a/src/pipe.rs": "fn pipe() {}\n" }],
+    "Windows job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace("timeout-minutes: 90", "timeout-minutes: 91") }],
+    "Windows job after a comment": ["90", "91"].map((limit) => ({ ".github/workflows/ci.yml": ci.replace(/^    timeout-minutes: 90$/m, `  # comment\n    timeout-minutes: ${limit}`) })),
+    "workflow environment": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/^  CARGO_TERM_COLOR: always$/m, "  CARGO_TERM_COLOR: never") }],
+    "workflow permissions": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/^  contents: read$/m, "  contents: none") }],
+    "affected file after an unaffected file": [{ "README.md": "a\n" }, { "README.md": "b\n", "rust-toolchain.toml": "[toolchain]\n" }],
+  };
+  for (const file of ["Cargo.toml", "Cargo.lock", "crates/a/Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml", "justfile", "scripts/verify.py", "tests/bdd/tokenizer.toml", ".gitattributes"]) {
+    cases[file] = [{}, { [file]: "\n" }];
+  }
+  // Each line is the only platform code in the changed function.
+  for (const code of [
+    "#[cfg(unix)]",
+    "#[cfg_attr(windows, allow(unused))]",
+    "let ready = ready && cfg!(windows);",
+    '#[cfg(target_os = "linux")]',
+    '#[cfg(target_family = "wasm")]',
+    '#[cfg(target_env = "msvc")]',
+    "use std::os::fd::AsFd;",
+    "windows_sys::call();",
+    "winapi_util::call();",
+    "let separator = std::path::MAIN_SEPARATOR;",
+  ]) {
+    cases[code] = [RUST, RUST.replace("== 10", "== 11")].map((text) => ({ [lib]: text.replace("#[cfg(windows)]", code) }));
+  }
+  for (const [name, [before, after]] of Object.entries(cases)) {
+    for (const event of ["pull_request", "push"]) {
+      assert.equal(pickJobs(before, after, { event }).windows, "true", `${name} on ${event}`);
+    }
+  }
+});
+
+test("Windows job is skipped for other changes", { skip: process.platform === "win32" }, () => {
+  const lib = "crates/hallouminate/src/lib.rs";
+  const ci = fs.readFileSync(CI_YML, "utf8").replace(/\r\n/g, "\n");
+  const cases = {
+    "function without platform code": [{ [lib]: RUST }, { [lib]: RUST.replace("first = 1", "first = 5") }],
+    "new file without platform code": [{}, { [lib]: "pub fn shared() {}\n" }],
+    "pin bump in another job": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/nextest@[0-9.]+/, "nextest@9.9.9") }],
+    "workflow schedule": [{ ".github/workflows/ci.yml": ci }, { ".github/workflows/ci.yml": ci.replace(/cron: "[^"]*"/, 'cron: "1 1 * * *"') }],
+    "npm launcher": [{}, { "npm/run.js": "\n" }],
+    "plugin and docs": [{}, { "plugins/hallouminate/plugin.json": "{}\n", "README.md": "a\n" }],
+    "fuzz target": [{}, { "fuzz/Cargo.toml": "\n", "fuzz/fuzz_targets/a.rs": RUST }],
+  };
+  for (const [name, [before, after]] of Object.entries(cases)) {
+    for (const event of ["pull_request", "push"]) {
+      assert.equal(pickJobs(before, after, { event }).windows, "false", `${name} on ${event}`);
+    }
+  }
+});
+
+test("Windows job covers whole pushes and fails open", { skip: process.platform === "win32" }, () => {
+  const docs = { "README.md": "a\n" };
+  const lib = "crates/hallouminate/src/lib.rs";
+  assert.equal(pickJobs({}, [{ "Cargo.lock": "version = 4\n" }, docs], { event: "push" }).windows, "true");
+  assert.equal(pickJobs({}, docs, { event: "push", beforeSha: "0".repeat(40) }).windows, "true");
+  assert.equal(pickJobs({}, {}).windows, "true");
+  // Git can list this file, but it cannot print the patch.
+  assert.equal(pickJobs({ [lib]: "fn a() {}\n" }, { [lib]: "fn b() {}\n" }, { lostBlob: lib }).windows, "true");
+  // The previous commit is not in a depth 2 checkout, so the script fetches it.
+  const pushes = [docs, { "README.md": "b\n" }, { "README.md": "c\n" }];
+  assert.equal(pickJobs({}, pushes, { event: "push", shallow: true }).windows, "false");
+  assert.equal(pickJobs({}, [{ "Cargo.lock": "version = 4\n" }, ...pushes], { event: "push", shallow: true }).windows, "true");
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    assert.deepEqual(pickJobs({}, docs, { event }), { os: '["ubuntu-latest","macos-latest"]', windows: "true", npm: "true", lease: "true" });
+  }
+  // A push to main still runs the npm installer and verification lease jobs.
+  assert.deepEqual(pickJobs({}, docs, { event: "push" }), { os: '["ubuntu-latest","macos-latest"]', windows: "false", npm: "true", lease: "true" });
+  assert.deepEqual(pickJobs({}, docs), { os: '["ubuntu-latest"]', windows: "false", npm: "false", lease: "false" });
+});

@@ -6,6 +6,10 @@ The release flow is scripted (`just prepare-release <ver>` → merge bump PR →
 
 Both `prepare-release` and `release` run `git fetch origin main --tags`, which **rejects** when the local `nightly` tag differs from remote ("would clobber existing tag") — and nightly moves every night, so a checkout older than a day always fails. Run `git fetch origin --tags --force` first. Why not fix the recipe: a plain `--tags` fetch refusing to clobber is git's safety default; forcing inside the recipe would silently move *release* tags too if they ever diverged.
 
+## `just release` needs a Windows result for the exact commit
+
+CI skips the Windows job on a push to `main` with no Windows-affected change ([[windows-support]]), so a green CI run does not prove Windows. `just release` therefore also checks that `Windows MSVC verification` succeeded in the latest CI run for HEAD. The bump commit changes `Cargo.toml`, so its own push runs Windows. If a later commit landed on `main` before the tag, the recipe can stop. Run `gh workflow run ci.yml --ref main`, wait for it, and run `just release` again.
+
 ## npm publish rides release.yml as a cargo-dist custom publish job
 
 Historical bug (fixed 2026-07-12): `publish-npm.yml` originally triggered on `release: published` and **never fired once** — release.yml publishes the GitHub Release with `GITHUB_TOKEN`, and GitHub suppresses workflow triggers from `GITHUB_TOKEN`-created events (v0.3.1 consequently never reached npm; only 0.3.0, published by hand, exists there).

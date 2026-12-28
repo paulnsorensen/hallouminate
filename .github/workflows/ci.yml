@@ -5,8 +5,9 @@ name: CI
 #   PR, and each label started one more full run on the same commit.
 # - A new push to a PR cancels the older run of that PR. Runs on main, on the
 #   schedule, and from workflow_dispatch get their own group and never cancel.
-# - `setup` decides from the PR diff which platform jobs can break. Pushes to
-#   main, the daily schedule, and workflow_dispatch run every job.
+# - `setup` decides from the diff which platform jobs can break. The Windows
+#   job runs only for a change to Windows-affected code, on PRs and on main.
+#   The daily schedule and workflow_dispatch run every job.
 on:
   push:
     branches: [main]
@@ -130,9 +131,11 @@ jobs:
     # Pick the build & test OS matrix and the platform jobs this run needs.
     # macOS: ubuntu on every event, macOS only off pull requests or on a PR
     # labeled `ci:macos`. The label takes effect on the next push or reopen.
-    # Windows, npm installer, and verification lease: every job off pull
-    # requests. On a pull request, only when the diff touches a path that can
-    # break that job. Any doubt runs the job.
+    # Windows: on a pull request or a push to main, only when the diff touches
+    # Windows-affected code. The daily run catches a break that the filter
+    # misses. npm installer and verification lease: every job off pull
+    # requests; on a pull request, only when the diff touches their paths.
+    # A diff that cannot be read runs every job.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -142,14 +145,16 @@ jobs:
       lease: ${{ steps.pick.outputs.lease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           persist-credentials: false
-          # HEAD is the PR merge commit. Depth 2 also fetches its parents.
+          # Depth 2 also fetches the parents of HEAD. On a PR, HEAD is the merge
+          # commit and its first parent is the base branch tip.
           fetch-depth: 2
       - id: pick
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
@@ -159,33 +164,63 @@ jobs:
             echo 'os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
           fi
 
-          # Return 0 when a change to this path cannot break the Windows job.
-          # ci.yml holds this filter, so a change to it runs Windows. Every
-          # path not listed here runs Windows: Rust sources, Cargo manifests
-          # and lockfile, toolchain and .cargo config, justfile, scripts/,
-          # npm/, eval/, plugin manifests, and new top-level directories.
-          windows_safe() {
+          # Rust code that differs by platform. A change to a function or item with
+          # this code can break the Windows build.
+          platform_code='cfg(_attr)?!?\([^][;{}]*(windows|unix)|target_(os|family|env)|std::os::|windows_sys|winapi|MAIN_SEPARATOR'
+          attributes="$(mktemp)" patch="$(mktemp)" list="$(mktemp)"
+          # Git needs this driver to find the function around a Rust change.
+          echo '*.rs diff=rust' >"$attributes"
+
+          # The Windows job and the top-level settings that it inherits.
+          windows_config() {
+            git show "$1:.github/workflows/ci.yml" | awk '
+              /^[^ #]/ { top = $1; on = (top ~ /^(env|permissions|defaults):$/) }
+              top == "jobs:" && /^  [^ #]/ { on = /^  windows:$/ }
+              on'
+          }
+
+          # Return 0 when the change to this path can break the Windows job.
+          windows_affected() {
             case "$1" in
-              .github/workflows/ci.yml | .github/actions/* | tests/bdd/tokenizer.toml) return 1 ;;
-              .github/* | site/* | docs/* | .hallouminate/wiki/* | plugins/hallouminate/skills/* \
-                | .agents/skills/* | .claude/* | .cheese/* | fuzz/* | npm-nightly/* | tests/bdd/*) return 0 ;;
-              pyproject.toml | uv.lock | renovate.json | deny.toml | dist-workspace.toml | LICENSE | .gitignore) return 0 ;;
-              */*) return 1 ;;
-              *.md) return 0 ;;
+              # Only the config of the Windows job, not a pin bump in another job.
+              .github/workflows/ci.yml) ! cmp -s <(windows_config "$base") <(windows_config HEAD) ;;
+              fuzz/*) return 1 ;;
+              Cargo.toml | */Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/*) return 0 ;;
+              justfile | scripts/verify.py | tests/bdd/tokenizer.toml) return 0 ;;
+              # Line-ending rules change the files that Windows checks out.
+              .gitattributes | */.gitattributes) return 0 ;;
+              *windows*.rs) return 0 ;;
+              *.rs)
+                # --text: for a file that Git takes for binary, it prints no code.
+                git -c core.attributesFile="$attributes" diff --no-renames --text --function-context \
+                  "$base" HEAD -- ":(literal)$1" >"$patch" || return 0
+                # One line, because rustfmt wraps a long attribute.
+                grep -qE "$platform_code" <<<"$(tr '\n' ' ' <"$patch")"
+                ;;
               *) return 1 ;;
             esac
           }
 
-          windows=true npm=true lease=true
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            # HEAD^1 is the base branch tip, so this lists what the PR changes.
+          windows=true npm=true lease=true base=""
+          case "$EVENT_NAME" in
+            pull_request) base="HEAD^1" ;;
+            push)
+              # A push of more than one commit starts before the fetched parent.
+              if git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --quiet --depth=1 origin "$BEFORE"; then
+                base="$BEFORE"
+              else
+                echo "::warning::could not fetch the previous commit; running every job"
+              fi
+              ;;
+          esac
+          if [ -n "$base" ]; then
             # -z: raw NUL-separated names. Without it, Git C-quotes a name with
             # non-ASCII characters or quotes, and the patterns below miss it.
-            list="$(mktemp)"
-            if git diff -z --no-renames --name-only HEAD^1 HEAD >"$list" && [ -s "$list" ]; then
-              windows=false npm=false lease=false
+            if git diff -z --no-renames --name-only "$base" HEAD >"$list" && [ -s "$list" ]; then
+              windows=false
+              if [ "$EVENT_NAME" = "pull_request" ]; then npm=false lease=false; fi
               while IFS= read -r -d '' file; do
-                windows_safe "$file" || windows=true
+                if [ "$windows" = "false" ] && windows_affected "$file"; then windows=true; fi
                 case "$file" in
                   # npm/test reads ci.yml, Cargo.toml, and dist-workspace.toml.
                   .github/workflows/ci.yml | npm/* | Cargo.toml | dist-workspace.toml) npm=true ;;

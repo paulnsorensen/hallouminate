@@ -203,8 +203,15 @@ release version:
         exit 1
     fi
 
-    if ! gh run list --branch main --commit "$(git rev-parse HEAD)" --workflow CI --json conclusion --jq '.[0].conclusion == "success"' | grep -qx true; then
+    ci_run="$(gh run list --branch main --commit "$(git rev-parse HEAD)" --workflow CI --json databaseId,conclusion --jq '.[0] | select(.conclusion == "success") | .databaseId')"
+    if [ -z "$ci_run" ]; then
         echo "latest CI run for HEAD is not green" >&2
+        exit 1
+    fi
+    # CI skips Windows for a push with no Windows-affected change. A release
+    # needs the Windows result for the commit that gets the tag.
+    if [ "$(gh run view "$ci_run" --json jobs --jq 'any(.jobs[]; .name == "Windows MSVC verification" and .conclusion == "success")')" != true ]; then
+        echo "CI did not verify Windows for HEAD. Run: gh workflow run ci.yml --ref main" >&2
         exit 1
     fi
 
