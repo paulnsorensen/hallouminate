@@ -363,7 +363,8 @@ def parse_args() -> argparse.Namespace:
     commands = parser.add_subparsers(metavar="COMMAND", required=True)
     subparsers = {}
     for name, handler in (("check", check), ("source-key", source_key), ("title-rank", title_rank)):
-        description = inspect.getdoc(handler)
+        # `python -OO` strips docstrings.
+        description = inspect.getdoc(handler) or name
         subparsers[name] = commands.add_parser(
             name,
             help=description.splitlines()[0],

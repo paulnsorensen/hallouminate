@@ -541,39 +541,65 @@ class IngestLedgerTest(unittest.TestCase):
 
 
 class ArgumentContractTest(CliCase):
-    def assert_error(self, result: subprocess.CompletedProcess[bytes], exit_code: int) -> None:
+    def assert_error(self, result: subprocess.CompletedProcess[bytes], exit_code: int, message: str) -> None:
         self.assertEqual(result.returncode, exit_code, result.stderr)
         self.assertEqual(result.stdout, b"")
         self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
         error = json.loads(result.stderr)
         self.assertEqual(error, {"error": error["error"], "exit_code": exit_code})
-        self.assertIsInstance(error["error"], str)
+        self.assertIn(message, error["error"])
 
     def test_usage_errors_are_one_json_line(self) -> None:
-        for args in (
-            (),
-            ("nope",),
-            ("check",),
-            ("check", "s.md", "extra"),
-            ("check", "s.md", "--ledger"),
-            ("check", "s.md", "--nope"),
-            ("check", "s.md", "--led", "log.md"),
-            ("title-rank", "g.json"),
+        for args, message in (
+            ((), "COMMAND"),
+            (("nope",), "nope"),
+            (("check",), "source"),
+            (("check", "s.md", "extra"), "extra"),
+            (("check", "s.md", "--ledger"), "--ledger"),
+            (("check", "s.md", "--nope"), "--nope"),
+            (("check", "s.md", "--led", "log.md"), "--led"),
+            (("title-rank", "g.json"), "--expect"),
         ):
             with self.subTest(args=args):
-                self.assert_error(cli(*args), 2)
+                self.assert_error(cli(*args), 2, message)
+
+    def test_input_errors_are_one_json_line(self) -> None:
+        blank = self.root / "blank.md"
+        blank.write_text(" \n", encoding="utf-8")
+        missing = str(self.root / "missing.md")
+        for args, exit_code, message in (
+            (("check", str(blank)), 2, "source is empty"),
+            (("check", missing), 3, missing),
+            (("title-rank", str(blank), "--expect", "a"), 3, "malformed ground response"),
+        ):
+            with self.subTest(args=args):
+                self.assert_error(cli(*args), exit_code, message)
 
     def test_unexpected_exception_is_one_json_line(self) -> None:
         path = self.root / "digits.json"
         path.write_text('{"docs": {"/a": {"score": %s}}}' % ("1" * 5000), encoding="utf-8")
-        self.assert_error(cli("title-rank", str(path), "--expect", "a"), 1)
+        self.assert_error(cli("title-rank", str(path), "--expect", "a"), 1, "ValueError")
 
-    def test_help_exits_zero(self) -> None:
-        for args in (("--help",), ("check", "--help"), ("source-key", "--help"), ("title-rank", "--help")):
+    def test_help_describes_each_command(self) -> None:
+        for args, text in (
+            (("--help",), b"Check the wiki-ingest"),
+            (("check", "--help"), b"Hash the SOURCE file"),
+            (("source-key", "--help"), b"own a canonical URL"),
+            (("title-rank", "--help"), b"1-based rank"),
+        ):
             with self.subTest(args=args):
                 result = cli(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(b"ingest-ledger", result.stdout)
+                self.assertIn(text, result.stdout)
+
+    def test_commands_run_without_docstrings(self) -> None:
+        source = self.root / "s.md"
+        source.write_text("Hello world", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-OO", str(SCRIPT), "check", str(source)], capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["source_id"], HELLO_ID)
 
 if __name__ == "__main__":
     unittest.main()
