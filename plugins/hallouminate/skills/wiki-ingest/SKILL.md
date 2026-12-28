@@ -77,18 +77,9 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
   before you write any page for the claim.
 - Treat a search hit on the exact source title as a page to read, never as a reuse. A title
   match alone never reuses a page, because two sources can share a title such as "Pricing".
-- Exit 2 means a bad argument. Fix the call. On any other failure, including a launcher failure
-  (see Layer 1), report the error. Then run the same command from the bundled source with `uv`,
-  with the same flags:
-
-  ```bash
-  uv run --locked --project <this-skill-dir> \
-    python <this-skill-dir>/ingest_ledger.py source-key <sources-dir> --url <canonical-url>
-  ```
-
-  This needs `uv` and, on its first run, network. If it also fails, apply **Block a source**
-  (Phase 4): return `blocked` for the claims that cite the source and write no page for it.
-  A search result cannot prove that no other page owns the URL,
+- Exit 2 means a bad argument. Fix the call. On any other failure, report the error and apply
+  **Block a source** (Phase 4): return `blocked` for the claims that cite the source and write
+  no page for it. A search result cannot prove that no other page owns the URL,
   so never fall back to a search, and never reuse a page on a phrase or title match alone.
   - Never reuse a page on a phrase or title match alone.
 
@@ -191,10 +182,10 @@ python3 <this-skill-dir>/scripts/ingest-ledger check <source-file> --ledger <led
   Layers 2–3 skip the claims that already landed.
 - **`miss` or `absent`** → continue (Phase 4 scaffolds `log.md` on first write).
 - Exit 2 means an empty source or a bad argument; fix the call. Exit 3 with `cannot read source`
-  or `cannot read ledger` means an unreadable input file; fix the path. Any other failure,
-  including `cannot read lock`, a download or verify error, or a traceback, means the launcher
-  cannot run; treat it as a miss and write `—` as the hash. The launcher needs Python 3.11+, and
-  network on first run. Report the error. Layers 2–3 still dedup each claim.
+  or `cannot read ledger` means an unreadable input file; fix the path. Any other failure, such
+  as a traceback, means the command cannot run; treat it as a miss and write `—` as the hash.
+  The command needs Python 3.11+ and nothing else. Report the error. Layers 2–3 still dedup
+  each claim.
 - Ledger rows written under the old hand-computed hash may not match `source_id`. Such a source
   reads as `miss`, and Layers 2–3 dedup its claims.
 - Hash identity is **whole-source**, not per-claim — the cheap exact-dup guard. Per-claim dedup
@@ -358,7 +349,7 @@ itself. Resolve a clash at most once per claim. Read every page that claims the 
 **Source pages first.** Write source pages before the topic pages that cite them:
 
 1. Write each new or changed source page in the write set. For each one with a canonical URL, run
-   `source-key --url` again, or its `uv` fallback. A slug source needs no second check, because
+   `source-key --url` again. A slug source needs no second check, because
    the pre-write lookup settled its identity.
    - The check passes when the result is `unique` and lists the page just written.
    - When the result is `clash`, resolve it with **Resolve a URL clash**.

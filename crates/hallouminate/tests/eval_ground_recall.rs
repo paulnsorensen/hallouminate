@@ -1718,33 +1718,40 @@ fn wiki_authoring_guidance_has_context_and_retrieval_policy() {
 }
 
 #[test]
-fn wiki_ingest_helper_failure_reruns_the_bundled_source_or_blocks() {
+fn wiki_ingest_helper_failure_blocks_the_source() {
     let path = repo_root().join("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
     let skill = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    let fallback = skill
-        .split_once("On any other failure, including a launcher failure")
+    let failure = skill
+        .split_once("On any other failure, report the error and apply")
         .expect("wiki-ingest needs a non-argument helper failure path")
         .1
         .split_once("The source page keeps")
         .expect("wiki-ingest needs a bounded source-identity section")
         .0;
 
-    for required in [
-        "uv run --locked --project <this-skill-dir>",
-        "<this-skill-dir>/ingest_ledger.py source-key",
-        "return `blocked` for the",
-        "never fall back to a search",
-    ] {
+    for required in ["return `blocked` for the", "never fall back to a search"] {
         assert!(
-            fallback.contains(required),
-            "wiki-ingest fallback lacks: {required}"
+            failure.contains(required),
+            "wiki-ingest failure path lacks: {required}"
         );
     }
     for retired in ["ground { query:", "list_tree {"] {
         assert!(
-            !fallback.contains(retired),
-            "wiki-ingest fallback keeps retired step: {retired}"
+            !failure.contains(retired),
+            "wiki-ingest failure path keeps retired step: {retired}"
+        );
+    }
+    for retired in [
+        "uv run --locked --project",
+        "`uv` fallback",
+        "ingest_ledger.py",
+        "a launcher failure",
+        "means the launcher",
+    ] {
+        assert!(
+            !skill.contains(retired),
+            "wiki-ingest keeps retired helper delivery: {retired}"
         );
     }
 }
