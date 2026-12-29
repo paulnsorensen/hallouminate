@@ -55,15 +55,33 @@ client-side per-class RPC timeouts added for #216 (`timeout_for`,
 
 ## Lock granularity (#219 — resolved)
 
-Embedding is adapter-owned: `LanceStore` holds
-`embedder: Arc<std::sync::Mutex<Option<Box<dyn EmbedBatch>>>>`, locked fresh
-per call inside `run_embedding_blocking`
-(`crates/hallouminate-adapters/src/lance.rs:816-841`). `apply_batch`
-(`lance.rs:1168`) calls it once per batch via `run_in_batches`
-(`crates/hallouminate-domain/src/indexer/apply.rs:210`), so the lock is
-released between batches — a concurrent `ground` query embed (`vector_scan`,
-`lance.rs:1685`, same `run_embedding_blocking` call) can acquire it in the
-gap rather than queuing for the whole bulk index.
+A query embedding waits for at most one small passage slice. `embed_content`
+(`crates/hallouminate-adapters/src/lance.rs`) sends passages to the model
+`PASSAGE_SLICE` (4) at a time, and each slice calls `run_embedding_blocking`
+on its own.
+
+Releasing the model between calls is not enough, for two reasons. The model's
+`std::sync::Mutex` is not fair, so an indexing loop can take it again before a
+waiting query. Several writers can also embed at once, because `prepare_batch`
+runs without the write gate. `EmbedQueue` therefore holds two fair
+`tokio::sync::Mutex` locks:
+
+- `turn` is held for one model call, so callers are served in arrival order.
+- `passages` is taken before `turn` by passage calls only, so at most one
+  passage call stands in front of a query.
+
+The blocking task owns both guards, so a dropped caller does not free the line
+while its model call still runs.
+
+The slice size comes from measurements with bge-small on CPU: one call took
+about 0.1 s at 4 passages and 1 s at 32, and small calls cost no throughput.
+`embed_content` also orders passages by length before it slices them, because
+fastembed pads each call to its longest text. Vectors return to their chunk
+order.
+
+Before this design, one `embed_batch` call held the lock for a whole file
+group (up to 16 files), and fastembed's 32-text batches ran inside that call.
+Searches took seconds during indexing.
 
 See also: [ort-arena-retention](ort-arena-retention.md) for why resident
 arena memory makes process topology matter,

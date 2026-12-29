@@ -1213,6 +1213,7 @@ pub struct LanceStore {
     /// synchronous mutex is acquired only on Tokio's blocking pool, keeping
     /// model access serial without blocking either runtime flavor's workers.
     embedder: Arc<std::sync::Mutex<Option<Box<dyn EmbedBatch>>>>,
+    embed_queue: EmbedQueue,
     embedder_available: AtomicBool,
 }
 
@@ -1394,12 +1395,47 @@ async fn acquire_store_lock(ground_dir: &Path, owner: &StoreLockOwner) -> Result
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Roles of the embed requests made on this thread, recorded before each
+    /// request lines up for the model. A current-thread test reads it to know
+    /// that a request waits.
+    static EMBED_REQUESTS: std::cell::RefCell<Vec<EmbedRole>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Passages per embed call, so the longest a query waits for the model.
+/// Measured with bge-small on CPU: one call takes about 0.1 s at 4 passages
+/// and 1 s at 32, and small calls cost no throughput.
+const PASSAGE_SLICE: usize = 4;
+
+/// The line for the embedding model. Both locks are fair, unlike the model's
+/// own `std::sync::Mutex`.
+#[derive(Default)]
+struct EmbedQueue {
+    /// Held for one model call.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Held by a passage call before it takes `turn`, so at most one passage
+    /// call stands in front of a query however many writers embed.
+    passages: Arc<tokio::sync::Mutex<()>>,
+}
+
 async fn run_embedding_blocking(
     embedder: Arc<std::sync::Mutex<Option<Box<dyn EmbedBatch>>>>,
+    queue: &EmbedQueue,
     texts: Vec<String>,
     role: EmbedRole,
 ) -> Result<Vec<[f32; EMBEDDING_DIM]>> {
+    #[cfg(test)]
+    EMBED_REQUESTS.with_borrow_mut(|requests| requests.push(role));
+    let passages = match role {
+        EmbedRole::Passage => Some(Arc::clone(&queue.passages).lock_owned().await),
+        EmbedRole::Query => None,
+    };
+    let turn = Arc::clone(&queue.turn).lock_owned().await;
     match tokio::task::spawn_blocking(move || {
+        // The blocking task owns the locks: a dropped caller does not stop it.
+        let _held = (passages, turn);
         let mut guard = embedder
             .lock()
             .map_err(|_| HallouminateError::Embed("embedding model lock poisoned".into()))?;
@@ -1584,6 +1620,7 @@ impl LanceStore {
             text_index_present: AtomicBool::new(false),
             _dir_lock: lock,
             embedder: Arc::new(std::sync::Mutex::new(embedder)),
+            embed_queue: EmbedQueue::default(),
             embedder_available: AtomicBool::new(embedder_available),
         })
     }
@@ -2093,16 +2130,33 @@ impl LanceStore {
                 all_texts.push(chunk.search_text.clone());
             }
         }
-        let expected = all_texts.len();
-        let vectors =
-            run_embedding_blocking(Arc::clone(&self.embedder), all_texts, EmbedRole::Passage)
-                .await?;
-        if vectors.len() != expected {
-            return Err(HallouminateError::Indexer(format!(
-                "embedder returned {} vectors for {} chunks",
-                vectors.len(),
-                expected
-            )));
+        // fastembed pads each call to its longest text, so passages of
+        // similar length share a call.
+        let mut order: Vec<usize> = (0..all_texts.len()).collect();
+        order.sort_by_key(|&index| all_texts[index].len());
+        let mut vectors = vec![[0.0; EMBEDDING_DIM]; all_texts.len()];
+        for slice in order.chunks(PASSAGE_SLICE) {
+            let mut texts = Vec::with_capacity(slice.len());
+            for &index in slice {
+                texts.push(std::mem::take(&mut all_texts[index]));
+            }
+            let embedded_slice = run_embedding_blocking(
+                Arc::clone(&self.embedder),
+                &self.embed_queue,
+                texts,
+                EmbedRole::Passage,
+            )
+            .await?;
+            if embedded_slice.len() != slice.len() {
+                return Err(HallouminateError::Indexer(format!(
+                    "embedder returned {} vectors for {} chunks",
+                    embedded_slice.len(),
+                    slice.len()
+                )));
+            }
+            for (&index, vector) in slice.iter().zip(embedded_slice) {
+                vectors[index] = vector;
+            }
         }
         let mut iter = vectors.into_iter();
         for (file, key) in files {
@@ -2852,8 +2906,13 @@ impl LanceStore {
                 return Ok(Vec::new());
             }
             let embedder = Arc::clone(&self.embedder);
-            let vectors =
-                run_embedding_blocking(embedder, vec![query.to_string()], EmbedRole::Query).await?;
+            let vectors = run_embedding_blocking(
+                embedder,
+                &self.embed_queue,
+                vec![query.to_string()],
+                EmbedRole::Query,
+            )
+            .await?;
             let query_vec = vectors.into_iter().next().ok_or_else(|| {
                 HallouminateError::Embed("embed_batch returned no vector for query".into())
             })?;
@@ -3482,16 +3541,23 @@ mod tests {
             }))),
         );
 
+        let queue = EmbedQueue::default();
         run_embedding_blocking(
             Arc::clone(&embedder),
+            &queue,
             vec!["passage".to_string()],
             EmbedRole::Passage,
         )
         .await
         .expect("passage embedding");
-        run_embedding_blocking(embedder, vec!["query".to_string()], EmbedRole::Query)
-            .await
-            .expect("query embedding");
+        run_embedding_blocking(
+            embedder,
+            &queue,
+            vec!["query".to_string()],
+            EmbedRole::Query,
+        )
+        .await
+        .expect("query embedding");
 
         let threads = threads.lock().expect("recording lock");
         assert_eq!(threads.len(), 2);
@@ -4011,6 +4077,193 @@ mod tests {
             2,
             "each batch must trigger its own fresh embed call, not reuse a held lock"
         );
+    }
+
+    type EmbedLog = Arc<std::sync::Mutex<Vec<(EmbedRole, usize)>>>;
+
+    /// Records every call. Each passage call reports that it started and then
+    /// blocks until the test releases it.
+    struct GatedPassageEmbedder {
+        log: EmbedLog,
+        entered_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl EmbedBatch for GatedPassageEmbedder {
+        fn embed_batch(
+            &mut self,
+            texts: &[String],
+            role: EmbedRole,
+        ) -> Result<Vec<[f32; EMBEDDING_DIM]>> {
+            self.log.lock().expect("log lock").push((role, texts.len()));
+            match role {
+                EmbedRole::Query => {}
+                EmbedRole::Passage => {
+                    self.entered_tx.send(()).expect("signal entered");
+                    self.release_rx.recv().expect("wait for release");
+                }
+            }
+            Ok(vec![[0.0; EMBEDDING_DIM]; texts.len()])
+        }
+    }
+
+    async fn wait_for_embed_requests(wanted: EmbedRole, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let seen = EMBED_REQUESTS.with_borrow(|requests| {
+                let mut seen = 0;
+                for role in requests {
+                    if *role == wanted {
+                        seen += 1;
+                    }
+                }
+                seen
+            });
+            if seen >= count {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{wanted:?} request {count} never lined up"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A query must not wait for a whole passage batch, nor for the passage
+    /// batches of other writers that already wait for the model.
+    #[tokio::test]
+    async fn query_embedding_overtakes_remaining_passage_slices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = EmbedLog::default();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = LanceStore::open_or_create(
+            dir.path(),
+            "BAAI/bge-small-en-v1.5",
+            false,
+            true,
+            Some(Box::new(GatedPassageEmbedder {
+                log: Arc::clone(&log),
+                entered_tx,
+                release_rx,
+            })),
+        )
+        .await
+        .expect("open enabled store");
+        let store = Arc::new(store);
+        release_tx.send(()).expect("release seed call");
+        store
+            .apply_batch(vec![synthetic_prepared("/tmp/seed.md", 1)])
+            .await
+            .expect("seed the text index");
+        entered_rx.recv().await.expect("seed passage call");
+        log.lock().expect("log lock").clear();
+        EMBED_REQUESTS.with_borrow_mut(Vec::clear);
+        let spawn_apply = |path: &str, hash: &str| {
+            let store = Arc::clone(&store);
+            let mut file = synthetic_prepared(path, 96);
+            file.content_hash = hash.into();
+            tokio::spawn(async move { store.apply_batch(vec![file]).await })
+        };
+
+        let first = spawn_apply("/tmp/first.md", "aaaa0001");
+        entered_rx.recv().await.expect("first passage call");
+        let second = spawn_apply("/tmp/second.md", "bbbb0002");
+        wait_for_embed_requests(EmbedRole::Passage, 2).await;
+        let query = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.retrieve_signals(&docs_key(), "seed", 10).await }
+        });
+        wait_for_embed_requests(EmbedRole::Query, 1).await;
+        for _ in 0..192 {
+            release_tx.send(()).expect("release passage call");
+        }
+        query.await.expect("query task").expect("query");
+        first.await.expect("first task").expect("first apply");
+        second.await.expect("second task").expect("second apply");
+
+        let log = log.lock().expect("log lock");
+        assert_eq!(
+            log[1].0,
+            EmbedRole::Query,
+            "the query must be the next call after the running one: {log:?}"
+        );
+        assert!(
+            log[0].1 < 96,
+            "the running call must be one slice, not the whole batch: {log:?}"
+        );
+    }
+
+    /// Fails the passage call that contains the text `fail`.
+    struct FailingTextEmbedder;
+
+    impl EmbedBatch for FailingTextEmbedder {
+        fn embed_batch(
+            &mut self,
+            texts: &[String],
+            _role: EmbedRole,
+        ) -> Result<Vec<[f32; EMBEDDING_DIM]>> {
+            for text in texts {
+                if text == "fail" {
+                    return Err(HallouminateError::Embed("injected slice failure".into()));
+                }
+            }
+            Ok(vec![[0.0; EMBEDDING_DIM]; texts.len()])
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_late_passage_slice_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LanceStore::open_or_create(
+            dir.path(),
+            "BAAI/bge-small-en-v1.5",
+            false,
+            true,
+            Some(Box::new(FailingTextEmbedder)),
+        )
+        .await
+        .expect("open enabled store");
+        let mut file = synthetic_prepared("/tmp/late.md", 70);
+        file.chunks[69].search_text = "fail".into();
+        let mut other = synthetic_prepared("/tmp/early.md", 1);
+        other.content_hash = "cccc0003".into();
+
+        let error = store
+            .apply_batch(vec![other, file])
+            .await
+            .expect_err("a failed slice must fail the group");
+
+        assert!(error.to_string().contains("injected slice failure"));
+        assert_eq!(store.count_rows().await.expect("count rows"), 0);
+    }
+
+    #[tokio::test]
+    async fn sliced_passage_vectors_keep_chunk_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LanceStore::open_or_create(
+            dir.path(),
+            "BAAI/bge-small-en-v1.5",
+            false,
+            true,
+            Some(Box::new(DistinctVectorEmbedder {
+                calls: DistinctVectorCalls::default(),
+            })),
+        )
+        .await
+        .expect("open enabled store");
+        let mut file = synthetic_prepared("/tmp/order.md", 70);
+        let mut expected = Vec::new();
+        for (index, chunk) in file.chunks.iter_mut().enumerate() {
+            chunk.search_text = format!("chunk {index} {}", "x".repeat(70 - index));
+            expected.push(DistinctVectorEmbedder::vector_for(&chunk.search_text));
+        }
+        let key = ContentKey::derive(&file, &store.fingerprint);
+
+        store.apply_batch(vec![file]).await.expect("apply batch");
+
+        assert_eq!(stored_vectors(&store, &key).await, expected);
     }
 
     async fn gated_embedder_store(
