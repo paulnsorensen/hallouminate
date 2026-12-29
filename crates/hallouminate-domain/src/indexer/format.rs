@@ -11,12 +11,16 @@
 //! Unsupported types and per-handler extraction failures
 //! are graceful per-file skips at the call site, never run-aborting errors.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use file_format::FileFormat;
-use pdf_extract::{Document, PlainTextOutput, output_doc_page};
+use pdf_extract::content::Content;
+use pdf_extract::{
+    Dictionary, Document, Object, ObjectId, PlainTextOutput, Stream, output_doc_page,
+};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use text_splitter::{ChunkConfig, ChunkSizer, TextSplitter};
 
@@ -657,13 +661,110 @@ fn extract_pdf_pages(path: &Path, bytes: &[u8]) -> Result<Vec<String>> {
     }
 
     let mut pages = Vec::new();
-    for page_num in doc.get_pages().keys().copied() {
+    for (page_num, page_id) in doc.get_pages() {
+        reject_pdf_cycles(&doc, page_id).map_err(|reason| extract_err(path, &reason))?;
         let mut page = String::new();
         let mut output = PlainTextOutput::new(&mut page);
         output_doc_page(&doc, &mut output, page_num).map_err(|error| extract_err(path, &error))?;
         pages.push(page);
     }
     Ok(pages)
+}
+
+// `pdf_extract` follows `/Parent` links and form XObject `Do` calls by
+// recursion with no cycle check, so a cycle overflows the stack or never
+// returns. Neither can be caught, so reject the page before extraction.
+fn reject_pdf_cycles(doc: &Document, page_id: ObjectId) -> std::result::Result<(), &'static str> {
+    let Some(resources) = inherited_resources(doc, page_id)? else {
+        return Ok(());
+    };
+    let Ok(content) = doc.get_page_content(page_id) else {
+        return Ok(());
+    };
+    let mut stack = vec![(None, form_calls(doc, &content, resources).into_iter())];
+    let mut on_path = HashSet::new();
+    let mut done = HashSet::new();
+    while let Some((caller, calls)) = stack.last_mut() {
+        let Some((form, resources)) = calls.next() else {
+            if let Some(caller) = caller.take() {
+                on_path.remove(&caller);
+                done.insert(caller);
+            }
+            stack.pop();
+            continue;
+        };
+        let key = (std::ptr::from_ref(form), std::ptr::from_ref(resources));
+        if on_path.contains(&key) {
+            return Err("form XObjects invoke each other in a cycle");
+        }
+        if done.contains(&key) {
+            continue;
+        }
+        on_path.insert(key);
+        let content = match form.decompressed_content() {
+            Ok(content) => content,
+            Err(_error) => form.content.clone(),
+        };
+        stack.push((Some(key), form_calls(doc, &content, resources).into_iter()));
+    }
+    Ok(())
+}
+
+/// Walks the page's whole `/Parent` chain and returns the nearest `Resources`.
+fn inherited_resources(
+    doc: &Document,
+    page_id: ObjectId,
+) -> std::result::Result<Option<&Dictionary>, &'static str> {
+    let mut seen = HashSet::from([page_id]);
+    let mut next = doc.get_dictionary(page_id);
+    let mut resources = None;
+    while let Ok(node) = next {
+        if resources.is_none() {
+            resources = dict_entry(doc, node, b"Resources");
+        }
+        let Ok(parent) = node.get(b"Parent").and_then(Object::as_reference) else {
+            break;
+        };
+        if !seen.insert(parent) {
+            return Err("page /Parent chain forms a cycle");
+        }
+        next = doc.get_dictionary(parent);
+    }
+    Ok(resources)
+}
+
+/// Lists the XObjects that `content` invokes with `Do`, each with the
+/// resources that `pdf_extract` would run it under.
+fn form_calls<'a>(
+    doc: &'a Document,
+    content: &[u8],
+    resources: &'a Dictionary,
+) -> Vec<(&'a Stream, &'a Dictionary)> {
+    let mut calls = Vec::new();
+    let Some(xobjects) = dict_entry(doc, resources, b"XObject") else {
+        return calls;
+    };
+    let Ok(content) = Content::decode(content) else {
+        return calls;
+    };
+    for operation in content.operations {
+        if operation.operator != "Do" {
+            continue;
+        }
+        let Some(Ok(name)) = operation.operands.first().map(Object::as_name) else {
+            continue;
+        };
+        let Ok(form) = xobjects.get_deref(name, doc).and_then(Object::as_stream) else {
+            continue;
+        };
+        let resources = dict_entry(doc, &form.dict, b"Resources").unwrap_or(resources);
+        calls.push((form, resources));
+    }
+    calls
+}
+
+fn dict_entry<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Dictionary> {
+    dict.get_deref(key, doc).and_then(Object::as_dict).ok()
 }
 
 /// Prefix of the one-element breadcrumb that marks a PDF chunk's page, as in
@@ -1217,6 +1318,148 @@ mod tests {
             (4, 4),
             "bob is on physical line 4, not logical-record line 3"
         );
+    }
+
+    /// One page under a `Pages` root that inherits `Resources` and `MediaBox`.
+    /// Form XObjects `/A` and `/B` hold `form_a` and `form_b`.
+    fn pdf_bytes(
+        page_content: &str,
+        form_a: &str,
+        form_b: &str,
+        edit: impl FnOnce(&mut Document, ObjectId, ObjectId),
+    ) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(pdf_dict([
+            ("Type", pdf_name("Font")),
+            ("Subtype", pdf_name("Type1")),
+            ("BaseFont", pdf_name("Helvetica")),
+        ]));
+        let mut forms = Vec::new();
+        for content in [form_a, form_b] {
+            let form = Stream::new(
+                pdf_dict([("Subtype", pdf_name("Form"))]),
+                content.as_bytes().to_vec(),
+            );
+            forms.push(Object::Reference(doc.add_object(form)));
+        }
+        let resources = pdf_dict([
+            ("Font", pdf_dict([("F1", Object::Reference(font))]).into()),
+            (
+                "XObject",
+                pdf_dict([("A", forms[0].clone()), ("B", forms[1].clone())]).into(),
+            ),
+        ]);
+        let contents = doc.add_object(Stream::new(
+            Dictionary::new(),
+            page_content.as_bytes().to_vec(),
+        ));
+        let page_id = doc.add_object(pdf_dict([
+            ("Type", pdf_name("Page")),
+            ("Parent", Object::Reference(pages_id)),
+            ("Contents", Object::Reference(contents)),
+        ]));
+        let media_box = [0, 0, 612, 792].map(Object::Integer).to_vec();
+        let pages = pdf_dict([
+            ("Type", pdf_name("Pages")),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+            ("Resources", resources.into()),
+            ("MediaBox", Object::Array(media_box)),
+        ]);
+        doc.objects.insert(pages_id, pages.into());
+        let catalog = doc.add_object(pdf_dict([
+            ("Type", pdf_name("Catalog")),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        edit(&mut doc, page_id, pages_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("serialize the PDF");
+        bytes
+    }
+
+    fn pdf_dict<const N: usize>(entries: [(&str, Object); N]) -> Dictionary {
+        let mut dict = Dictionary::new();
+        for (key, value) in entries {
+            dict.set(key, value);
+        }
+        dict
+    }
+
+    fn pdf_name(name: &str) -> Object {
+        Object::Name(name.as_bytes().to_vec())
+    }
+
+    fn set_parent(doc: &mut Document, node: ObjectId, parent: ObjectId) {
+        let dict = doc.get_dictionary_mut(node).expect("page tree node");
+        dict.set("Parent", Object::Reference(parent));
+    }
+
+    fn drop_inherited(doc: &mut Document, pages_id: ObjectId) {
+        let pages = doc.get_dictionary_mut(pages_id).expect("Pages node");
+        pages.remove(b"Resources");
+        pages.remove(b"MediaBox");
+    }
+
+    /// Extracts on a separate thread so that a loop fails the test instead of
+    /// hanging the suite.
+    fn extract_within_timeout(bytes: Vec<u8>) -> Result<Vec<String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(extract_pdf_pages(Path::new("t.pdf"), &bytes)));
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("PDF extraction did not finish")
+    }
+
+    fn assert_extraction_rejects(bytes: Vec<u8>, reason: &str) {
+        let error = extract_within_timeout(bytes).expect_err("a cyclic PDF must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("extract t.pdf"), "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+
+    #[test]
+    fn pdf_page_that_is_its_own_parent_is_rejected() {
+        let bytes = pdf_bytes("", "", "", |doc, page_id, pages_id| {
+            drop_inherited(doc, pages_id);
+            set_parent(doc, page_id, page_id);
+        });
+        assert_extraction_rejects(bytes, "/Parent chain forms a cycle");
+    }
+
+    #[test]
+    fn pdf_parent_cycle_through_two_nodes_is_rejected() {
+        let bytes = pdf_bytes("", "", "", |doc, page_id, pages_id| {
+            drop_inherited(doc, pages_id);
+            set_parent(doc, pages_id, page_id);
+        });
+        assert_extraction_rejects(bytes, "/Parent chain forms a cycle");
+    }
+
+    #[test]
+    fn pdf_form_xobject_that_invokes_itself_is_rejected() {
+        let bytes = pdf_bytes("/A Do", "/A Do", "", |_, _, _| {});
+        assert_extraction_rejects(bytes, "form XObjects invoke each other in a cycle");
+    }
+
+    #[test]
+    fn pdf_form_xobjects_that_invoke_each_other_are_rejected() {
+        let bytes = pdf_bytes("/A Do", "/B Do", "/A Do", |_, _, _| {});
+        assert_extraction_rejects(bytes, "form XObjects invoke each other in a cycle");
+    }
+
+    #[test]
+    fn pdf_with_inherited_resources_and_reused_forms_extracts_text() {
+        let bytes = pdf_bytes(
+            "/A Do /A Do",
+            "/B Do",
+            "BT /F1 12 Tf (melange) Tj ET",
+            |_, _, _| {},
+        );
+        let pages = extract_within_timeout(bytes).expect("an acyclic PDF extracts");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].matches("melange").count(), 2, "{:?}", pages[0]);
     }
 
     #[test]

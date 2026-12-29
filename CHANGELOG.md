@@ -16,6 +16,7 @@ for each release window.
 ### Fixed
 
 - Daemon: a configured corpus folder that does not exist on this machine is optional; `daemon status` lists it instead of counting it as degraded, only a search pinned to its corpus warns about it, and it is watched and indexed once created
+- Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
