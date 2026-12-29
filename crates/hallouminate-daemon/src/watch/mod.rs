@@ -1362,7 +1362,8 @@ fn spawn_registration_catch_up(state: DaemonState, id: RegistrationId, tracker: 
                     return;
                 }
             }
-            let _guard = state.lock_corpus(&corpus_lock_keys(&corpus)).await;
+            let keys = blocking_watch_io(|| corpus_lock_keys(&corpus));
+            let _guard = state.lock_corpus(&keys).await;
             match state.resources_for(&cfg).await {
                 Ok(res) => {
                     let reg = state.make_registry();
@@ -1459,6 +1460,18 @@ pub(crate) struct RuntimeRegistration {
     pub(crate) queued: Vec<String>,
     /// Missing paths observed while resolving this request's watch roots.
     pub(crate) missing_by_corpus: HashMap<String, Vec<PathBuf>>,
+}
+
+/// Lets Tokio serve IPC during root probes without detaching work from the
+/// ordered pump or the request's admission permit. The daemon requires a
+/// multithread runtime; paused current-thread tests must run inline.
+pub(super) fn blocking_watch_io<T>(work: impl FnOnce() -> T) -> T {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(work);
+    }
+    work()
 }
 
 /// Derives this call's `ConfigSource` from `repo_path` (`None` means the
@@ -1640,7 +1653,7 @@ async fn run_pump(
             // staleness to `watch.reconcile_interval_secs` even if this
             // arm were somehow never polled.
             () = state.watch_registry().changed().notified() => {
-                pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
+                blocking_watch_io(|| pump.reconcile(&state, &tracker, WatchRetry::RegistryChange));
                 last_reconciled = state.watch_registry().generation();
                 continue;
             }
@@ -1651,7 +1664,9 @@ async fn run_pump(
                     &mut pending.lock().expect("watch pending-paths mutex").rescan,
                 );
                 queue_rescans(state.watch_registry(), &rescan);
-                run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
+                blocking_watch_io(|| {
+                    run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
+                });
                 last_reconciled = state.watch_registry().generation();
                 continue;
             }
@@ -1677,7 +1692,7 @@ async fn run_pump(
         // prior work.
         let current_generation = state.watch_registry().generation();
         if current_generation != last_reconciled {
-            pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
+            blocking_watch_io(|| pump.reconcile(&state, &tracker, WatchRetry::RegistryChange));
             last_reconciled = state.watch_registry().generation();
         }
         // Probe before the drain: paths left in `pending` keep coalescing with
@@ -1717,7 +1732,7 @@ async fn run_pump(
 /// enumeration fails; then no pump exists and no degraded reconciliation
 /// runs. A native backend failure still returns a handle, in degraded mode.
 pub(crate) fn spawn_corpus_watcher(state: &DaemonState) -> Option<WatcherHandle> {
-    spawn_corpus_watcher_with(state, build_debouncer)
+    blocking_watch_io(|| spawn_corpus_watcher_with(state, build_debouncer))
 }
 
 /// Seam for tests: swaps in a `debouncer_factory` other than [`build_debouncer`]
@@ -2034,6 +2049,8 @@ fn can_move_directories(kind: notify::EventKind) -> bool {
 /// Retains a not-yet-created root so recovery can install it when it appears.
 fn build_watch_root(corpus: &CorpusConfig, raw: &str) -> Option<WatchRoot> {
     let root = expand_tilde(raw);
+    #[cfg(test)]
+    tests::pause_root_probe(&root);
     let (canonical_root, resolution) = match root.canonicalize() {
         Ok(canonical) => (canonical, RootResolution::Resolved),
         Err(_) => (root.clone(), RootResolution::Unresolved),
@@ -3128,6 +3145,125 @@ mod tests {
                 error: "notify debouncer unavailable".to_owned(),
                 retrying: false,
             })
+        );
+    }
+
+    struct RootProbePause {
+        path: PathBuf,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+
+    static ROOT_PROBE_PAUSE: std::sync::Mutex<Option<RootProbePause>> = std::sync::Mutex::new(None);
+
+    pub(super) fn pause_root_probe(root: &Path) {
+        let pause = ROOT_PROBE_PAUSE
+            .lock()
+            .expect("probe lock")
+            .take_if(|pause| pause.path == root);
+        if let Some(RootProbePause {
+            entered, resume, ..
+        }) = pause
+        {
+            entered.send(()).expect("signal held probe");
+            let _ = resume.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn status_ipc_during_watcher_refresh_and_ground_registration() {
+        use crate::{DaemonRequest, DaemonRequestPayload, ExtendedStatusReport, GroundResult};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonical tempdir");
+        let optional = base.join("optional");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = base.join("ground").display().to_string();
+        cfg.search.cold_wait_ms = 0;
+        cfg.watch.reconcile_interval_secs = Some(3600);
+        cfg.corpora
+            .push(corpus("optional", optional.to_str().unwrap(), &["**/*.md"]));
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let socket = tmp.path().join("daemon.sock");
+        let server = tokio::spawn({
+            let state = state.clone();
+            let socket = socket.clone();
+            async move { crate::serve(&state, &socket).await }
+        });
+        let client = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(client) = crate::connect_at(&socket).await {
+                    return client;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon listener");
+
+        let hold_probe = |path| {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            *ROOT_PROBE_PAUSE.lock().expect("probe lock") = Some(RootProbePause {
+                path,
+                entered,
+                resume,
+            });
+            let client = &client;
+            let optional = &optional;
+            let status = DaemonRequest::new(&base, DaemonRequestPayload::Status);
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), started)
+                    .await
+                    .expect("probe must start")
+                    .expect("held probe");
+                let report: ExtendedStatusReport =
+                    tokio::time::timeout(Duration::from_secs(5), client.call(status))
+                        .await
+                        .expect("Status timeout")
+                        .expect("Status IPC");
+                let answered_while_held = release.send(()).is_ok();
+                assert_eq!(
+                    report.missing_folders[0].path,
+                    optional.display().to_string()
+                );
+                answered_while_held
+            }
+        };
+
+        let slow = base.join("slow");
+        std::fs::create_dir(&slow).expect("create slow root");
+        let watched = corpus("slow", slow.to_str().unwrap(), &["**/*.md"]);
+        let roots = watch_roots_for(&watched);
+        let status = hold_probe(slow);
+        state
+            .watch_registry()
+            .seed_baseline(watched, std::sync::Arc::new(cfg), roots);
+        let refresh = status.await;
+
+        std::fs::create_dir(base.join(".hallouminate")).expect("config dir");
+        std::fs::write(
+            base.join(".hallouminate/config.toml"),
+            "[[corpus]]\nname = \"local\"\npaths = [\"local\"]\n",
+        )
+        .expect("repo layer");
+        std::fs::create_dir(base.join("local")).expect("create local root");
+        let status = hold_probe(base.join("local"));
+        let ground = DaemonRequest::new(
+            &base,
+            DaemonRequestPayload::Ground(
+                serde_json::from_value(serde_json::json!({"query": "q", "corpus": "optional"}))
+                    .expect("ground request"),
+            ),
+        );
+        let (registration, result) = tokio::join!(status, client.call::<GroundResult>(ground));
+        result.expect("Ground IPC");
+        state.shutdown_token().cancel();
+        server.await.expect("server task").expect("serve");
+        assert!(
+            refresh && registration,
+            "Status must answer while probes are held: refresh={refresh}, registration={registration}"
         );
     }
 

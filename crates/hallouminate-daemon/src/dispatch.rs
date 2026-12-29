@@ -72,7 +72,9 @@ use super::state::{
     DaemonState, IdleClock, RequestResources, WorkClass, corpus_lock_keys, path_lock_keys,
 };
 use super::status;
-use super::watch::{ConfigSource, RuntimeRegistration, register_runtime_corpora};
+use super::watch::{
+    ConfigSource, RuntimeRegistration, blocking_watch_io, register_runtime_corpora,
+};
 
 pub async fn dispatch(state: &DaemonState, req: DaemonRequest) -> DaemonResponse {
     // Resolve per-request config layering on every request: discover the
@@ -602,7 +604,7 @@ fn register_for_request(
     corpora: &[CorpusConfig],
     cfg: &Config,
 ) -> Result<RuntimeRegistration, String> {
-    register_runtime_corpora(state, layers.repo_path.as_deref(), corpora, cfg)
+    blocking_watch_io(|| register_runtime_corpora(state, layers.repo_path.as_deref(), corpora, cfg))
 }
 
 /// Registers corpora for a read tool without failing the read. Unlike
@@ -2300,7 +2302,7 @@ pub(super) async fn catch_up_index(state: DaemonState) {
     };
     let registry = state.make_registry();
     for corpus in corpora {
-        if !hallouminate_domain::corpus::missing_roots(&corpus).is_empty() {
+        if blocking_watch_io(|| !hallouminate_domain::corpus::missing_roots(&corpus).is_empty()) {
             state.touch_activity(WorkClass::Internal, IdleClock::Keep);
             continue; // absent root; watcher skips it too, later boot picks it up
         }
@@ -2310,7 +2312,8 @@ pub(super) async fn catch_up_index(state: DaemonState) {
             state.touch_activity(WorkClass::Internal, IdleClock::Keep);
             continue;
         }
-        let _guard = state.lock_corpus(&corpus_lock_keys(&corpus)).await;
+        let keys = blocking_watch_io(|| corpus_lock_keys(&corpus));
+        let _guard = state.lock_corpus(&keys).await;
         match catch_up_corpus(&res, &registry, &corpus, state_write_lane(&state)).await {
             Ok(Some(stats)) => {
                 let idle_clock = if stats.embeddings_inserted > 0 {
@@ -2380,7 +2383,7 @@ where
     }
 
     let mut combined = IndexPlan::default();
-    for corpus_key in corpus.corpus_keys() {
+    for corpus_key in blocking_watch_io(|| corpus.corpus_keys()) {
         let disk = disk_by_key.remove(&corpus_key).unwrap_or_default();
         let mut db = HashMap::new();
         for snapshot in res.store.list_files(&corpus_key).await? {
