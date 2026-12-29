@@ -6802,8 +6802,6 @@ async fn ipc_shutdown_waits_for_in_flight_handler_before_releasing_socket() {
     );
 }
 
-// ─── Reserved lane: control commands while every connection is busy ──────
-
 /// The daemon's connection cap.
 const CONNECTION_CAP: usize = 64;
 /// Connections that the daemon reads beyond the cap.
@@ -6815,8 +6813,6 @@ async fn hold_silent_connections(
     socket: &Path,
     count: usize,
 ) -> Vec<hallouminate_daemon::transport::LocalStream> {
-    // Let the handler of the harness readiness ping release its connection.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut held = Vec::with_capacity(count);
     for _ in 0..count {
         let stream = hallouminate_daemon::transport::LocalStream::connect(socket)
