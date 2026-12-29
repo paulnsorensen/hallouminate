@@ -1,10 +1,15 @@
 import copy
 import io
 import json
+import os
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
+from textwrap import dedent
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -14,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNS = json.loads((ROOT / "scripts/testdata/unacquired_runs.json").read_text())
 REPO = "paulnsorensen/hallouminate"
 HEAD = "3a71fdb58edf059b7bb83f71eddf1641f358a7e1"
+PREPARE = "Guard retries and prepare nightly release"
+NIGHTLY = (ROOT / subject.NIGHTLY).read_text()
 
 
 def recorded(run_id: str) -> dict:
@@ -98,7 +105,11 @@ class Decide(unittest.TestCase):
 class FakeGitHub:
     def __init__(self, *run_ids: str):
         self.records = {run_id: recorded(run_id) for run_id in run_ids}
+        for record in self.records.values():
+            if record["run"]["path"] == subject.NIGHTLY:
+                record["jobs"].append({"name": PREPARE, "conclusion": "success"})
         self.posts = []
+        self.cutoffs = {}
 
     def get(self, path: str, paginate: bool = False, **params):
         parts = path.split("/")
@@ -118,6 +129,10 @@ class FakeGitHub:
                 for record in self.records.values()
                 if record["run"]["path"].endswith(workflow)
             ]
+            if paginate:
+                created = self.cutoffs[workflow] = params["created"]
+                since = created.removeprefix(">=")
+                runs = [run for run in runs if run.get("created_at", since) >= since]
             page = {"workflow_runs": runs}
             return [page] if paginate else page
         return self.records[parts[-1]]["run"]
@@ -146,6 +161,38 @@ class Main(unittest.TestCase):
             ],
         )
         self.assertIn("51062068649", output)
+
+    @patch.object(subject, "datetime")
+    def test_sweep_respects_the_age_cutoff_for_both_workflows(self, clock):
+        clock.now.return_value = datetime.fromisoformat("2026-12-29T10:15:30Z")
+        for args, cutoff, before in [
+            ([], "2026-12-28T10:15:30Z", "2026-12-28T10:15:29Z"),
+            (["--hours", "3"], "2026-12-29T07:15:30Z", "2026-12-29T07:15:29Z"),
+        ]:
+            for recent, old, endpoint in [
+                ("52317384153", "52263605197", "rerun-failed-jobs"),
+                ("52263605197", "52317384153", "rerun"),
+            ]:
+                with self.subTest(args=args, recent=recent):
+                    github = FakeGitHub(recent, old)
+                    github.records[recent]["run"]["created_at"] = cutoff
+                    github.records[old]["run"]["created_at"] = before
+                    code, output = run_main(github, *args)
+                    self.assertEqual(code, 0, output)
+                    path = f"repos/{REPO}/actions/runs/{recent}/{endpoint}"
+                    self.assertEqual(github.posts, [path])
+                    self.assertEqual(
+                        github.cutoffs,
+                        {"ci.yml": f">={cutoff}", "nightly.yml": f">={cutoff}"},
+                    )
+
+    def test_sweep_skips_an_unguarded_nightly_even_at_main_head(self):
+        github = FakeGitHub("52263605197")
+        github.records["52263605197"]["jobs"][-1]["name"] = "prepare-release"
+        code, output = run_main(github)
+        self.assertEqual(code, 0)
+        self.assertEqual(github.posts, [])
+        self.assertIn("retry guard", output)
 
     def test_dry_run_reruns_nothing(self):
         github = FakeGitHub("52317384153", "52263605197")
@@ -185,12 +232,119 @@ class Main(unittest.TestCase):
         self.assertIn("HTTP 403", output)
 
 
+def prepare_release(
+    *,
+    sha: str = HEAD,
+    number: int = 573,
+    attempt: int = 2,
+    head: str = HEAD,
+    newest: int | None = 573,
+    ref: str = "refs/heads/main",
+) -> subprocess.CompletedProcess[str]:
+    step = NIGHTLY.split("      - name: Upsert nightly prerelease\n")[1]
+    script = step.split("        run: |\n")[1].split("\n  build:")[0]
+    # Run the workflow's shell, recording writes instead of calling GitHub.
+    api = """
+    gh() {
+        if [[ "$*" == "api repos/$GITHUB_REPOSITORY/git/ref/heads/main --jq .object.sha" ]]; then
+            echo "$HEAD_SHA"
+        else
+            echo "$*"
+        fi
+    }
+    curl() {
+        [[ "$*" == *"/actions/workflows/nightly.yml/runs"* ]] || return 1
+        echo "$RUNS"
+    }
+    """
+    return subprocess.run(
+        ["bash", "-c", dedent(api) + dedent(script)],
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_API_URL": "https://api.github.invalid",
+            "GITHUB_REPOSITORY": REPO,
+            "GITHUB_REF": ref,
+            "GITHUB_OUTPUT": "/dev/stdout",
+            "GITHUB_SHA": sha,
+            "GITHUB_RUN_NUMBER": str(number),
+            "GITHUB_RUN_ATTEMPT": str(attempt),
+            "NIGHTLY_TAG": "nightly",
+            "HEAD_SHA": head,
+            "RUNS": json.dumps({"workflow_runs": [{"run_number": newest}]}),
+        },
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
 class Workflows(unittest.TestCase):
     def test_the_gate_names_still_match_ci(self):
         ci = (ROOT / subject.CI).read_text()
         job, step = subject.GATES[subject.CI]
         self.assertIn(f"\n    name: {job}\n", ci)
         self.assertIn(f"- name: {step}\n", ci)
+
+    def test_newer_nightly_publishes_between_selection_and_retry_admission(self):
+        class PushBeforePost(FakeGitHub):
+            def post(self, path):
+                self.head = "b" * 40
+                self.newest = 574
+                super().post(path)
+
+        github = PushBeforePost("52263605197")
+        code, output = run_main(github)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(github.posts, [f"repos/{REPO}/actions/runs/52263605197/rerun"])
+
+        # B holds the concurrency slot. A's queued retry is admitted only after B.
+        b = prepare_release(sha=github.head, number=github.newest, attempt=1)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        self.assertIn(f"sha={github.head}", b.stdout)
+        self.assertIn("release edit nightly", b.stdout)
+        a = prepare_release(head=github.head, newest=github.newest)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout.strip(), "Skipping stale nightly retry.")
+
+    def test_retry_requires_both_current_sha_and_latest_run_number(self):
+        for state in [{"head": "b" * 40}, {"newest": 574}]:
+            with self.subTest(state=state):
+                result = prepare_release(**state)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "Skipping stale nightly retry.")
+
+    def test_missing_latest_run_fails_before_writes(self):
+        result = prepare_release(newest=None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_current_retry_and_ordinary_and_manual_runs_can_publish(self):
+        for state in [
+            {},
+            {"attempt": 1, "head": "b" * 40},
+            {"ref": "refs/heads/other", "newest": 574},
+        ]:
+            with self.subTest(state=state):
+                result = prepare_release(**state)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"sha={HEAD}", result.stdout)
+                self.assertIn("publish=true", result.stdout)
+
+    def test_stale_retry_cannot_upload_or_publish(self):
+        self.assertIn(
+            "concurrency:\n  group: nightly-${{ github.ref }}\n  cancel-in-progress: false",
+            NIGHTLY,
+        )
+        self.assertIn(f"  prepare-release:\n    name: {PREPARE}\n", NIGHTLY)
+        self.assertIn("      publish: ${{ steps.prepare.outputs.publish }}", NIGHTLY)
+        self.assertIn(
+            "      - name: Upsert nightly prerelease\n        id: prepare", NIGHTLY
+        )
+        self.assertIn(
+            "  build:\n    needs: prepare-release\n    if: needs.prepare-release.outputs.publish == 'true'",
+            NIGHTLY,
+        )
+        self.assertIn("  publish-and-smoke:\n    needs: build\n", NIGHTLY)
 
 
 if __name__ == "__main__":

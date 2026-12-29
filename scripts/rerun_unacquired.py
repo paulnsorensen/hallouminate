@@ -181,6 +181,12 @@ def evaluate(run: dict, repo: str, github: GitHub) -> Decision:
     }
     head_sha = newest_nightly = None
     if workflow_path(run) == NIGHTLY:
+        # A rerun uses the original workflow, not today's main. Its job name
+        # identifies the guarded revision even when no runner took that job.
+        if not any(
+            job["name"] == "Guard retries and prepare nightly release" for job in jobs
+        ):
+            return Decision(SKIP, "the nightly workflow lacks the retry guard")
         head_sha = github.get(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
         # One page, newest first. A run of any branch moves the nightly tag.
         latest = github.get(

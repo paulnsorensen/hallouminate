@@ -48,6 +48,9 @@ jobs:
   # and let the build jobs clobber assets by their stable names. Every step is
   # safe to re-run and heals a prior broken (draft/orphaned) state.
   prepare-release:
+    name: Guard retries and prepare nightly release
+    outputs:
+      publish: ${{ steps.prepare.outputs.publish }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -56,10 +59,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Upsert nightly prerelease
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # A newer nightly can finish while this retry waits for the slot.
+          # Recheck here, before any write. Only a prepared release enables builds.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 && "$GITHUB_REF" == refs/heads/main ]]; then
+            head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            # This job has no actions permission. Read the public run list.
+            newest="$(curl -fsS "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+              | jq -er '[.workflow_runs[]?.run_number] | max')"
+            if [[ "$GITHUB_SHA" != "$head" || "$GITHUB_RUN_NUMBER" != "$newest" ]]; then
+              echo "Skipping stale nightly retry."
+              exit 0
+            fi
+          fi
           # Point the nightly tag at this commit — atomic force-update, no
           # async-delete window. Create the ref if it does not yet exist.
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${NIGHTLY_TAG}" \
@@ -76,9 +92,11 @@ jobs:
             gh release create "$NIGHTLY_TAG" --prerelease \
               --target "$GITHUB_SHA" --title "nightly (main)" --notes "$notes"
           fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare-release
+    if: needs.prepare-release.outputs.publish == 'true'
     permissions:
       contents: write # gh release upload
     strategy:
