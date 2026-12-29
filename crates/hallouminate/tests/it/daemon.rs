@@ -7508,3 +7508,271 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
     assert!(!signals.fts.is_empty(), "retry must restore FTS");
     assert_eq!(file_identity(&backup), identity);
 }
+
+#[test]
+fn status_report_accepts_the_0_15_1_literal_and_exhaustive_pattern() {
+    let payload = serde_json::json!({
+        "per_task": [],
+        "debt": "ok",
+        "defer_count": 0,
+        "watcher": {"events": 0, "reindexes": 0, "noop_reindexes": 0},
+        "degraded_watch_roots": 0,
+        "waiting_files": 0,
+        "waiting_secs": null,
+        "maintenance_blocking_secs": null,
+        "recent_watchdog_aborts": 0,
+    });
+    let StatusReport {
+        per_task,
+        debt,
+        defer_count,
+        watcher,
+        degraded_watch_roots,
+        waiting_files,
+        waiting_secs,
+        maintenance_blocking_secs,
+        recent_watchdog_aborts,
+    } = serde_json::from_value(payload.clone()).expect("published status payload");
+    let report = StatusReport {
+        per_task,
+        debt,
+        defer_count,
+        watcher,
+        degraded_watch_roots,
+        waiting_files,
+        waiting_secs,
+        maintenance_blocking_secs,
+        recent_watchdog_aborts,
+    };
+    assert_eq!(serde_json::to_value(report).expect("serialize"), payload);
+}
+
+struct OptionalFolderFixture {
+    _tmp: tempfile::TempDir,
+    cwd: PathBuf,
+    absent: PathBuf,
+    harness: DaemonHarness,
+}
+
+async fn optional_folder_fixture() -> OptionalFolderFixture {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonical tempdir");
+    let present = root.join("present");
+    let absent = root.join("absent");
+    std::fs::create_dir_all(&present).expect("mkdir present");
+    std::fs::write(present.join("a.md"), "# A\n\nsharedfolderword\n").expect("write page");
+    let quoted = |path: &Path| toml::Value::String(path.display().to_string()).to_string();
+    let toml = format!(
+        "[embeddings]\nenabled = false\n\n[watch]\nreconcile_interval_secs = 1\n\n\
+         [storage]\nground_dir = {ground}\n\n\
+         [[corpus]]\nname = \"present\"\npaths = [{present}]\nglobs = [\"**/*.md\"]\n\n\
+         [[corpus]]\nname = \"absent\"\npaths = [{absent}]\nglobs = [\"**/*.md\"]\n",
+        ground = quoted(&root.join("ground")),
+        present = quoted(&present),
+        absent = quoted(&absent),
+    );
+    let cfg: Config = toml::from_str(&toml).expect("parse cfg");
+    let harness = DaemonHarness::spawn(cfg).await;
+    OptionalFolderFixture {
+        _tmp: tmp,
+        cwd: seed_cwd(&root),
+        absent,
+        harness,
+    }
+}
+
+impl OptionalFolderFixture {
+    async fn ground(&self, corpus: Option<&str>) -> hallouminate_daemon::GroundResult {
+        connect_at(self.harness.socket())
+            .await
+            .expect("connect")
+            .call(DaemonRequest::new(
+                self.cwd.clone(),
+                DaemonRequestPayload::Ground(hallouminate_daemon::GroundRequest {
+                    query: "sharedfolderword".into(),
+                    corpus: corpus.map(str::to_owned),
+                    top_files: None,
+                    chunks_per_file: None,
+                    limit: None,
+                    snippet_chars: None,
+                    footnote_mode: Default::default(),
+                    match_mode: Default::default(),
+                    group_by: Default::default(),
+                    output: Default::default(),
+                }),
+            ))
+            .await
+            .expect("ground ok")
+    }
+
+    async fn status(&self) -> serde_json::Value {
+        connect_at(self.harness.socket())
+            .await
+            .expect("connect")
+            .call(DaemonRequest::new(
+                self.cwd.clone(),
+                DaemonRequestPayload::Status,
+            ))
+            .await
+            .expect("status ok")
+    }
+
+    async fn wait_indexed(&self, corpus: &str, file: &str, word: &str) {
+        let root = self.cwd.join(corpus);
+        let key = CorpusKey::from_configured_root(corpus, root.to_str().expect("UTF-8 path"));
+        let path = root.join(file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let hits = self
+                .harness
+                .state()
+                .store()
+                .retrieve_phrase(&key, word, 10)
+                .await
+                .expect("read indexed chunks without triggering registration or fallback");
+            for hit in hits {
+                if Path::new(&hit.file_ref) == path && hit.text.contains(word) {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never had an indexed chunk containing {word}",
+                path.display(),
+            );
+            tokio::time::sleep(WATCH_POLL_EVERY).await;
+        }
+    }
+
+    async fn wait_ready(&self, corpus: &str, file: &str, word: &str) {
+        self.wait_indexed(corpus, file, word).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let result = self.ground(Some(corpus)).await;
+            let mut pending = false;
+            for warning in &result.response.warnings {
+                assert!(!warning.code.starts_with("lexical-fallback"), "{warning:?}");
+                pending |= warning.code == "index-reconciliation";
+            }
+            if !pending {
+                for doc in result.response.docs.values() {
+                    for chunk in &doc.chunks {
+                        if doc.path.as_deref() == Some(file) && chunk.snippet.contains(word) {
+                            return;
+                        }
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "corpus {corpus} never returned {file} with {word}: {:?}",
+                result.response.warnings,
+            );
+            tokio::time::sleep(WATCH_POLL_EVERY).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_corpus_folder_is_not_degraded_and_is_watched_once_created() {
+    let fixture = optional_folder_fixture().await;
+    fixture
+        .wait_ready("present", "a.md", "sharedfolderword")
+        .await;
+
+    let status = fixture.status().await;
+    assert_eq!(status["degraded_watch_roots"], 0, "{status}");
+    assert_eq!(
+        status["missing_folders"],
+        serde_json::json!([{
+            "path": fixture.absent.display().to_string(),
+            "corpora": ["absent"],
+        }]),
+        "{status}",
+    );
+
+    std::fs::create_dir(&fixture.absent).expect("mkdir absent");
+    let page = fixture.absent.join("b.md");
+    std::fs::write(&page, "# B\n\nsharedfolderword\n").expect("write page");
+    fixture
+        .wait_ready("absent", "b.md", "sharedfolderword")
+        .await;
+
+    let status = fixture.status().await;
+    assert_eq!(status["degraded_watch_roots"], 0, "{status}");
+    assert_eq!(status.get("missing_folders"), None, "{status}");
+
+    let socket = fixture.harness.socket();
+    let before = watcher_counters(socket, &fixture.cwd).await.reindexes;
+    std::fs::write(&page, "# B\n\nsharedfolderword revisedfolderword\n").expect("edit page");
+    let after = await_watcher_reindex(socket, &fixture.cwd, before, Duration::from_secs(20)).await;
+    assert!(after > before, "the reattached watch must reindex the edit");
+    fixture
+        .wait_ready("absent", "b.md", "revisedfolderword")
+        .await;
+
+    let key = CorpusKey::from_configured_root("absent", fixture.absent.to_str().expect("path"));
+    std::fs::remove_file(page).expect("remove page");
+    std::fs::remove_dir(&fixture.absent).expect("remove folder");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let files = fixture
+            .harness
+            .state()
+            .store()
+            .list_files(&key)
+            .await
+            .expect("index");
+        let status = fixture.status().await;
+        if files.is_empty()
+            && status["missing_folders"][0]["corpora"] == serde_json::json!(["absent"])
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "folder not pruned: {status}"
+        );
+        tokio::time::sleep(WATCH_POLL_EVERY).await;
+    }
+
+    fixture.harness.shutdown().await.expect("daemon shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ground_warns_about_a_missing_folder_only_when_its_corpus_is_pinned() {
+    let fixture = optional_folder_fixture().await;
+    fixture
+        .wait_ready("present", "a.md", "sharedfolderword")
+        .await;
+
+    for corpus in [None, Some("present")] {
+        let result = fixture.ground(corpus).await;
+        assert!(!result.response.docs.is_empty());
+        assert!(
+            !result
+                .response
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("absent")),
+            "{corpus:?}: {:?}",
+            result.response.warnings,
+        );
+    }
+
+    let result = fixture.ground(Some("absent")).await;
+    let expected = format!(
+        "absent: folder does not exist: {}",
+        fixture.absent.display()
+    );
+    assert!(result.response.docs.is_empty());
+    let mut messages = Vec::new();
+    for warning in &result.response.warnings {
+        if warning.code == "index-reconciliation" {
+            messages.push(warning.message.as_str());
+        }
+    }
+    assert_eq!(messages, [expected.as_str()]);
+
+    fixture.harness.shutdown().await.expect("daemon shutdown");
+}

@@ -1,15 +1,24 @@
-//! Daemon status reporting: assembles the wire [`StatusReport`] served by
+//! Daemon status reporting: assembles the wire [`ExtendedStatusReport`] served by
 //! the `Status` IPC arm from the daemon's own storage (`DaemonState`
 //! counters, debt classification, work in progress). `daemon status`
 //! reports TRUTH from this storage, not liveness.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::debt;
-use super::ipc::{self, StatusReport, TaskName, TaskStatus};
+use super::ipc::{self, ExtendedStatusReport, MissingFolder, StatusReport, TaskName, TaskStatus};
 use super::state::DaemonState;
 
-pub(super) fn report(state: &DaemonState) -> StatusReport {
+pub(super) fn report(state: &DaemonState) -> ExtendedStatusReport {
+    ExtendedStatusReport {
+        report: base_report(state),
+        missing_folders: missing_folders(state),
+    }
+}
+
+fn base_report(state: &DaemonState) -> StatusReport {
     let (events, reindexes, noop_reindexes) = state.watcher_counters_snapshot();
     let mut per_task = Vec::new();
     for task in [
@@ -40,6 +49,23 @@ pub(super) fn report(state: &DaemonState) -> StatusReport {
         maintenance_blocking_secs: state.maintenance_in_lane_for().map(|held| held.as_secs()),
         recent_watchdog_aborts: state.recent_watchdog_aborts(),
     }
+}
+
+/// The missing folders of all registered corpora. Several config sources can
+/// register one corpus, so the result holds each folder once.
+fn missing_folders(state: &DaemonState) -> Vec<MissingFolder> {
+    let mut folders: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for (path, corpus) in state.watch_registry().missing_folders() {
+        folders.entry(path).or_default().insert(corpus);
+    }
+    let mut missing = Vec::new();
+    for (path, corpora) in folders {
+        missing.push(MissingFolder {
+            path: path.display().to_string(),
+            corpora: corpora.into_iter().collect(),
+        });
+    }
+    missing
 }
 
 /// Logs a warning for each kind of work that has run for longer than `limit`.
@@ -90,7 +116,7 @@ mod tests {
         // a fresh daemon has recorded nothing, so every field must be its
         // zero/none shape, not an invented value.
         let state = test_state().await;
-        let report = report(&state);
+        let report = base_report(&state);
         assert_eq!(report.per_task.len(), 5);
         assert!(
             report.per_task.iter().all(|t| t.restarts == 0),
@@ -119,7 +145,7 @@ mod tests {
         state.record_watcher_events(3);
         state.record_watcher_reindexes(2, 1, std::path::Path::new("/w/a.md"));
 
-        let report = report(&state);
+        let report = base_report(&state);
         assert_eq!(report.defer_count, 2);
         assert_eq!(
             report.watcher,
@@ -138,9 +164,9 @@ mod tests {
             .acquire_maintenance_lane(state.shutdown_token())
             .await
             .expect("maintenance lane");
-        assert_eq!(report(&state).maintenance_blocking_secs, Some(0));
+        assert_eq!(base_report(&state).maintenance_blocking_secs, Some(0));
         drop(lane);
-        assert_eq!(report(&state).maintenance_blocking_secs, None);
+        assert_eq!(base_report(&state).maintenance_blocking_secs, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -163,7 +189,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(30)).await;
 
-        for status in report(&state).per_task {
+        for status in base_report(&state).per_task {
             let expected = if status.task == TaskName::Maintenance {
                 2
             } else {

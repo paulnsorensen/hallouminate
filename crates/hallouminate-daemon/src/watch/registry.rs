@@ -158,7 +158,7 @@ fn reclaim_matching_detached(
 
 fn stabilize_unresolved_roots(guard: &Inner, corpus: &CorpusConfig, roots: &mut [WatchRoot]) {
     for (index, root) in roots.iter_mut().enumerate() {
-        if root.resolution != RootResolution::Unresolved {
+        if root.resolution == RootResolution::Resolved {
             continue;
         }
         let mut prior: Option<&WatchRoot> = None;
@@ -307,6 +307,8 @@ struct Registration {
     lock_keys: Vec<CorpusKey>,
     cfg: Arc<Config>,
     roots: Vec<WatchRoot>,
+    /// Last observed absence, independent of the canonical roots kept for cleanup.
+    missing: Vec<PathBuf>,
     binding: Arc<()>,
     retirement_due: bool,
     retirement_missing: bool,
@@ -660,6 +662,8 @@ impl WatchRegistry {
             source: ConfigSource::Baseline,
             corpus_key: corpus_key(&corpus, &roots),
         };
+        let lock_keys = corpus_lock_keys(&corpus);
+        let missing = super::missing_paths(&roots);
         let mut guard = self.lock();
         if guard.regs.contains_key(&id) {
             return;
@@ -667,7 +671,8 @@ impl WatchRegistry {
         guard.regs.insert(
             id,
             Registration {
-                lock_keys: corpus_lock_keys(&corpus),
+                lock_keys,
+                missing,
                 corpus,
                 cfg,
                 roots,
@@ -702,6 +707,8 @@ impl WatchRegistry {
         cfg: Arc<Config>,
         mut roots: Vec<WatchRoot>,
     ) -> RegisterOutcome {
+        let lock_keys = corpus_lock_keys(&corpus);
+        let missing = super::missing_paths(&roots);
         let mut guard = self.lock();
         stabilize_unresolved_roots(&guard, &corpus, &mut roots);
         let id = RegistrationId {
@@ -723,7 +730,8 @@ impl WatchRegistry {
         });
         if unchanged {
             let existing = guard.regs.get_mut(&id).expect("checked above");
-            existing.lock_keys = corpus_lock_keys(&corpus);
+            existing.lock_keys = lock_keys;
+            existing.missing = missing;
             existing.corpus = corpus;
             existing.cfg = cfg;
             return RegisterOutcome::AlreadyRegistered;
@@ -791,7 +799,8 @@ impl WatchRegistry {
         guard.regs.insert(
             id.clone(),
             Registration {
-                lock_keys: corpus_lock_keys(&corpus),
+                lock_keys,
+                missing,
                 corpus,
                 cfg,
                 roots,
@@ -889,6 +898,7 @@ impl WatchRegistry {
         let mut built = Vec::new();
         for (id, corpus, previous, binding) in snapshot {
             let mut roots = build(&corpus);
+            let missing = super::missing_paths(&roots);
             let mut fully_resolved = true;
             for root in &roots {
                 if root.resolution != RootResolution::Resolved {
@@ -897,23 +907,24 @@ impl WatchRegistry {
                 }
             }
             for (index, root) in roots.iter_mut().enumerate() {
-                if root.resolution == RootResolution::Unresolved
+                if root.resolution != RootResolution::Resolved
                     && let Some(old) = previous.get(index)
                 {
                     *root = old.clone();
                 }
             }
-            built.push((id, roots, binding, fully_resolved));
+            built.push((id, roots, binding, fully_resolved, missing));
         }
 
         let mut guard = self.lock();
-        for (old_id, roots, binding, fully_resolved) in built {
-            let Some(current) = guard.regs.get(&old_id) else {
+        for (old_id, roots, binding, fully_resolved, missing) in built {
+            let Some(current) = guard.regs.get_mut(&old_id) else {
                 continue;
             };
             if current.retirement_due || !Arc::ptr_eq(&current.binding, &binding) {
                 continue;
             }
+            current.missing = missing;
             if current.roots == roots {
                 if fully_resolved && !roots.is_empty() {
                     let cfg = Arc::clone(&current.cfg);
@@ -1038,24 +1049,24 @@ impl WatchRegistry {
         cfg: Arc<Config>,
         build_roots: impl Fn(&CorpusConfig) -> Vec<WatchRoot>,
     ) -> Result<Vec<RetiredRegistration>, String> {
-        let built: Vec<_> = corpora
-            .into_iter()
-            .map(|corpus| {
-                let roots = build_roots(&corpus);
-                (corpus, roots)
-            })
-            .collect();
+        let mut built = Vec::new();
+        for corpus in corpora {
+            let roots = build_roots(&corpus);
+            let lock_keys = corpus_lock_keys(&corpus);
+            let missing = super::missing_paths(&roots);
+            built.push((corpus, roots, lock_keys, missing));
+        }
         let mut guard = self.lock();
         let mut candidates = Vec::new();
-        for (corpus, mut roots) in built {
+        for (corpus, mut roots, lock_keys, missing) in built {
             stabilize_unresolved_roots(&guard, &corpus, &mut roots);
             let id = RegistrationId {
                 source: source.clone(),
                 corpus_key: corpus_key(&corpus, &roots),
             };
-            candidates.push((id, corpus, roots));
+            candidates.push((id, corpus, roots, lock_keys, missing));
         }
-        for (id, _, roots) in &candidates {
+        for (id, _, roots, ..) in &candidates {
             if let Some(message) = binding_conflict(&guard, id, &cfg, roots) {
                 return Err(message);
             }
@@ -1077,7 +1088,7 @@ impl WatchRegistry {
                 let mut added = 0;
                 let mut reusable = HashSet::new();
                 let mut seen = HashSet::new();
-                for (id, _, roots) in &candidates {
+                for (id, _, roots, ..) in &candidates {
                     if !seen.insert(id.clone()) || guard.regs.contains_key(id) {
                         continue;
                     }
@@ -1137,7 +1148,7 @@ impl WatchRegistry {
                 guard.retry_sources.remove(path);
             }
         }
-        for (id, corpus, roots) in candidates {
+        for (id, corpus, roots, lock_keys, missing) in candidates {
             if over_limit && !guard.regs.contains_key(&id) {
                 let mut reclaimable = false;
                 for detached in &guard.detached {
@@ -1160,7 +1171,8 @@ impl WatchRegistry {
             if let Some(existing) = guard.regs.get_mut(&id)
                 && registration_equivalent(existing, &corpus, &cfg, &roots)
             {
-                existing.lock_keys = corpus_lock_keys(&corpus);
+                existing.lock_keys = lock_keys;
+                existing.missing = missing;
                 existing.corpus = corpus;
                 existing.cfg = cfg.clone();
                 if existing.retirement_due {
@@ -1183,7 +1195,8 @@ impl WatchRegistry {
             guard.regs.insert(
                 id.clone(),
                 Registration {
-                    lock_keys: corpus_lock_keys(&corpus),
+                    lock_keys,
+                    missing,
                     corpus,
                     cfg: cfg.clone(),
                     roots,
@@ -1798,6 +1811,21 @@ impl WatchRegistry {
         self.signal_changed();
         self.settled.notify_waiters();
         retired
+    }
+
+    /// Returns only known absences. Never probe the filesystem on the status path.
+    pub(crate) fn missing_folders(&self) -> Vec<(PathBuf, String)> {
+        let guard = self.lock();
+        let mut missing = Vec::new();
+        for reg in guard.regs.values() {
+            if reg.retirement_due {
+                continue;
+            }
+            for path in &reg.missing {
+                missing.push((path.clone(), reg.corpus.name.clone()));
+            }
+        }
+        missing
     }
 
     /// Count of registrations currently observed as [`Observation::Degraded`]

@@ -60,6 +60,7 @@ type NativeDebouncer = notify_debouncer_full::Debouncer<NativeWatcher, NoCache>;
 enum RootResolution {
     Resolved,
     Unresolved,
+    Missing,
 }
 
 /// One watched location: the directory handed to `notify`, the corpus that
@@ -895,6 +896,9 @@ struct PumpState {
     /// The directory that each installed watch was put on. A watch without an
     /// entry is installed again at the next reconcile tick.
     watched_directories: HashMap<PathBuf, WatchedDirectory>,
+    /// Desired watch paths that are confirmed absent. A path enters once,
+    /// so its log line and its one walk do not repeat at every tick.
+    missing: HashSet<PathBuf>,
     #[cfg(test)]
     native_watch_hook: Option<std::sync::Arc<std::sync::Mutex<NativeWatchHook>>>,
 }
@@ -957,6 +961,7 @@ impl PumpState {
     /// filter from before batching: a missing root or an unavailable
     /// backend gets no operation and its registrations are marked
     /// directly, and failed native removals wait for a reconcile tick.
+    /// A missing root is optional, so it never degrades a registration.
     fn build_reconcile_ops(
         &mut self,
         registry: &registry::WatchRegistry,
@@ -989,6 +994,7 @@ impl PumpState {
         let live: HashSet<&registry::RegistrationId> = snapshot.iter().map(|(id, _)| id).collect();
         self.degraded_backend.retain(|id| live.contains(id));
         self.retain_watch_retries(desired);
+        self.missing.retain(|path| desired.contains_key(path));
         let mut wanted: Vec<(&PathBuf, &RecursiveMode)> = desired.iter().collect();
         wanted.sort();
         for (path, mode) in wanted {
@@ -1008,10 +1014,22 @@ impl PumpState {
                 for id in &ids {
                     self.degraded_backend.remove(id);
                 }
-                for id in &ids {
-                    registry.mark_degraded(id, "watch root is missing".to_owned());
+                if confirmed_absent(&path) {
+                    self.note_missing(registry, snapshot, path, &ids);
+                } else {
+                    for id in &ids {
+                        registry.mark_degraded(id, "watch root is not a directory".to_owned());
+                    }
                 }
                 continue;
+            }
+            if self.missing.remove(&path) {
+                tracing::info!(
+                    target: "hallouminate::daemon",
+                    root = %path.display(),
+                    "watcher: missing watch root now exists",
+                );
+                registry.queue_full_walks(ids.iter().cloned());
             }
             if !self.should_attempt_watch(&path, mode, retry) {
                 let mut shared_status = None;
@@ -1220,6 +1238,10 @@ impl PumpState {
                 }
                 continue;
             }
+            if current.is_none() && confirmed_absent(path) {
+                retries.push((path.clone(), *mode));
+                continue;
+            }
             for (id, root) in &snapshot {
                 if root.watched == *path {
                     registry.mark_degraded(id, "watch root was replaced".to_owned());
@@ -1230,6 +1252,40 @@ impl PumpState {
         for (path, mode) in retries {
             self.note_watch_retry(path, mode);
         }
+    }
+
+    /// Records an absent watch path. A registration whose roots are all
+    /// absent has nothing to watch, so it counts as not degraded. The first
+    /// sighting schedules a cleanup walk. Periodic full scans still run.
+    fn note_missing(
+        &mut self,
+        registry: &registry::WatchRegistry,
+        snapshot: &[(registry::RegistrationId, WatchRoot)],
+        path: PathBuf,
+        ids: &[registry::RegistrationId],
+    ) {
+        for id in ids {
+            let mut all_absent = true;
+            for (owner, root) in snapshot {
+                if owner == id && !confirmed_absent(&root.watched) {
+                    all_absent = false;
+                    break;
+                }
+            }
+            if all_absent {
+                registry.mark_watched(id);
+            }
+        }
+        if self.missing.contains(&path) {
+            return;
+        }
+        tracing::info!(
+            target: "hallouminate::daemon",
+            root = %path.display(),
+            "watcher: watch root does not exist; it is watched once created",
+        );
+        registry.expire_walks(ids.iter().cloned());
+        self.missing.insert(path);
     }
 
     fn note_watch_retry(&mut self, path: PathBuf, mode: RecursiveMode) {
@@ -1258,6 +1314,7 @@ impl PumpState {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         }
@@ -1305,7 +1362,8 @@ fn spawn_registration_catch_up(state: DaemonState, id: RegistrationId, tracker: 
                     return;
                 }
             }
-            let _guard = state.lock_corpus(&corpus_lock_keys(&corpus)).await;
+            let keys = blocking_watch_io(|| corpus_lock_keys(&corpus));
+            let _guard = state.lock_corpus(&keys).await;
             match state.resources_for(&cfg).await {
                 Ok(res) => {
                     let reg = state.make_registry();
@@ -1400,6 +1458,20 @@ pub(crate) struct RuntimeRegistration {
     /// Corpora whose registration this call newly queued for a catch-up.
     /// Corpora that were already registered unchanged are not listed.
     pub(crate) queued: Vec<String>,
+    /// Missing paths observed while resolving this request's watch roots.
+    pub(crate) missing_by_corpus: HashMap<String, Vec<PathBuf>>,
+}
+
+/// Lets Tokio serve IPC during root probes without detaching work from the
+/// ordered pump or the request's admission permit. The daemon requires a
+/// multithread runtime; paused current-thread tests must run inline.
+pub(super) fn blocking_watch_io<T>(work: impl FnOnce() -> T) -> T {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(work);
+    }
+    work()
 }
 
 /// Derives this call's `ConfigSource` from `repo_path` (`None` means the
@@ -1417,8 +1489,13 @@ pub(crate) fn register_runtime_corpora(
     let cfg = std::sync::Arc::new(cfg.clone());
     let mut limit_reached = false;
     let mut queued = Vec::new();
+    let mut missing_by_corpus = HashMap::new();
     for corpus in corpora {
         let roots = watch_roots_for(corpus);
+        let missing = missing_paths(&roots);
+        if !missing.is_empty() {
+            missing_by_corpus.insert(corpus.name.clone(), missing);
+        }
         if state
             .watch_registry()
             .is_registered_unchanged(&source, corpus, &cfg, &roots)
@@ -1446,6 +1523,7 @@ pub(crate) fn register_runtime_corpora(
         source,
         limit_reached,
         queued,
+        missing_by_corpus,
     })
 }
 
@@ -1575,7 +1653,7 @@ async fn run_pump(
             // staleness to `watch.reconcile_interval_secs` even if this
             // arm were somehow never polled.
             () = state.watch_registry().changed().notified() => {
-                pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
+                blocking_watch_io(|| pump.reconcile(&state, &tracker, WatchRetry::RegistryChange));
                 last_reconciled = state.watch_registry().generation();
                 continue;
             }
@@ -1586,7 +1664,9 @@ async fn run_pump(
                     &mut pending.lock().expect("watch pending-paths mutex").rescan,
                 );
                 queue_rescans(state.watch_registry(), &rescan);
-                run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
+                blocking_watch_io(|| {
+                    run_reconcile_tick(&state, &mut pump, &tracker, &mut reload_failures);
+                });
                 last_reconciled = state.watch_registry().generation();
                 continue;
             }
@@ -1612,7 +1692,7 @@ async fn run_pump(
         // prior work.
         let current_generation = state.watch_registry().generation();
         if current_generation != last_reconciled {
-            pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
+            blocking_watch_io(|| pump.reconcile(&state, &tracker, WatchRetry::RegistryChange));
             last_reconciled = state.watch_registry().generation();
         }
         // Probe before the drain: paths left in `pending` keep coalescing with
@@ -1652,7 +1732,7 @@ async fn run_pump(
 /// enumeration fails; then no pump exists and no degraded reconciliation
 /// runs. A native backend failure still returns a handle, in degraded mode.
 pub(crate) fn spawn_corpus_watcher(state: &DaemonState) -> Option<WatcherHandle> {
-    spawn_corpus_watcher_with(state, build_debouncer)
+    blocking_watch_io(|| spawn_corpus_watcher_with(state, build_debouncer))
 }
 
 /// Seam for tests: swaps in a `debouncer_factory` other than [`build_debouncer`]
@@ -1709,6 +1789,7 @@ fn spawn_corpus_watcher_with(
         watch_retries: HashMap::new(),
         unwatch_retries: HashMap::new(),
         watched_directories: HashMap::new(),
+        missing: HashSet::new(),
         #[cfg(test)]
         native_watch_hook: None,
     };
@@ -1968,21 +2049,14 @@ fn can_move_directories(kind: notify::EventKind) -> bool {
 /// Retains a not-yet-created root so recovery can install it when it appears.
 fn build_watch_root(corpus: &CorpusConfig, raw: &str) -> Option<WatchRoot> {
     let root = expand_tilde(raw);
+    #[cfg(test)]
+    tests::pause_root_probe(&root);
     let (canonical_root, resolution) = match root.canonicalize() {
         Ok(canonical) => (canonical, RootResolution::Resolved),
         Err(_) => (root.clone(), RootResolution::Unresolved),
     };
-    if root.is_dir() {
-        Some(WatchRoot {
-            watched: root,
-            canonical_watched: canonical_root,
-            corpus: corpus.clone(),
-            canonical_file_root: None,
-            configured_file_root: None,
-            resolution,
-            mode: RecursiveMode::Recursive,
-        })
-    } else if root.is_file() {
+    let metadata = root.metadata();
+    if metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
         let parent = root.parent()?.to_path_buf();
         let canonical_watched = canonicalize_or_passthrough(&parent).into_path_buf();
         Some(WatchRoot {
@@ -1995,6 +2069,11 @@ fn build_watch_root(corpus: &CorpusConfig, raw: &str) -> Option<WatchRoot> {
             mode: RecursiveMode::NonRecursive,
         })
     } else {
+        let resolution = match metadata {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => RootResolution::Missing,
+            Err(_error) => RootResolution::Unresolved,
+            Ok(_metadata) => resolution,
+        };
         Some(WatchRoot {
             canonical_watched: canonical_root,
             watched: root,
@@ -2013,6 +2092,16 @@ fn watch_roots_for(corpus: &CorpusConfig) -> Vec<WatchRoot> {
         .iter()
         .filter_map(|raw| build_watch_root(corpus, raw))
         .collect()
+}
+
+fn missing_paths(roots: &[WatchRoot]) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    for root in roots {
+        if root.resolution == RootResolution::Missing {
+            missing.push(root.watched.clone());
+        }
+    }
+    missing
 }
 
 /// Resolve the configuration a changed path is indexed under: the retained
@@ -3036,10 +3125,8 @@ mod tests {
         apply(WatchRetry::RegistryChange);
         assert_eq!(
             state.watch_registry().observation(&id),
-            Some(registry::Observation::Degraded {
-                error: "watch root is missing".to_owned(),
-                retrying: true,
-            })
+            Some(registry::Observation::Watched),
+            "a missing root is not degraded"
         );
 
         std::fs::create_dir(&root).expect("recreate root");
@@ -3059,6 +3146,249 @@ mod tests {
                 retrying: false,
             })
         );
+    }
+
+    struct RootProbePause {
+        path: PathBuf,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+
+    static ROOT_PROBE_PAUSE: std::sync::Mutex<Option<RootProbePause>> = std::sync::Mutex::new(None);
+
+    pub(super) fn pause_root_probe(root: &Path) {
+        let pause = ROOT_PROBE_PAUSE
+            .lock()
+            .expect("probe lock")
+            .take_if(|pause| pause.path == root);
+        if let Some(RootProbePause {
+            entered, resume, ..
+        }) = pause
+        {
+            entered.send(()).expect("signal held probe");
+            let _ = resume.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn status_ipc_during_watcher_refresh_and_ground_registration() {
+        use crate::{DaemonRequest, DaemonRequestPayload, ExtendedStatusReport, GroundResult};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonical tempdir");
+        let optional = base.join("optional");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = base.join("ground").display().to_string();
+        cfg.search.cold_wait_ms = 0;
+        cfg.watch.reconcile_interval_secs = Some(3600);
+        cfg.corpora
+            .push(corpus("optional", optional.to_str().unwrap(), &["**/*.md"]));
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let socket = tmp.path().join("daemon.sock");
+        let server = tokio::spawn({
+            let state = state.clone();
+            let socket = socket.clone();
+            async move { crate::serve(&state, &socket).await }
+        });
+        let client = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(client) = crate::connect_at(&socket).await {
+                    return client;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon listener");
+
+        let hold_probe = |path| {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            *ROOT_PROBE_PAUSE.lock().expect("probe lock") = Some(RootProbePause {
+                path,
+                entered,
+                resume,
+            });
+            let client = &client;
+            let optional = &optional;
+            let status = DaemonRequest::new(&base, DaemonRequestPayload::Status);
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), started)
+                    .await
+                    .expect("probe must start")
+                    .expect("held probe");
+                let report: ExtendedStatusReport =
+                    tokio::time::timeout(Duration::from_secs(5), client.call(status))
+                        .await
+                        .expect("Status timeout")
+                        .expect("Status IPC");
+                let answered_while_held = release.send(()).is_ok();
+                assert_eq!(
+                    report.missing_folders[0].path,
+                    optional.display().to_string()
+                );
+                answered_while_held
+            }
+        };
+
+        let slow = base.join("slow");
+        std::fs::create_dir(&slow).expect("create slow root");
+        let watched = corpus("slow", slow.to_str().unwrap(), &["**/*.md"]);
+        let roots = watch_roots_for(&watched);
+        let status = hold_probe(slow);
+        state
+            .watch_registry()
+            .seed_baseline(watched, std::sync::Arc::new(cfg), roots);
+        let refresh = status.await;
+
+        std::fs::create_dir(base.join(".hallouminate")).expect("config dir");
+        std::fs::write(
+            base.join(".hallouminate/config.toml"),
+            "[[corpus]]\nname = \"local\"\npaths = [\"local\"]\n",
+        )
+        .expect("repo layer");
+        std::fs::create_dir(base.join("local")).expect("create local root");
+        let status = hold_probe(base.join("local"));
+        let ground = DaemonRequest::new(
+            &base,
+            DaemonRequestPayload::Ground(
+                serde_json::from_value(serde_json::json!({"query": "q", "corpus": "optional"}))
+                    .expect("ground request"),
+            ),
+        );
+        let (registration, result) = tokio::join!(status, client.call::<GroundResult>(ground));
+        result.expect("Ground IPC");
+        state.shutdown_token().cancel();
+        server.await.expect("server task").expect("serve");
+        assert!(
+            refresh && registration,
+            "Status must answer while probes are held: refresh={refresh}, registration={registration}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_serves_the_previous_snapshot_during_a_slow_root_refresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let folder = tmp.path().join("optional");
+        let slow = tmp.path().join("slow");
+        std::fs::create_dir(&slow).expect("mkdir slow");
+        let corpora = [
+            corpus("optional", folder.to_str().unwrap(), &["**/*.md"]),
+            corpus("slow", slow.to_str().unwrap(), &["**/*.md"]),
+        ];
+        register_runtime_corpora(&state, None, &corpora, &cfg).expect("register");
+        let registry = state.watch_registry();
+        registry.refresh_roots(watch_roots_for);
+        std::fs::create_dir(&folder).expect("mkdir optional");
+
+        std::thread::scope(|scope| {
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                registry.refresh_roots(|corpus| {
+                    if corpus.name == "slow" {
+                        entered.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    watch_roots_for(corpus)
+                });
+            });
+            started.recv().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let state = &state;
+            scope.spawn(move || send.send(crate::status::report(state)).unwrap());
+            let report = receive.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            let report = report.expect("status must not wait for another root");
+            assert_eq!(
+                report.missing_folders,
+                [crate::MissingFolder {
+                    path: folder.display().to_string(),
+                    corpora: vec!["optional".to_owned()],
+                }]
+            );
+        });
+        assert!(crate::status::report(&state).missing_folders.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_root_keeps_its_snapshot_and_periodic_full_walk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let root = tmp.path().join("absent");
+        register_runtime_corpora(
+            &state,
+            None,
+            &[corpus("absent", root.to_str().unwrap(), &["**/*.md"])],
+            &cfg,
+        )
+        .expect("register");
+        let registry = state.watch_registry();
+        let mut pump = PumpState::test_default();
+        let mut tick = || {
+            registry.mark_walks_due(Duration::from_secs(3600));
+            registry.refresh_roots(watch_roots_for);
+            let snapshot = registry.snapshot_roots();
+            let desired = PumpState::desired_watches(&snapshot);
+            let ops =
+                pump.build_reconcile_ops(registry, &snapshot, &desired, WatchRetry::ReconcileTick);
+            pump.apply_reconcile_ops(registry, &snapshot, ops);
+            let mut walks = 0;
+            while let Some(id) = registry.begin_next_catch_up(1) {
+                registry.finish_catch_up(&id, Ok(()));
+                walks += 1;
+            }
+            walks
+        };
+
+        assert_eq!(tick(), 1, "the first walk of the registration");
+        assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert_eq!(tick(), 1, "the periodic safety scan still runs");
+        assert_eq!(tick(), 0);
+
+        std::fs::create_dir(&root).expect("create root");
+        let report = crate::status::report(&state);
+        assert_eq!(
+            report.missing_folders,
+            [crate::MissingFolder {
+                path: root.display().to_string(),
+                corpora: vec!["absent".to_owned()],
+            }],
+            "status must use the last reconcile, not probe the folder"
+        );
+        assert_eq!(tick(), 1, "the folder appeared");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
+
+        for (id, _) in registry.snapshot_roots() {
+            registry.mark_watched(&id);
+        }
+        std::fs::remove_dir(&root).expect("remove root");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
+        assert_eq!(
+            [tick(), tick()],
+            [0, 1],
+            "one walk prunes the deleted folder at the next tick"
+        );
+        assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
+        assert_eq!(crate::status::report(&state).missing_folders.len(), 1);
+        registry
+            .replace_source(
+                ConfigSource::Baseline,
+                Vec::new(),
+                std::sync::Arc::new(cfg),
+                watch_roots_for,
+            )
+            .expect("remove the registration");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -3116,6 +3446,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::ReconcileTick);
@@ -3128,11 +3459,11 @@ mod tests {
                 .all(|batch| batch.iter().all(|op| op.path() != root)),
             "a missing root must never reach a native batch"
         );
-        let Some(registry::Observation::Degraded { .. }) =
-            state.watch_registry().observation(&original_id)
-        else {
-            panic!("missing root must be degraded");
-        };
+        assert_eq!(
+            state.watch_registry().observation(&original_id),
+            Some(registry::Observation::Watched),
+            "a missing root is not degraded"
+        );
         let task = tokio::spawn(run_pump(
             state.clone(),
             pump,
@@ -3388,6 +3719,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3449,6 +3781,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3519,6 +3852,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3601,6 +3935,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         (pump, hook)
@@ -4938,6 +5273,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -5068,6 +5404,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -5159,6 +5496,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -5284,6 +5622,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -6538,6 +6877,7 @@ body
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
                 watched_directories: HashMap::new(),
+                missing: HashSet::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6622,6 +6962,7 @@ body
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
                 watched_directories: HashMap::new(),
+                missing: HashSet::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },

@@ -167,7 +167,7 @@ Each warning in a `ground` response carries a `code` and a `message`.
 | `lexical-fallback-scan-timeout` | The indexable-file scan for the fallback ran out of time. |
 | `lexical-fallback-failed` | The fallback could not list or search the files with no indexed rows. |
 | `index-coverage` | Fewer files are indexed than the corpus selects. |
-| `index-reconciliation` | Reconciliation is pending, failed, degraded, or not watched. |
+| `index-reconciliation` | Reconciliation is pending, failed, degraded, or not watched, or a folder of the pinned corpus does not exist. |
 | `config-path-outside-repo` | The server skipped a configured path outside the repository root. |
 | `cross-repo-union` | A union search resolved a name collision between repositories. |
 | `crossencoder-unavailable` | The reranker was unavailable; ranking fell back to fusion order. |

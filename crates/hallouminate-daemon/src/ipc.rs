@@ -511,6 +511,27 @@ pub struct StatusReport {
     pub recent_watchdog_aborts: u32,
 }
 
+/// Adds watcher observations without changing the fields of [`StatusReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedStatusReport {
+    /// The original status fields, at the top level of the wire payload.
+    #[serde(flatten)]
+    pub report: StatusReport,
+    /// Configured corpus folders that do not exist on this machine, one entry
+    /// for each distinct path. They are optional, so they do not count as
+    /// degraded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_folders: Vec<MissingFolder>,
+}
+
+/// A configured corpus folder that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingFolder {
+    pub path: String,
+    /// Names of the corpora that declare the folder, sorted.
+    pub corpora: Vec<String>,
+}
+
 /// One of the five long-lived daemon loops that the supervisor restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -677,6 +698,33 @@ mod tests {
         .expect("page grouping and counts output deserialize");
         assert_eq!(req.group_by, GroundGroupBy::Page);
         assert_eq!(req.output, GroundOutput::Counts);
+    }
+
+    #[test]
+    fn status_report_decodes_across_daemon_versions() {
+        let older = serde_json::json!({
+            "per_task": [],
+            "debt": "ok",
+            "defer_count": 0,
+            "watcher": {"events": 0, "reindexes": 0, "noop_reindexes": 0},
+        });
+        let mut report: ExtendedStatusReport =
+            serde_json::from_value(older).expect("an older daemon's payload");
+        assert!(report.missing_folders.is_empty());
+        let empty = serde_json::to_value(&report).expect("encode an empty list");
+        assert!(empty.get("missing_folders").is_none());
+
+        report.missing_folders.push(MissingFolder {
+            path: "/gone".to_owned(),
+            corpora: vec!["wiki".to_owned()],
+        });
+        let newer = serde_json::to_value(&report).expect("encode the extended report");
+        assert_eq!(newer["missing_folders"][0]["path"], "/gone");
+        let legacy: StatusReport =
+            serde_json::from_value(newer.clone()).expect("old clients ignore new fields");
+        assert_eq!(legacy.debt, DebtLevel::Ok);
+        let current: ExtendedStatusReport = serde_json::from_value(newer).expect("new client");
+        assert_eq!(current.missing_folders, report.missing_folders);
     }
 
     #[test]
