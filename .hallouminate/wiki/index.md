@@ -9,7 +9,7 @@ and the per-session reports under `.cheese/` (corpus `cheese-local`).
 ## Topics
 
 - [architecture](architecture.md) — five-crate sliced-bread workspace (app, daemon, config, domain, adapters), dependency direction, entry points.
-- [blocking-inference-offload](blocking-inference-offload.md) — which CPU-bound daemon paths hop off tokio workers and which still run inline; coverage gaps (#217, #219).
+- [blocking-inference-offload](blocking-inference-offload.md) — which CPU-bound daemon paths hop off tokio workers, and how a fair queue keeps searches from waiting behind indexing (#217, #219).
 - [build-channel-paths](build-channel-paths.md) — how the `HALLOUMINATE_RELEASE_CHANNEL` marker splits release and dev builds into `hallouminate` and `hallouminate-dev` paths and sockets, what stays shared, and the release guard (#790).
 - [claim-provenance-marks](claim-provenance-marks.md) — inline `<!--claim:STATUS-->` marks parsed at index time, stored per chunk in Lance and surfaced in `ground`; how they differ from page-level frontmatter.
 - [code-aware-chunking](code-aware-chunking.md) — deferred/future-phase plan for tree-sitter source-code indexing (not shipped today).

@@ -10,11 +10,10 @@ use hallouminate_domain::embeddings::{
 /// Output dimensionality shared by every supported model. All three embed to
 /// 384-dim vectors, so the rest of the pipeline can use a fixed-size array.
 pub const EMBEDDING_DIM: usize = 384;
-/// Bounded fastembed batch size for ONNX runs. The ORT CPU arena is now
-/// disabled outright (see [`cpu_no_arena`]), so this batch cap is a
-/// secondary bound on transient peak memory during one embed call, not
-/// the primary arena-growth mitigation (see
-/// `.hallouminate/wiki/ort-arena-retention.md`).
+/// Bounded fastembed batch size for ONNX runs. Indexing sends smaller calls
+/// (`PASSAGE_SLICE` in `lance.rs`), so this cap only limits a larger call.
+/// The primary arena-growth mitigation is the disabled ORT CPU arena (see
+/// [`cpu_no_arena`] and `.hallouminate/wiki/ort-arena-retention.md`).
 const EMBED_BATCH_SIZE: usize = 32;
 
 /// Tokenizer max sequence length for embed sessions. ORT allocates

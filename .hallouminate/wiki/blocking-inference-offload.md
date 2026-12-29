@@ -1,6 +1,6 @@
 ---
 status: reviewed
-last_verified: 2026-08-30
+last_verified: 2026-12-29
 confidence: high
 sources:
   - https://github.com/paulnsorensen/hallouminate/issues/217
@@ -39,13 +39,12 @@ current crate layout, not the historical one.
 
 Both hot embedding paths named in #217 — bulk-index (passage) and
 ground-query embedding — are adapter-owned and no longer inline on tokio
-workers. Bulk index (`LanceStore::apply_batch`,
-`crates/hallouminate-adapters/src/lance.rs:1168`, embed call at line 1196)
-and ground query (`LanceStore::vector_scan`, `lance.rs:1685`, embed call at
-line 1695) both route through the private `run_embedding_blocking` helper
-(`lance.rs:816-841`), which wraps the actual `EmbedBatch::embed_batch` call
-in `tokio::task::spawn_blocking`. Neither call site embeds inline on a tokio
-worker.
+workers. Bulk index (`LanceStore::embed_content`) and ground query
+(`LanceStore::retrieve_signals_with`) both route through the private
+`run_embedding_blocking` helper, which wraps the actual
+`EmbedBatch::embed_batch` call in `tokio::task::spawn_blocking`. All three
+live in `crates/hallouminate-adapters/src/lance.rs`. Neither call site embeds
+inline on a tokio worker.
 
 Worst-case worker starvation from a burst of embeds is resolved by this
 offload — the embed work runs off the tokio worker pool. The remaining
@@ -90,4 +89,4 @@ arena memory makes process topology matter,
 `spawn_blocking` task does not stop the daemon, and when `daemon status`
 shows it.
 
-_Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-08-30 · Supersedes: —_
+_Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-12-29 · Supersedes: —_

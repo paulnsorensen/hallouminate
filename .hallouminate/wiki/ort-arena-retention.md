@@ -88,9 +88,11 @@ are throwaway files under `/tmp/hm-bench/` (config with an isolated
 - Process exit reclaims everything. `daemon-idle-exit` remains the
   backstop, but it is starved under multi-instance fleets (#222): with
   ten MCP `serve` clients attached, a 900 s global gap is rare.
-- `EMBED_BATCH_SIZE = 32` and `RERANK_BATCH_SIZE = 32` bound the transient
-  peak. `EMBED_MAX_LENGTH = 416` (chunk budget 384 + 32 headroom) bounds
-  the seq² term.
+- `PASSAGE_SLICE = 4` (`lance.rs`) bounds the passages in one indexing call,
+  so it bounds the embed peak. `EMBED_BATCH_SIZE = 32` is only fastembed's
+  internal cap and no longer limits indexing. `RERANK_BATCH_SIZE = 32` bounds
+  the rerank peak. `EMBED_MAX_LENGTH = 416` (chunk budget 384 + 32 headroom)
+  bounds the seq² term. The table above was measured at batch 32.
 - `embeddings.idle_evict_secs` is a deprecated no-op.
 - Prior diagnosis: `.cheese/research/fastembed-ort-arena-leak/`. This
   round: `.cheese/research/ort-kleidiai-gemm-retention/`,
