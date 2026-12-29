@@ -15,7 +15,7 @@ for each release window.
 
 ### Fixed
 
-- Indexer: a frontmatter block with more than 256 `[` and `{` characters is now treated as malformed, so a crafted page can no longer stall indexing; the page body is still indexed, with a warning
+- Indexer: frontmatter with more than 256 `[` and `{` characters combined no longer stalls indexing. The block stays searchable as body text but loses its structured metadata. `add_markdown` returns a warning
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
