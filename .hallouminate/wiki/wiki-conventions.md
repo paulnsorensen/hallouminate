@@ -263,7 +263,7 @@ auto-index only touches the marker block.
 - Keep entries short — a wiki page is not a tutorial. ~50-150 lines is the right band.
 
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
-[^frontmatter]: crates/hallouminate-domain/src/corpus/frontmatter.rs:50-66,235-268
+[^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
 [^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-53; site/src/content/docs/mcp.md:86-94
 [^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:55-104
 [^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:108-115,153-159
