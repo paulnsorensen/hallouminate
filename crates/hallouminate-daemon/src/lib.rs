@@ -61,7 +61,7 @@ pub use ipc::{
     ListFilesResult, ListTreeRequest, ListTreeResult, Position, ReadMarkdownRequest,
     ReadMarkdownResult,
 };
-pub use ipc::{DebtLevel, StatusReport, TaskName, TaskStatus, WatcherCounters};
+pub use ipc::{DebtLevel, MissingFolder, StatusReport, TaskName, TaskStatus, WatcherCounters};
 pub use lifecycle::{
     DaemonStatus, restart, restart_logged, restart_with, status, status_logged, stop, stop_logged,
 };

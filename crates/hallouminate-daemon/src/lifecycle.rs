@@ -372,6 +372,7 @@ mod tests {
                     waiting_secs: None,
                     maintenance_blocking_secs: None,
                     recent_watchdog_aborts: 0,
+                    missing_folders: Vec::new(),
                 });
                 let mut response = serde_json::to_string(&response).expect("serialize response");
                 response.push('\n');

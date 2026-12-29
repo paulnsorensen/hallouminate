@@ -878,6 +878,7 @@ mod tests {
                     waiting_secs: None,
                     maintenance_blocking_secs: None,
                     recent_watchdog_aborts: 0,
+                    missing_folders: Vec::new(),
                 }),
             ];
             for response in responses {

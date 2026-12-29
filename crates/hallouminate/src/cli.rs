@@ -543,8 +543,24 @@ fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
             report.recent_watchdog_aborts,
         );
     }
+    if !report.missing_folders.is_empty() {
+        out.push_str("missing folders (optional; watched once created):\n");
+        for folder in report.missing_folders.iter().take(MISSING_FOLDER_LINES) {
+            let _ = writeln!(out, "  {} ({})", folder.path, folder.corpora.join(", "));
+        }
+        let hidden = report
+            .missing_folders
+            .len()
+            .saturating_sub(MISSING_FOLDER_LINES);
+        if hidden > 0 {
+            let _ = writeln!(out, "  ... and {hidden} more");
+        }
+    }
     out
 }
+
+/// Most missing folders that `daemon status` lists by path.
+const MISSING_FOLDER_LINES: usize = 10;
 
 #[cfg(test)]
 mod tests {
@@ -999,6 +1015,7 @@ mod tests {
             waiting_secs: Some(320),
             maintenance_blocking_secs: Some(41),
             recent_watchdog_aborts: 2,
+            missing_folders: Vec::new(),
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -1036,6 +1053,7 @@ mod tests {
             waiting_secs: None,
             maintenance_blocking_secs: None,
             recent_watchdog_aborts: 0,
+            missing_folders: Vec::new(),
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -1054,6 +1072,40 @@ mod tests {
     }
 
     #[test]
+    fn daemon_status_render_lists_missing_folders_up_to_a_limit() {
+        use hallouminate_daemon::{DebtLevel, MissingFolder, StatusReport, WatcherCounters};
+        let mut missing_folders = Vec::new();
+        for index in 0..12 {
+            missing_folders.push(MissingFolder {
+                path: format!("/gone/{index:02}"),
+                corpora: vec!["one".to_string(), "two".to_string()],
+            });
+        }
+        let report = StatusReport {
+            per_task: Vec::new(),
+            debt: DebtLevel::Ok,
+            defer_count: 0,
+            watcher: WatcherCounters::default(),
+            degraded_watch_roots: 0,
+            waiting_files: 0,
+            waiting_secs: None,
+            maintenance_blocking_secs: None,
+            recent_watchdog_aborts: 0,
+            missing_folders,
+        };
+        let rendered = render_status_report(&report);
+        let lines: Vec<&str> = rendered.lines().skip(6).collect();
+        assert_eq!(lines.len(), 12, "{rendered}");
+        assert_eq!(
+            lines[0],
+            "missing folders (optional; watched once created):"
+        );
+        assert_eq!(lines[1], "  /gone/00 (one, two)");
+        assert_eq!(lines[10], "  /gone/09 (one, two)");
+        assert_eq!(lines[11], "  ... and 2 more");
+    }
+
+    #[test]
     fn daemon_status_render_handles_an_idle_report() {
         use hallouminate_daemon::{DebtLevel, StatusReport, WatcherCounters};
         let report = StatusReport {
@@ -1066,6 +1118,7 @@ mod tests {
             waiting_secs: None,
             maintenance_blocking_secs: None,
             recent_watchdog_aborts: 0,
+            missing_folders: Vec::new(),
         };
         let rendered = render_status_report(&report);
         let lines: Vec<&str> = rendered.lines().collect();

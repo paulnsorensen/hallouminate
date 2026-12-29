@@ -509,6 +509,19 @@ pub struct StatusReport {
     /// this daemon started.
     #[serde(default)]
     pub recent_watchdog_aborts: u32,
+    /// Configured corpus folders that do not exist on this machine, one entry
+    /// for each distinct path. They are optional, so they do not count as
+    /// degraded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_folders: Vec<MissingFolder>,
+}
+
+/// A configured corpus folder that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingFolder {
+    pub path: String,
+    /// Names of the corpora that declare the folder, sorted.
+    pub corpora: Vec<String>,
 }
 
 /// One of the five long-lived daemon loops that the supervisor restarts.
@@ -677,6 +690,23 @@ mod tests {
         .expect("page grouping and counts output deserialize");
         assert_eq!(req.group_by, GroundGroupBy::Page);
         assert_eq!(req.output, GroundOutput::Counts);
+    }
+
+    #[test]
+    fn status_report_decodes_across_daemon_versions() {
+        let older = serde_json::json!({
+            "per_task": [],
+            "debt": "ok",
+            "defer_count": 0,
+            "watcher": {"events": 0, "reindexes": 0, "noop_reindexes": 0},
+        });
+        let report: StatusReport =
+            serde_json::from_value(older.clone()).expect("an older daemon's payload");
+        assert_eq!(report.missing_folders, []);
+
+        let mut newer = older;
+        newer["a_field_from_a_newer_daemon"] = serde_json::json!([{"path": "/gone"}]);
+        serde_json::from_value::<StatusReport>(newer).expect("unknown fields are ignored");
     }
 
     #[test]

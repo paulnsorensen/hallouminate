@@ -3,10 +3,14 @@
 //! counters, debt classification, work in progress). `daemon status`
 //! reports TRUTH from this storage, not liveness.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use hallouminate_domain::corpus::missing_roots;
+
 use super::debt;
-use super::ipc::{self, StatusReport, TaskName, TaskStatus};
+use super::ipc::{self, MissingFolder, StatusReport, TaskName, TaskStatus};
 use super::state::DaemonState;
 
 pub(super) fn report(state: &DaemonState) -> StatusReport {
@@ -39,7 +43,27 @@ pub(super) fn report(state: &DaemonState) -> StatusReport {
         waiting_secs: waiting_for.map(|waited| waited.as_secs()),
         maintenance_blocking_secs: state.maintenance_in_lane_for().map(|held| held.as_secs()),
         recent_watchdog_aborts: state.recent_watchdog_aborts(),
+        missing_folders: missing_folders(state),
     }
+}
+
+/// The missing folders of all registered corpora. Several config sources can
+/// register one corpus, so the result holds each folder once.
+fn missing_folders(state: &DaemonState) -> Vec<MissingFolder> {
+    let mut folders: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for corpus in state.watch_registry().retained_corpora() {
+        for path in missing_roots(&corpus) {
+            folders.entry(path).or_default().insert(corpus.name.clone());
+        }
+    }
+    let mut missing = Vec::new();
+    for (path, corpora) in folders {
+        missing.push(MissingFolder {
+            path: path.display().to_string(),
+            corpora: corpora.into_iter().collect(),
+        });
+    }
+    missing
 }
 
 /// Logs a warning for each kind of work that has run for longer than `limit`.

@@ -895,6 +895,9 @@ struct PumpState {
     /// The directory that each installed watch was put on. A watch without an
     /// entry is installed again at the next reconcile tick.
     watched_directories: HashMap<PathBuf, WatchedDirectory>,
+    /// Desired watch paths that are confirmed absent. A path enters once,
+    /// so its log line and its one walk do not repeat at every tick.
+    missing: HashSet<PathBuf>,
     #[cfg(test)]
     native_watch_hook: Option<std::sync::Arc<std::sync::Mutex<NativeWatchHook>>>,
 }
@@ -957,6 +960,7 @@ impl PumpState {
     /// filter from before batching: a missing root or an unavailable
     /// backend gets no operation and its registrations are marked
     /// directly, and failed native removals wait for a reconcile tick.
+    /// A missing root is optional, so it never degrades a registration.
     fn build_reconcile_ops(
         &mut self,
         registry: &registry::WatchRegistry,
@@ -989,6 +993,7 @@ impl PumpState {
         let live: HashSet<&registry::RegistrationId> = snapshot.iter().map(|(id, _)| id).collect();
         self.degraded_backend.retain(|id| live.contains(id));
         self.retain_watch_retries(desired);
+        self.missing.retain(|path| desired.contains_key(path));
         let mut wanted: Vec<(&PathBuf, &RecursiveMode)> = desired.iter().collect();
         wanted.sort();
         for (path, mode) in wanted {
@@ -1008,10 +1013,22 @@ impl PumpState {
                 for id in &ids {
                     self.degraded_backend.remove(id);
                 }
-                for id in &ids {
-                    registry.mark_degraded(id, "watch root is missing".to_owned());
+                if confirmed_absent(&path) {
+                    self.note_missing(registry, snapshot, path, &ids);
+                } else {
+                    for id in &ids {
+                        registry.mark_degraded(id, "watch root is not a directory".to_owned());
+                    }
                 }
                 continue;
+            }
+            if self.missing.remove(&path) {
+                tracing::info!(
+                    target: "hallouminate::daemon",
+                    root = %path.display(),
+                    "watcher: missing watch root now exists",
+                );
+                registry.queue_full_walks(ids.iter().cloned());
             }
             if !self.should_attempt_watch(&path, mode, retry) {
                 let mut shared_status = None;
@@ -1220,6 +1237,10 @@ impl PumpState {
                 }
                 continue;
             }
+            if current.is_none() && confirmed_absent(path) {
+                retries.push((path.clone(), *mode));
+                continue;
+            }
             for (id, root) in &snapshot {
                 if root.watched == *path {
                     registry.mark_degraded(id, "watch root was replaced".to_owned());
@@ -1230,6 +1251,41 @@ impl PumpState {
         for (path, mode) in retries {
             self.note_watch_retry(path, mode);
         }
+    }
+
+    /// Records an absent watch path. A registration whose roots are all
+    /// absent has nothing to watch, so it counts as not degraded. The first
+    /// sighting makes one walk due, which removes the rows of a folder that
+    /// was deleted.
+    fn note_missing(
+        &mut self,
+        registry: &registry::WatchRegistry,
+        snapshot: &[(registry::RegistrationId, WatchRoot)],
+        path: PathBuf,
+        ids: &[registry::RegistrationId],
+    ) {
+        for id in ids {
+            let mut all_absent = true;
+            for (owner, root) in snapshot {
+                if owner == id && !confirmed_absent(&root.watched) {
+                    all_absent = false;
+                    break;
+                }
+            }
+            if all_absent {
+                registry.mark_watched(id);
+            }
+        }
+        if self.missing.contains(&path) {
+            return;
+        }
+        tracing::info!(
+            target: "hallouminate::daemon",
+            root = %path.display(),
+            "watcher: watch root does not exist; it is watched once created",
+        );
+        registry.expire_walks(ids.iter().cloned());
+        self.missing.insert(path);
     }
 
     fn note_watch_retry(&mut self, path: PathBuf, mode: RecursiveMode) {
@@ -1258,6 +1314,7 @@ impl PumpState {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         }
@@ -1709,6 +1766,7 @@ fn spawn_corpus_watcher_with(
         watch_retries: HashMap::new(),
         unwatch_retries: HashMap::new(),
         watched_directories: HashMap::new(),
+        missing: HashSet::new(),
         #[cfg(test)]
         native_watch_hook: None,
     };
@@ -3036,10 +3094,8 @@ mod tests {
         apply(WatchRetry::RegistryChange);
         assert_eq!(
             state.watch_registry().observation(&id),
-            Some(registry::Observation::Degraded {
-                error: "watch root is missing".to_owned(),
-                retrying: true,
-            })
+            Some(registry::Observation::Watched),
+            "a missing root is not degraded"
         );
 
         std::fs::create_dir(&root).expect("recreate root");
@@ -3059,6 +3115,56 @@ mod tests {
                 retrying: false,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_root_gets_one_walk_and_one_more_for_each_change() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let root = tmp.path().join("absent");
+        register_runtime_corpora(
+            &state,
+            None,
+            &[corpus("absent", root.to_str().unwrap(), &["**/*.md"])],
+            &cfg,
+        )
+        .expect("register");
+        let registry = state.watch_registry();
+        let mut pump = PumpState::test_default();
+        let mut tick = || {
+            registry.mark_walks_due(Duration::from_secs(3600));
+            let snapshot = registry.snapshot_roots();
+            let desired = PumpState::desired_watches(&snapshot);
+            let ops =
+                pump.build_reconcile_ops(registry, &snapshot, &desired, WatchRetry::ReconcileTick);
+            pump.apply_reconcile_ops(registry, &snapshot, ops);
+            let mut walks = 0;
+            while let Some(id) = registry.begin_next_catch_up(1) {
+                registry.finish_catch_up(&id, Ok(()));
+                walks += 1;
+            }
+            walks
+        };
+
+        assert_eq!(tick(), 1, "the first walk of the registration");
+        assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
+
+        std::fs::create_dir(&root).expect("create root");
+        assert_eq!(tick(), 1, "the folder appeared");
+
+        for (id, _) in registry.snapshot_roots() {
+            registry.mark_watched(&id);
+        }
+        std::fs::remove_dir(&root).expect("remove root");
+        assert_eq!(
+            [tick(), tick()],
+            [0, 1],
+            "one walk prunes the deleted folder at the next tick"
+        );
+        assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3116,6 +3222,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::ReconcileTick);
@@ -3128,11 +3235,11 @@ mod tests {
                 .all(|batch| batch.iter().all(|op| op.path() != root)),
             "a missing root must never reach a native batch"
         );
-        let Some(registry::Observation::Degraded { .. }) =
-            state.watch_registry().observation(&original_id)
-        else {
-            panic!("missing root must be degraded");
-        };
+        assert_eq!(
+            state.watch_registry().observation(&original_id),
+            Some(registry::Observation::Watched),
+            "a missing root is not degraded"
+        );
         let task = tokio::spawn(run_pump(
             state.clone(),
             pump,
@@ -3388,6 +3495,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3449,6 +3557,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3519,6 +3628,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -3601,6 +3711,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         (pump, hook)
@@ -4938,6 +5049,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -5068,6 +5180,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             native_watch_hook: Some(hook.clone()),
         };
         pump.reconcile(&state, &tracker, WatchRetry::RegistryChange);
@@ -5159,6 +5272,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -5284,6 +5398,7 @@ mod tests {
             watch_retries: HashMap::new(),
             unwatch_retries: HashMap::new(),
             watched_directories: HashMap::new(),
+            missing: HashSet::new(),
             #[cfg(test)]
             native_watch_hook: None,
         };
@@ -6538,6 +6653,7 @@ body
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
                 watched_directories: HashMap::new(),
+                missing: HashSet::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },
@@ -6622,6 +6738,7 @@ body
                 watch_retries: HashMap::new(),
                 unwatch_retries: HashMap::new(),
                 watched_directories: HashMap::new(),
+                missing: HashSet::new(),
                 #[cfg(test)]
                 native_watch_hook: None,
             },

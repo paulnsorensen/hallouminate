@@ -1800,6 +1800,17 @@ impl WatchRegistry {
         retired
     }
 
+    /// The corpus of each registration that is not due for retirement.
+    pub(crate) fn retained_corpora(&self) -> Vec<CorpusConfig> {
+        let guard = self.lock();
+        let mut corpora = Vec::new();
+        for reg in guard.regs.values() {
+            if !reg.retirement_due {
+                corpora.push(reg.corpus.clone());
+            }
+        }
+        corpora
+    }
     /// Count of registrations currently observed as [`Observation::Degraded`]
     /// — i.e. `notify` never established (or lost) native watching for their
     /// roots, so they run on periodic reconciliation only. Surfaced on
