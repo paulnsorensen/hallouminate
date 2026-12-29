@@ -2355,13 +2355,8 @@ pub(super) fn state_write_lane(
 
 /// Plan + apply one corpus's down-window diff. Callers hold the locks of
 /// `corpus_lock_keys(corpus)` across this whole call (scan through apply) so no other
-/// writer to the corpus interleaves. `acquire_lane` is invoked only once a
-/// non-empty plan confirms there is real work, and then once per write
-/// batch: the lane is released between batches so another catch-up can
-/// write. This keeps the documented `corpus -> write_lane` order without
-/// holding the lane for the scan/list_files/plan work. A lane error aborts
-/// the pass. `Ok(None)` = nothing changed (no work, no model load, lane never
-/// touched).
+/// writer to the corpus interleaves. `Ok(None)` = nothing changed (no work, no
+/// model load, lane never touched).
 pub(super) async fn catch_up_corpus<F, Fut>(
     res: &RequestResources,
     registry: &HandlerRegistry,
@@ -2372,6 +2367,19 @@ where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<OwnedSemaphorePermit, &'static str>> + Send + 'static,
 {
+    let Some(plan) = plan_catch_up(res, corpus).await? else {
+        return Ok(None);
+    };
+    let stats = apply_catch_up(res, registry, corpus, plan, acquire_lane).await?;
+    Ok(Some(stats))
+}
+
+/// The scan/plan half of [`catch_up_corpus`]; it writes nothing. `Ok(None)` =
+/// the index is current.
+pub(super) async fn plan_catch_up(
+    res: &RequestResources,
+    corpus: &CorpusConfig,
+) -> anyhow::Result<Option<IndexPlan>> {
     let mut disk_by_key = HashMap::new();
     let scan_corpus = corpus.clone();
     let scanned_files = tokio::task::spawn_blocking(move || scan(&scan_corpus)).await??;
@@ -2401,6 +2409,25 @@ where
     {
         return Ok(None);
     }
+    Ok(Some(combined))
+}
+
+/// The write half of [`catch_up_corpus`]. `acquire_lane` is invoked once per
+/// write batch: the lane is released between batches so another catch-up can
+/// write. This keeps the documented `corpus -> write_lane` order without
+/// holding the lane for the scan/list_files/plan work. A lane error aborts
+/// the pass.
+pub(super) async fn apply_catch_up<F, Fut>(
+    res: &RequestResources,
+    registry: &HandlerRegistry,
+    corpus: &CorpusConfig,
+    plan: IndexPlan,
+    acquire_lane: F,
+) -> anyhow::Result<hallouminate_domain::indexer::ApplyStats>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<OwnedSemaphorePermit, &'static str>> + Send + 'static,
+{
     let lane = move || -> LaneFuture {
         let permit = acquire_lane();
         Box::pin(async move {
@@ -2409,7 +2436,7 @@ where
         })
     };
     let stats = apply_with_lane(
-        combined,
+        plan,
         res.store.as_ref(),
         registry,
         corpus,
@@ -2418,7 +2445,7 @@ where
         Some(&lane),
     )
     .await?;
-    Ok(Some(stats))
+    Ok(stats)
 }
 
 /// Best-effort `mkdir -p` on daemon-managed corpus roots so a fresh
@@ -5550,6 +5577,258 @@ mod tests {
             result.response.warnings
         );
         state.shutdown_token().cancel();
+    }
+
+    const HARD_BASELINE: &str = "[embeddings]\nenabled = false\n[daemon]\ndebt_cache_ttl_secs = 1";
+
+    /// Writes a repo layer with one corpus per name, each over its own
+    /// directory with one file.
+    fn hard_debt_corpora(tmp: &Path, names: &[&str]) {
+        let mut layer = String::new();
+        for name in names {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir).expect("mkdir corpus");
+            std::fs::write(dir.join("a.md"), "# A\n\nAlpha content.\n").expect("write a");
+            layer.push_str(&format!(
+                "[[corpus]]\nname = \"{name}\"\npaths = [{}]\nglobs = [\"**/*.md\"]\n",
+                toml::Value::String(dir.display().to_string())
+            ));
+        }
+        write_repo_layer(tmp, &layer);
+    }
+
+    /// Indexes `corpus` with one daemon state, then returns a fresh state
+    /// that reads `Hard` debt and has registered nothing.
+    async fn hard_state_with_current_index(tmp: &Path, corpus: &str) -> DaemonState {
+        let ground = tmp.join("ground");
+        let first = state_with_cold_wait(&ground, HARD_BASELINE, 10_000).await;
+        let response = dispatch(
+            &first,
+            DaemonRequest::new(
+                tmp.to_path_buf(),
+                DaemonRequestPayload::Index(IndexRequest {
+                    corpus: Some(corpus.to_string()),
+                    paths_from: None,
+                    strict: false,
+                    background: false,
+                }),
+            ),
+        )
+        .await;
+        let DaemonResponse::Ok { .. } = response else {
+            panic!("index must succeed: {response:?}");
+        };
+        first.shutdown_token().cancel();
+        drop(first);
+        let state = state_with_cold_wait(&ground, HARD_BASELINE, 10_000).await;
+        state.force_hard_debt_for_tests();
+        state
+    }
+
+    fn warning_codes_of(result: &GroundResult) -> Vec<&str> {
+        let mut codes = Vec::new();
+        for warning in &result.response.warnings {
+            codes.push(warning.code.as_str());
+        }
+        codes
+    }
+
+    fn assert_answered_from_index(result: &GroundResult) {
+        assert_eq!(result.response.docs.len(), 1, "{:?}", result.response.docs);
+        for doc in result.response.docs.values() {
+            for chunk in &doc.chunks {
+                assert!(
+                    !chunk.chunk_id.starts_with("lexical-fallback:"),
+                    "the answer must come from the index: {}",
+                    chunk.chunk_id
+                );
+            }
+        }
+        let codes = warning_codes_of(result);
+        assert!(!codes.contains(&"index-coverage"), "{codes:?}");
+        assert!(!codes.contains(&"index-reconciliation"), "{codes:?}");
+    }
+
+    /// WHY: a first search of a current index needs no write, so `Hard` debt
+    /// must not make it wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_debt_does_not_delay_first_search_of_current_index() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        hard_debt_corpora(tmp.path(), &["test"]);
+        let state = hard_state_with_current_index(tmp.path(), "test").await;
+        let watcher = crate::watch::spawn_corpus_watcher(&state).expect("watcher starts");
+
+        let started = std::time::Instant::now();
+        let result = ground_coverage_corpus(&state, tmp.path()).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "ground waited: {elapsed:?}"
+        );
+        assert_answered_from_index(&result);
+        state.shutdown_token().cancel();
+        watcher.join().await;
+    }
+
+    /// WHY: a pass that cannot write must release the search and the corpus
+    /// lock at once, and index by itself when maintenance catches up.
+    #[tokio::test]
+    async fn hard_debt_releases_first_search_and_indexes_later() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        hard_debt_corpora(tmp.path(), &["test"]);
+        let state = state_with_cold_wait(&tmp.path().join("ground"), HARD_BASELINE, 10_000).await;
+        state.force_hard_debt_for_tests();
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let watcher = crate::watch::spawn_corpus_watcher(&state).expect("watcher starts");
+        let key = cold_corpus_key(&tmp.path().join("test"));
+
+        let started = std::time::Instant::now();
+        let result = ground_coverage_corpus(&state, tmp.path()).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "ground waited: {elapsed:?}"
+        );
+        assert_eq!(result.response.docs.len(), 1, "lexical fallback answers");
+        let codes = warning_codes_of(&result);
+        for code in ["lexical-fallback", "index-coverage", "index-reconciliation"] {
+            assert!(codes.contains(&code), "{code} missing: {codes:?}");
+        }
+        assert!(
+            result
+                .response
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("wait for storage maintenance")),
+            "{:?}",
+            result.response.warnings
+        );
+        assert!(
+            state
+                .store()
+                .list_files(&key)
+                .await
+                .expect("list")
+                .is_empty(),
+            "no index write while debt is Hard"
+        );
+        let guard = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.lock_corpus(std::slice::from_ref(&key)),
+        )
+        .await
+        .expect("a blocked pass must not hold the corpus lock");
+        drop(guard);
+
+        state.clear_forced_hard_debt();
+        crate::test_support::wait_until(
+            Duration::from_secs(15),
+            "the file to be indexed before a reconcile tick",
+            || async { state.store().list_files(&key).await.expect("list").len() == 1 },
+        )
+        .await;
+        let mut resumed = Vec::new();
+        for event in capture.events_for("hallouminate::daemon") {
+            if event.fields.contains_key("blocked_ms") {
+                resumed.push(event.fields.get("passes").cloned());
+            }
+        }
+        assert_eq!(resumed, [Some("1".to_string())]);
+        state.shutdown_token().cancel();
+        watcher.join().await;
+    }
+
+    /// WHY: blocked passes must not keep the admission slots, or a current
+    /// corpus queued behind them stays queued for the whole `Hard` period.
+    #[tokio::test]
+    async fn hard_debt_blocked_passes_leave_slots_for_a_current_corpus() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let names = ["b1", "b2", "b3", "b4", "b5", "current"];
+        hard_debt_corpora(tmp.path(), &names);
+        let state = hard_state_with_current_index(tmp.path(), "current").await;
+        assert!(state.baseline().watch.effective_catch_up_concurrency() < names.len() - 1);
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let watcher = crate::watch::spawn_corpus_watcher(&state).expect("watcher starts");
+
+        let started = std::time::Instant::now();
+        let result = ground_named_corpus(&state, tmp.path(), "current").await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "ground waited: {elapsed:?}"
+        );
+        assert_answered_from_index(&result);
+        let deferred = || {
+            let mut count = 0;
+            for event in capture.events_for("hallouminate::daemon") {
+                if event.fields.get("outcome").map(String::as_str) == Some("deferred") {
+                    count += 1;
+                }
+            }
+            count
+        };
+        crate::test_support::wait_until(
+            Duration::from_secs(5),
+            "every other pass to be deferred",
+            || async { deferred() == names.len() - 1 },
+        )
+        .await;
+        state.shutdown_token().cancel();
+        watcher.join().await;
+    }
+
+    /// WHY: a slow first search must be explainable from the daemon log.
+    #[tokio::test]
+    async fn catch_up_pass_logs_where_its_time_went() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        hard_debt_corpora(tmp.path(), &["test"]);
+        let state = state_with_cold_wait(&tmp.path().join("ground"), HARD_BASELINE, 10_000).await;
+        let key = cold_corpus_key(&tmp.path().join("test"));
+        let held = state.lock_corpus(std::slice::from_ref(&key)).await;
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let watcher = crate::watch::spawn_corpus_watcher(&state).expect("watcher starts");
+
+        tokio::join!(ground_coverage_corpus(&state, tmp.path()), async {
+            // The elapsed time is the subject: it puts the pass over 1 s.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            drop(held);
+        });
+
+        let mut passes = Vec::new();
+        for event in capture.events_for("hallouminate::daemon") {
+            if event.fields.contains_key("corpus_lock_ms") {
+                passes.push(event);
+            }
+        }
+        assert_eq!(passes.len(), 1, "one line per pass: {passes:?}");
+        let pass = &passes[0];
+        assert_eq!(pass.level, tracing::Level::INFO, "{pass:?}");
+        assert_eq!(pass.fields.get("corpus").map(String::as_str), Some("test"));
+        assert_eq!(
+            pass.fields.get("outcome").map(String::as_str),
+            Some("applied")
+        );
+        for field in [
+            "queued_ms",
+            "debt_delay_ms",
+            "resources_ms",
+            "plan_ms",
+            "lane_wait_ms",
+            "apply_ms",
+        ] {
+            assert!(pass.fields.contains_key(field), "{field} missing: {pass:?}");
+        }
+        let lock_ms: u64 = pass.fields["corpus_lock_ms"].parse().expect("ms");
+        assert!(lock_ms >= 900, "{pass:?}");
+        state.shutdown_token().cancel();
+        watcher.join().await;
     }
 
     /// WHY: the eligible file sets exist only for the lexical fallback. A

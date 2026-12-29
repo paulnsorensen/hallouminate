@@ -112,6 +112,11 @@ A cold or never-indexed corpus makes the first `ground` wait for the first
 reconciliation, up to `search.cold_wait_ms`. The default is 10000 ms and the
 maximum is 60000 ms. The wait applies to the first reconciliation only.
 
+While storage maintenance blocks index writes, a first reconciliation that has
+files to index ends the wait at once. `ground` answers from the index and the
+lexical fallback, with `index-reconciliation` and `index-coverage` warnings, and
+the daemon indexes the files later without a new request.
+
 Every ranked `ground` (not `match: "phrase"`) also runs a lexical line-window
 scan of the files that the indexer selects but that have no indexed rows. The
 scan runs when the wait ended before the index was ready and when the index

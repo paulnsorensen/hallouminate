@@ -20,6 +20,7 @@ for each release window.
 - Daemon: a configured corpus folder that does not exist on this machine is optional; `daemon status` lists it instead of counting it as degraded, only a search pinned to its corpus warns about it, and it is watched and indexed once created
 - Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
 - Indexer: frontmatter with more than 256 `[` and `{` characters combined no longer stalls indexing. The block stays searchable as body text but loses its structured metadata. `add_markdown` returns a warning
+- Daemon: the first search in a checkout no longer waits out the 10 s limit while storage maintenance blocks index writes; it answers at once, and new files are indexed automatically later
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
