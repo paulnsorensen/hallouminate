@@ -232,12 +232,15 @@ def main(argv: list[str], github: GitHub, env: dict[str, str]) -> int:
         try:
             action, reason = evaluate(run, repo, github)
             if action in ENDPOINTS:
-                if args.dry_run:
+                path = f"repos/{repo}/actions/runs/{run['id']}"
+                # The endpoint reruns the newest attempt, which can be one that
+                # started by hand after this sweep read the run.
+                if github.get(path)["run_attempt"] != run["run_attempt"]:
+                    action, reason = SKIP, "a newer attempt exists"
+                elif args.dry_run:
                     action = f"would {action}"
                 else:
-                    github.post(
-                        f"repos/{repo}/actions/runs/{run['id']}/{ENDPOINTS[action]}"
-                    )
+                    github.post(f"{path}/{ENDPOINTS[action]}")
         except GitHubError as error:
             failed = True
             action, reason = "error", " ".join(str(error).split())

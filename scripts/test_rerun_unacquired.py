@@ -157,6 +157,20 @@ class Main(unittest.TestCase):
         self.assertIn("would rerun failed jobs", output)
         self.assertIn("would rerun all jobs", output)
 
+    def test_a_run_with_a_newer_attempt_is_not_rerun(self):
+        class RerunByHand(FakeGitHub):
+            def get(self, path: str, paginate: bool = False, **params):
+                result = super().get(path, paginate, **params)
+                if path.endswith("/runs/52317384153"):
+                    result = {**result, "run_attempt": result["run_attempt"] + 1}
+                return result
+
+        github = RerunByHand("52317384153")
+        code, output = run_main(github)
+        self.assertEqual(code, 0)
+        self.assertEqual(github.posts, [])
+        self.assertIn("a newer attempt exists", output)
+
     def test_a_refused_rerun_fails_the_sweep_after_the_other_runs(self):
         class Refusing(FakeGitHub):
             def post(self, path: str):
