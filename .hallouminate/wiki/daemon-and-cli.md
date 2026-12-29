@@ -193,9 +193,9 @@ The daemon limits active connections and shares resources across requests:
   under a per-key lock. Different embedding settings for a directory
   already in use return `embedding store mismatch`.[^resources] The
   cache has no idle eviction (see [[ort-arena-retention]]).
-- Each store serves its embedder in arrival order, one call at a time. An
-  indexing call holds at most four passages, so a query waits for one small
-  call, not for a bulk index. Different stores can embed in parallel.[^embedding] See
+- Each store runs one embedding call at a time. An indexing call holds at most
+  four passages, and at most one stands in front of a query, so a query never
+  waits for a bulk index. Different stores can embed in parallel.[^embedding] See
   [blocking-inference-offload](blocking-inference-offload.md) (#219)
   and #216's separate client deadlines by request class.[^deadlines]
 

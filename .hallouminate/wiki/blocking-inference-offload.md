@@ -65,9 +65,11 @@ waiting query. Several writers can also embed at once, because `prepare_batch`
 runs without the write gate. `EmbedQueue` therefore holds two fair
 `tokio::sync::Mutex` locks:
 
-- `turn` is held for one model call, so callers are served in arrival order.
-- `passages` is taken before `turn` by passage calls only, so at most one
-  passage call stands in front of a query.
+- `turn` is held for one model call. Callers that wait on it are served in
+  arrival order.
+- `passages` is taken before `turn` by passage calls only. At most one passage
+  call stands in front of a query, and a query can overtake the passage calls
+  that still wait on `passages`.
 
 The blocking task owns both guards, so a dropped caller does not free the line
 while its model call still runs.
