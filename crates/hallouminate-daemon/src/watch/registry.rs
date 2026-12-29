@@ -2295,6 +2295,7 @@ impl WatchRegistry {
             };
             reg.reconciled_once = true;
             reg.deferred_since = Some(now);
+            reg.retry_on_tick = false;
             reg.pending = PendingWork::FullRoot;
             reg.queue_now();
             guard.queue.push_back(member_id);
@@ -5164,6 +5165,29 @@ mod tests {
             };
             assert_eq!(registry.catch_up_state(&id), Some(CatchUpState::Done));
         }
+    }
+
+    /// WHY: a member that failed before it joined the deferred pass can run
+    /// alone after the release. Its old failure must not hold it until a tick.
+    #[test]
+    fn deferral_ends_the_retry_wait_of_an_earlier_failure() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg, vec![]);
+        let id = baseline_id("wiki");
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        // A shared pass can sweep in a member that still has this flag.
+        registry
+            .lock()
+            .regs
+            .get_mut(&id)
+            .expect("registered")
+            .retry_on_tick = true;
+
+        registry.defer_catch_up(&id);
+        registry.release_deferred();
+
+        assert_eq!(registry.begin_next_catch_up(1), Some(id));
     }
 
     /// One walk covers a root that the baseline and a repo layer share.

@@ -114,8 +114,9 @@ maximum is 60000 ms. The wait applies to the first reconciliation only.
 
 While storage maintenance blocks index writes, a first reconciliation that has
 files to index ends the wait at once. `ground` answers from the index and the
-lexical fallback, with `index-reconciliation` and `index-coverage` warnings, and
-the daemon indexes the files later without a new request.
+lexical fallback with an `index-reconciliation` warning, plus `index-coverage`
+when a file has no indexed rows. The daemon indexes the files later without a
+new request.
 
 Every ranked `ground` (not `match: "phrase"`) also runs a lexical line-window
 scan of the files that the indexer selects but that have no indexed rows. The
