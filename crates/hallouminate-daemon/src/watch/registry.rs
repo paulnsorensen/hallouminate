@@ -1811,6 +1811,7 @@ impl WatchRegistry {
         }
         corpora
     }
+
     /// Count of registrations currently observed as [`Observation::Degraded`]
     /// — i.e. `notify` never established (or lost) native watching for their
     /// roots, so they run on periodic reconciliation only. Surfaced on
