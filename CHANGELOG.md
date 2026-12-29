@@ -12,7 +12,7 @@ for each release window.
 ### Changed
 
 - Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
-- Daemon: searches no longer stall for seconds while the daemon indexes; a query now waits for at most one small group of passages, and indexing uses much less peak memory
+- Daemon: each query embedding waits for at most one passage group (up to four texts) during indexing, and indexing uses less peak memory
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

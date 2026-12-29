@@ -4189,26 +4189,29 @@ mod tests {
             EmbedRole::Query,
             "the query must be the next call after the running one: {log:?}"
         );
-        assert!(
-            log[0].1 < 96,
-            "the running call must be one slice, not the whole batch: {log:?}"
-        );
+        for &(role, count) in log.iter() {
+            if role == EmbedRole::Passage {
+                assert!(count <= 4, "passage call exceeded four texts: {log:?}");
+            }
+        }
     }
 
-    /// Fails the passage call that contains the text `fail`.
-    struct FailingTextEmbedder;
+    struct FailSecondSliceEmbedder {
+        successful_slices: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
-    impl EmbedBatch for FailingTextEmbedder {
+    impl EmbedBatch for FailSecondSliceEmbedder {
         fn embed_batch(
             &mut self,
             texts: &[String],
-            _role: EmbedRole,
+            role: EmbedRole,
         ) -> Result<Vec<[f32; EMBEDDING_DIM]>> {
-            for text in texts {
-                if text == "fail" {
-                    return Err(HallouminateError::Embed("injected slice failure".into()));
-                }
+            assert_eq!(role, EmbedRole::Passage);
+            assert!(!texts.is_empty());
+            if self.successful_slices.load(Ordering::SeqCst) == 1 {
+                return Err(HallouminateError::Embed("injected slice failure".into()));
             }
+            self.successful_slices.fetch_add(1, Ordering::SeqCst);
             Ok(vec![[0.0; EMBEDDING_DIM]; texts.len()])
         }
     }
@@ -4216,17 +4219,19 @@ mod tests {
     #[tokio::test]
     async fn failed_late_passage_slice_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let successful_slices = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let store = LanceStore::open_or_create(
             dir.path(),
             "BAAI/bge-small-en-v1.5",
             false,
             true,
-            Some(Box::new(FailingTextEmbedder)),
+            Some(Box::new(FailSecondSliceEmbedder {
+                successful_slices: Arc::clone(&successful_slices),
+            })),
         )
         .await
         .expect("open enabled store");
-        let mut file = synthetic_prepared("/tmp/late.md", 70);
-        file.chunks[69].search_text = "fail".into();
+        let file = synthetic_prepared("/tmp/late.md", 70);
         let mut other = synthetic_prepared("/tmp/early.md", 1);
         other.content_hash = "cccc0003".into();
 
@@ -4235,8 +4240,10 @@ mod tests {
             .await
             .expect_err("a failed slice must fail the group");
 
+        assert_eq!(successful_slices.load(Ordering::SeqCst), 1);
         assert!(error.to_string().contains("injected slice failure"));
         assert_eq!(store.count_rows().await.expect("count rows"), 0);
+        assert_eq!(store.files.count_rows(None).await.expect("count files"), 0);
     }
 
     #[tokio::test]
