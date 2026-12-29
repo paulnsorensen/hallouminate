@@ -1,0 +1,64 @@
+name: rerun unacquired jobs
+
+# GitHub sometimes never assigns a hosted runner to a job (macOS mostly). The
+# job ends as `cancelled` after about 15 minutes and turns main red. This sweep
+# reruns a CI or nightly run on main whose only failures are such jobs, up to 3
+# attempts in total. scripts/rerun_unacquired.py holds the rules.
+#
+# A schedule, not `workflow_run`: events that GITHUB_TOKEN triggers create no
+# new workflow runs, so a later attempt might never be reported.
+# https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs
+# The time between two sweeps is also the delay between two attempts.
+on:
+  schedule:
+    # Away from the start of the hour, when GitHub delays schedules most.
+    - cron: "13,43 * * * *"
+  pull_request:
+    paths:
+      - .github/workflows/rerun-unacquired.yml
+      # The script names jobs and steps of these two workflows.
+      - .github/workflows/ci.yml
+      - .github/workflows/nightly.yml
+      - scripts/rerun_unacquired.py
+      - scripts/test_rerun_unacquired.py
+      - scripts/testdata/unacquired_runs.json
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  test:
+    name: test the rerun rules
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the rules
+        run: python3 scripts/test_rerun_unacquired.py
+
+  sweep:
+    name: rerun unacquired jobs
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # read runs and jobs, start reruns
+      checks: read # read job annotations
+      contents: read # check out the script, read the head of main
+    steps:
+      # The default branch, never the code of a run that the sweep checks.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rerun runs that lost only unacquired jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/rerun_unacquired.py
