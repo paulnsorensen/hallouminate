@@ -11,12 +11,12 @@ for each release window.
 
 ### Changed
 
+- Daemon: when all 64 connections are busy, `daemon stop`, `status` and `restart` now work, and other requests get an immediate retryable error instead of waiting in line
 - Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
-- Daemon: when all 64 connections are busy, other requests now get an immediate retryable error instead of waiting in line
 
 ### Fixed
 
-- Daemon: `daemon stop`, `status` and `restart` now work while all 64 connections are busy
+- Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

@@ -185,8 +185,11 @@ the classic deadlock recipe.
 The daemon limits active connections and shares resources across requests:
 
 - The listener takes one of 64 permits before it starts a connection
-  handler. Each request line is limited to 4 MiB. Reading the request
-  and writing the reply each have a 30-second timeout.[^connections]
+  handler. When all are taken, 8 reserved connections serve only `Shutdown`,
+  `Status` and `Ping`, and refuse other requests with a retryable error (see
+  [daemon-failure-handling](daemon-failure-handling.md)). Each request line is
+  limited to 4 MiB. Reading the request and writing the reply each have a
+  30-second timeout, or 1 second on a reserved connection.[^connections]
 - The daemon caches the store, tokenizer, and optional embedder by
   `ResourceKey = (ground_dir, model, quantized, enabled)`. It reuses a
   matching key and builds resources for a new directory on first use
@@ -198,7 +201,7 @@ The daemon limits active connections and shares resources across requests:
   [blocking-inference-offload](blocking-inference-offload.md) (#219)
   and #216's separate client deadlines by request class.[^deadlines]
 
-[^connections]: `crates/hallouminate-daemon/src/server.rs:46,54,647,679-692,767-769,876-879` (`serve_on_listener` and `handle_connection`); `crates/hallouminate-daemon/src/framing.rs:4-13`.
+[^connections]: `crates/hallouminate-daemon/src/server.rs` (`MAX_CONCURRENT_CONNECTIONS`, `RESERVED_CONNECTIONS`, `serve_on_listener`, `handle_connection`); `crates/hallouminate-daemon/src/framing.rs:4-13`.
 [^resources]: `crates/hallouminate-daemon/src/state.rs:300-320,398-411,985-993,1021-1041` (`ResourceKey` and `resources_for_with_initializer`).
 [^embedding]: `crates/hallouminate-adapters/src/lance.rs:1314-1330,2003-2005,2723-2724` (`run_embedding_blocking` and its callers).
 [^deadlines]: `crates/hallouminate-daemon/src/client.rs:580-597`.
