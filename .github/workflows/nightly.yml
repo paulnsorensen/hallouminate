@@ -48,6 +48,9 @@ jobs:
   # and let the build jobs clobber assets by their stable names. Every step is
   # safe to re-run and heals a prior broken (draft/orphaned) state.
   prepare-release:
+    name: Guard retries and prepare nightly release
+    outputs:
+      publish: ${{ steps.prepare.outputs.publish }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -56,10 +59,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Upsert nightly prerelease
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # A newer nightly can finish while this retry waits for the slot.
+          # Recheck here, before any write. Only a prepared release enables builds.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 && "$GITHUB_REF" == refs/heads/main ]]; then
+            head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            # This job has no actions permission. Read the public run list.
+            newest="$(curl -fsS "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+              | jq -er '[.workflow_runs[]?.run_number] | max')"
+            if [[ "$GITHUB_SHA" != "$head" || "$GITHUB_RUN_NUMBER" != "$newest" ]]; then
+              echo "Skipping stale nightly retry."
+              exit 0
+            fi
+          fi
           # Point the nightly tag at this commit — atomic force-update, no
           # async-delete window. Create the ref if it does not yet exist.
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${NIGHTLY_TAG}" \
@@ -76,9 +92,11 @@ jobs:
             gh release create "$NIGHTLY_TAG" --prerelease \
               --target "$GITHUB_SHA" --title "nightly (main)" --notes "$notes"
           fi
+          echo "publish=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare-release
+    if: needs.prepare-release.outputs.publish != ''
     permissions:
       contents: write # gh release upload
     strategy:
@@ -104,6 +122,17 @@ jobs:
       # socket paths. Builds without it use hallouminate-dev directories.
       HALLOUMINATE_RELEASE_CHANNEL: nightly
     steps:
+      # "Re-run failed jobs" keeps the outputs of a prepare-release job that
+      # passed, so the retry guard does not run again. Refuse that retry.
+      - name: Require a guarded attempt
+        shell: bash
+        env:
+          PREPARED_ATTEMPT: ${{ needs.prepare-release.outputs.publish }}
+        run: |
+          if [[ "$PREPARED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::The retry guard did not run in this attempt. Use 'Re-run all jobs'."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -204,7 +233,7 @@ jobs:
   # mints a fresh version; the publish guard below is cheap defense only.
   # Both legs then retry the pinned npx install until the registry serves it.
   publish-and-smoke:
-    needs: build
+    needs: [prepare-release, build]
     strategy:
       fail-fast: false
       matrix:
@@ -217,6 +246,15 @@ jobs:
       PKG: "@paulnsorensen/hallouminate-nightly"
       VERSION: 0.0.0-experimental.${{ github.run_number }}.${{ github.run_attempt }}
     steps:
+      - name: Require a guarded attempt
+        shell: bash
+        env:
+          PREPARED_ATTEMPT: ${{ needs.prepare-release.outputs.publish }}
+        run: |
+          if [[ "$PREPARED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::The retry guard did not run in this attempt. Use 'Re-run all jobs'."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

@@ -35,6 +35,12 @@ nightly.yml sets `cancel-in-progress: false` on the `nightly-<ref>` concurrency 
 
 The step "Smoke test pinned nightly version" retries `npx --yes "${PKG}@${VERSION}" --version` 30 times, 30 seconds apart. The npm registry can serve a new version more than 5 minutes after `npm publish` returns. In run 478 (id 47758804969) the delay was 5 minutes 9 seconds, and all 10 attempts of the old budget (about 4.5 minutes) failed with `ETARGET` on both legs, although the package was fine.
 
+## Lost runners are retried; retry a nightly only with "Re-run all jobs"
+
+`.github/workflows/rerun-unacquired.yml` runs `scripts/rerun_unacquired.py` twice an hour. It reruns a CI or nightly run on `main` that failed only because GitHub never assigned a runner, up to 3 attempts for each run. It never reruns a real failure.
+
+A retry of an old nightly must not replace a newer one. The `prepare-release` job in nightly.yml therefore stops a retry that is not the newest nightly at the head of `main`. "Re-run failed jobs" does not run that job again, so the step "Require a guarded attempt" fails each build and publish job in such a retry. Use "Re-run all jobs" instead.
+
 ## macOS CI flake on the idle-exit daemon test (fixed)
 
 `idle_exit_removes_socket_and_lockfile_and_refuses_new_connections` could fail on macOS with `WouldBlock` re-flocking the single-instance lockfile: the test relocked immediately after the serve future returned, racing the async drop of the lock-holding fd. Fixed in [PR #210](https://github.com/paulnsorensen/hallouminate/pull/210) ([issue #207](https://github.com/paulnsorensen/hallouminate/issues/207)) with a bounded 2s retry that only retries `EWOULDBLOCK`. If it reappears, the panic line is tests/daemon.rs ~1790.
@@ -56,7 +62,7 @@ A PR run does not test the publish path. The `host`, `custom-publish-npm`, and `
 
 ## Release channel guard
 
-release.yml must set `HALLOUMINATE_RELEASE_CHANNEL=stable`, and nightly.yml must set `nightly`. A binary built without the marker is a dev build. It uses the `hallouminate-dev` directories and socket, so installed users move to an empty store. The "Guard release channel" step in release.yml unpacks each dist archive, runs `--version`, and fails unless the line ends with ` (stable)` (`.github/workflows/release.yml:188-229`). nightly.yml has the same guard for ` (nightly)` (`.github/workflows/nightly.yml:151-165`). If you change how release.yml sets its environment, rehearse the guard on a PR with `pr-run-mode = "upload"`. See [[build-channel-paths]].
+release.yml must set `HALLOUMINATE_RELEASE_CHANNEL=stable`, and nightly.yml must set `nightly`. A binary built without the marker is a dev build. It uses the `hallouminate-dev` directories and socket, so installed users move to an empty store. The "Guard release channel" step in release.yml unpacks each dist archive, runs `--version`, and fails unless the line ends with ` (stable)` (`.github/workflows/release.yml:188-229`). nightly.yml has a step with the same name for ` (nightly)`. If you change how release.yml sets its environment, rehearse the guard on a PR with `pr-run-mode = "upload"`. See [[build-channel-paths]].
 
 ## macOS dist build needs two pins
 
