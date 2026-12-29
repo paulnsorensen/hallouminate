@@ -231,6 +231,16 @@ class Main(unittest.TestCase):
         self.assertEqual(len(github.posts), 2)
         self.assertIn("HTTP 403", output)
 
+    def test_a_failed_run_list_is_reported(self):
+        class Unavailable(FakeGitHub):
+            def get(self, path: str, paginate: bool = False, **params):
+                raise subject.GitHubError("HTTP 502")
+
+        code, output = run_main(Unavailable())
+        self.assertEqual(code, 1)
+        self.assertIn("run list: error (HTTP 502)", output)
+        self.assertNotIn("No failed or cancelled run", output)
+
 
 def prepare_release(
     *,
@@ -328,7 +338,7 @@ class Workflows(unittest.TestCase):
                 result = prepare_release(**state)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"sha={HEAD}", result.stdout)
-                self.assertIn("publish=true", result.stdout)
+                self.assertIn(f"publish={state.get('attempt', 2)}", result.stdout)
 
     def test_stale_retry_cannot_upload_or_publish(self):
         self.assertIn(
@@ -341,10 +351,32 @@ class Workflows(unittest.TestCase):
             "      - name: Upsert nightly prerelease\n        id: prepare", NIGHTLY
         )
         self.assertIn(
-            "  build:\n    needs: prepare-release\n    if: needs.prepare-release.outputs.publish == 'true'",
+            "  build:\n    needs: prepare-release\n    if: needs.prepare-release.outputs.publish != ''",
             NIGHTLY,
         )
-        self.assertIn("  publish-and-smoke:\n    needs: build\n", NIGHTLY)
+        self.assertIn(
+            "  publish-and-smoke:\n    needs: [prepare-release, build]\n", NIGHTLY
+        )
+
+    def test_rerun_of_failed_jobs_only_stops_before_every_write(self):
+        writers = NIGHTLY.split("\n  build:\n")[1].split("\n  publish-and-smoke:\n")
+        self.assertEqual(len(writers), 2)
+        for job in writers:
+            first = job.split("    steps:\n")[1].split("\n      - uses:")[0]
+            self.assertIn(
+                "PREPARED_ATTEMPT: ${{ needs.prepare-release.outputs.publish }}", first
+            )
+            script = dedent(first.split("        run: |\n")[1])
+            for prepared, code in [("1", 1), ("2", 0)]:
+                with self.subTest(prepared=prepared):
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        env={"PREPARED_ATTEMPT": prepared, "GITHUB_RUN_ATTEMPT": "2"},
+                        check=False,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, code, result.stdout)
 
 
 if __name__ == "__main__":

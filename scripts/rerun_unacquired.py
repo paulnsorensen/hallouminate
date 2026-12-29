@@ -225,13 +225,17 @@ def main(argv: list[str], github: GitHub, env: dict[str, str]) -> int:
     args = parser.parse_args(argv)
     repo = env["GITHUB_REPOSITORY"]
 
-    if args.run_id:
-        runs = [github.get(f"repos/{repo}/actions/runs/{i}") for i in args.run_id]
-    else:
-        runs = recent_runs(repo, args.hours, github)
-
     failed = False
     lines = []
+    runs = []
+    try:
+        if args.run_id:
+            runs = [github.get(f"repos/{repo}/actions/runs/{i}") for i in args.run_id]
+        else:
+            runs = recent_runs(repo, args.hours, github)
+    except GitHubError as error:
+        failed = True
+        lines.append(f"- run list: error ({' '.join(str(error).split())})")
     for run in runs:
         label = WORKFLOWS.get(workflow_path(run), "uncovered workflow")
         label = f"{label} run {run['id']} attempt {run['run_attempt']}"

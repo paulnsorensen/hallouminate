@@ -34,9 +34,11 @@ Add the `ci:macos` label to a PR that touches paths, file systems, sockets, temp
 
 The test step runs `cargo nextest run --workspace --locked` with no `--no-fail-fast` (`build-test-matrix` in `ci.yml`), and the repository has no nextest config file. <speculative> So one red run can show only some of the macOS failures. Run the macOS leg again after each fix, or run the failing tests locally with `--no-fail-fast`.
 
+A macOS job that never got a runner is not a test failure. `.github/workflows/rerun-unacquired.yml` reruns such a run on `main` by itself. See [[release-ceremony]].
+
 ## Related
 
 - [[worktree-dev-gotchas]] — other environment traps for agents in this repository.
 - [[tracing-callsite-interest-test-gotcha]] — a test that fails under parallel threads but passes under nextest.
 
-_Source: `.github/workflows/ci.yml`; `gh run list` for `main`, 2026-11-29 · Updated: 2026-12-28 · Supersedes: —_
+_Source: `.github/workflows/ci.yml`; `gh run list` for `main`, 2026-11-29 · Updated: 2026-12-29 · Supersedes: —_

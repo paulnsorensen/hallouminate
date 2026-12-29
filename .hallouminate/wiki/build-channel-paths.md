@@ -10,7 +10,7 @@ Why: before #790, a dev build migrated the shared store to schema v4. The instal
 - A non-empty marker gives `BuildChannel::Release`. A missing or empty marker gives `BuildChannel::Dev` (`channel.rs:45-51`).
 - `app_dir()` returns `hallouminate` for release and `hallouminate-dev` for dev (`channel.rs:63-68`).
 - `build_label()` returns the marker text, or `dev` when the marker is missing or empty (`channel.rs:25-31`).
-- The workflows set the marker: `stable` in `release.yml` (`.github/workflows/release.yml:115-117`) and `nightly` in `nightly.yml` (`.github/workflows/nightly.yml:101`).
+- The workflows set the marker: `stable` in `release.yml` (`.github/workflows/release.yml:115-117`) and `nightly` in the `build` job of `.github/workflows/nightly.yml`.
 - crates.io: `cargo install` builds from a packaged crate, and no workflow sets the marker. `cargo package` writes `.cargo_vcs_info.json` into each packaged crate. `crates/hallouminate-config/build.rs` emits the marker `crates-io` when that file exists. An explicit non-empty marker wins. The pure function `crates_io_marker` in `crates/hallouminate-config/src/release_marker.rs` holds this decision. `build.rs` includes that file with `#[path]`, and its unit tests cover all cases (PR #861).
 
 Nightly and stable are both release channels. They share one set of directories and one socket. [[daemon-version-skew]] decides which of them keeps the running daemon. That page uses "channel" for nightly versus stable, which is a different axis.
@@ -62,7 +62,7 @@ Why remap the old default: config files that an older `config init` wrote pin th
 If a release workflow drops `HALLOUMINATE_RELEASE_CHANNEL`, the binary is a dev build. Installed users then move to empty `hallouminate-dev` directories and a separate socket. Two guards stop this:
 
 - release.yml "Guard release channel" unpacks each dist archive, runs the binary's `--version`, and fails unless the line ends with ` (stable)` (`.github/workflows/release.yml:188-229`).
-- nightly.yml "Guard release channel" runs `target/release/hallouminate --version` and fails unless the line ends with ` (nightly)` (`.github/workflows/nightly.yml:151-165`).
+- nightly.yml "Guard release channel" runs `target/release/hallouminate --version` and fails unless the line ends with ` (nightly)`.
 
 The release guard was rehearsed on a PR before it shipped. See [[release-ceremony]].
 
