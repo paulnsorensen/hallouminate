@@ -193,14 +193,15 @@ The daemon limits active connections and shares resources across requests:
   under a per-key lock. Different embedding settings for a directory
   already in use return `embedding store mismatch`.[^resources] The
   cache has no idle eviction (see [[ort-arena-retention]]).
-- Each store locks its embedder for one batch, not for an entire bulk
-  index. Different stores can embed in parallel.[^embedding] See
+- Each store runs one embedding call at a time. An indexing call holds at most
+  four passages, and at most one stands in front of a query, so a query never
+  waits for a bulk index. Different stores can embed in parallel.[^embedding] See
   [blocking-inference-offload](blocking-inference-offload.md) (#219)
   and #216's separate client deadlines by request class.[^deadlines]
 
 [^connections]: `crates/hallouminate-daemon/src/server.rs:46,54,647,679-692,767-769,876-879` (`serve_on_listener` and `handle_connection`); `crates/hallouminate-daemon/src/framing.rs:4-13`.
 [^resources]: `crates/hallouminate-daemon/src/state.rs:300-320,398-411,985-993,1021-1041` (`ResourceKey` and `resources_for_with_initializer`).
-[^embedding]: `crates/hallouminate-adapters/src/lance.rs:1314-1330,2003-2005,2723-2724` (`run_embedding_blocking` and its callers).
+[^embedding]: `crates/hallouminate-adapters/src/lance.rs` (`EmbedQueue`, `PASSAGE_SLICE`, `run_embedding_blocking`).
 [^deadlines]: `crates/hallouminate-daemon/src/client.rs:580-597`.
 
 _Source: multi-instance concurrency audit, `.cheese/concurrency-audit/notes.md` (branch `claude/fix-concurrency`) · Updated: 2026-07-30 · Supersedes: —_
