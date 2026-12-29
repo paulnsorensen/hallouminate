@@ -15,6 +15,7 @@ for each release window.
 
 ### Fixed
 
+- Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
 - Indexer: frontmatter with more than 256 `[` and `{` characters combined no longer stalls indexing. The block stays searchable as body text but loses its structured metadata. `add_markdown` returns a warning
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27

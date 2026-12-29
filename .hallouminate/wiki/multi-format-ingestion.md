@@ -64,7 +64,9 @@ erroring the whole `prepare_file` — is gone. Now:
   must not silently drop it).
 - An **extraction failure** inside a handler (corrupt workbook, non-UTF-8 text,
   extensionless file that sniffs unsupported) is a per-file skip: logged and
-  `Ok(None)`, the reindex continues. One bad file never aborts the run.
+  returned as `Prepared::Skipped`, and the reindex continues. A hang or a stack
+  overflow in a parser is not contained; see
+  [pdf-ocr-ingestion](pdf-ocr-ingestion.md).
 
 ## Why per-format dispatch, not a wider glob
 
