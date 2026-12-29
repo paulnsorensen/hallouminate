@@ -12,6 +12,11 @@ for each release window.
 ### Changed
 
 - Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
+- Daemon: when all 64 connections are busy, other requests now get an immediate retryable error instead of waiting in line
+
+### Fixed
+
+- Daemon: `daemon stop`, `status` and `restart` now work while all 64 connections are busy
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

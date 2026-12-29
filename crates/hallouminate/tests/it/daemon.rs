@@ -6802,6 +6802,141 @@ async fn ipc_shutdown_waits_for_in_flight_handler_before_releasing_socket() {
     );
 }
 
+// ─── Reserved lane: control commands while every connection is busy ──────
+
+/// The daemon's connection cap.
+const CONNECTION_CAP: usize = 64;
+/// Connections that the daemon reads beyond the cap.
+const RESERVED_CONNECTIONS: usize = 8;
+/// Far below the 30 s idle timeout that frees a silent normal connection.
+const PROMPT: Duration = Duration::from_secs(5);
+
+async fn hold_silent_connections(
+    socket: &Path,
+    count: usize,
+) -> Vec<hallouminate_daemon::transport::LocalStream> {
+    // Let the handler of the harness readiness ping release its connection.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut held = Vec::with_capacity(count);
+    for _ in 0..count {
+        let stream = hallouminate_daemon::transport::LocalStream::connect(socket)
+            .await
+            .expect("connect silent");
+        held.push(stream);
+    }
+    held
+}
+
+async fn busy_daemon() -> (
+    tempfile::TempDir,
+    DaemonHarness,
+    Vec<hallouminate_daemon::transport::LocalStream>,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let corpus_root = tmp.path().join("corpus");
+    std::fs::create_dir_all(&corpus_root).expect("mkdir corpus");
+    let cfg = docs_cfg(&tmp.path().join("ground"), &corpus_root);
+    let harness = DaemonHarness::spawn_with_oplog(cfg, Default::default()).await;
+    let held = hold_silent_connections(harness.socket(), CONNECTION_CAP).await;
+    (tmp, harness, held)
+}
+
+async fn send_promptly(harness: &DaemonHarness, request: DaemonRequest) -> DaemonResponse {
+    let socket = harness.socket();
+    timeout(PROMPT, async {
+        let client = connect_at(socket).await.expect("connect");
+        client.call_raw(request).await.expect("transport")
+    })
+    .await
+    .expect("a busy daemon must answer promptly")
+}
+
+fn request(harness: &DaemonHarness, payload: DaemonRequestPayload) -> DaemonRequest {
+    DaemonRequest::new(harness.cwd().to_path_buf(), payload)
+}
+
+async fn assert_shutdown_stops_the_daemon(harness: &DaemonHarness) {
+    let response = send_promptly(harness, request(harness, DaemonRequestPayload::Shutdown)).await;
+    let DaemonResponse::Ok { .. } = response else {
+        panic!("shutdown must ack, got {response:?}");
+    };
+    let deadline = std::time::Instant::now() + PROMPT;
+    while harness.socket().exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon must exit while silent connections are held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_daemon_answers_shutdown_and_exits() {
+    let (_tmp, harness, _held) = busy_daemon().await;
+    assert_shutdown_stops_the_daemon(&harness).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_daemon_answers_status_and_ping() {
+    let (_tmp, harness, _held) = busy_daemon().await;
+    for payload in [DaemonRequestPayload::Status, DaemonRequestPayload::Ping] {
+        let response = send_promptly(&harness, request(&harness, payload)).await;
+        let DaemonResponse::Ok { .. } = response else {
+            panic!("expected ok, got {response:?}");
+        };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_daemon_refuses_ground_with_a_retryable_error_and_one_row() {
+    use hallouminate_daemon::oplog::{Outcome, RequestId};
+
+    let (_tmp, harness, _held) = busy_daemon().await;
+    let id = RequestId::generate();
+    let ground = phrase_ground_request("anything".into());
+    let response = send_promptly(
+        &harness,
+        request(&harness, ground).with_request_id(id.clone()),
+    )
+    .await;
+    match response {
+        DaemonResponse::Err { kind, message } => {
+            assert_eq!(kind, ErrorKind::Retryable, "{message}");
+            assert!(message.contains("busy"), "{message}");
+        }
+        other => panic!("expected a retryable error, got {other:?}"),
+    }
+    let row = harness.row_for(id.as_str()).await;
+    assert_eq!(row.outcome, Outcome::Retryable);
+    assert_eq!(row.op, "ground");
+    let mut rows_of_request = 0;
+    for row in harness.rows() {
+        if row.request_id.as_str() == id.as_str() {
+            rows_of_request += 1;
+        }
+    }
+    assert_eq!(rows_of_request, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_daemon_releases_silent_reserved_connections_quickly() {
+    use tokio::io::AsyncReadExt;
+
+    let (_tmp, harness, _held) = busy_daemon().await;
+    let reserved = hold_silent_connections(harness.socket(), RESERVED_CONNECTIONS).await;
+    for mut stream in reserved {
+        let mut byte = [0_u8; 1];
+        let read = timeout(PROMPT, stream.read(&mut byte))
+            .await
+            .expect("a silent reserved connection must be closed quickly");
+        match read {
+            Ok(0) | Err(_) => {}
+            Ok(count) => panic!("expected close, got {count} bytes"),
+        }
+    }
+    assert_shutdown_stops_the_daemon(&harness).await;
+}
+
 // ─── C0: per-request resource seam (B2+B3) ──────────────────────────────
 //
 // `DaemonState::resources_for` resolves `[storage].ground_dir` /

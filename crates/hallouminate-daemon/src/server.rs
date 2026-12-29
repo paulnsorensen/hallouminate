@@ -27,7 +27,7 @@ use hallouminate_config::{self, Config};
 use super::dispatch::dispatch;
 use super::failure_log::log_error_response;
 use super::framing::{MAX_IPC_LINE_BYTES, ipc_lines};
-use super::ipc::{DaemonRequest, DaemonResponse, ErrorKind, TaskName};
+use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, ErrorKind, TaskName};
 use super::oplog::{self, Outcome, Reason, RequestId};
 use super::socket::daemon_socket_path;
 use super::state::{DaemonState, IdleClock, WorkClass};
@@ -44,11 +44,59 @@ pub struct DaemonArgs {
 /// pin the framed-line read forever and leak the per-connection task.
 pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Cap on concurrently active connection handlers. Bounds memory/CPU from a
-/// client (or many clients) opening unlimited connections; excess
-/// connections wait for a permit inside their spawned task rather than
-/// blocking the accept loop.
+/// Cap on connections that can run any request at the same time. Bounds
+/// memory and CPU when clients open many connections. When all of them are in
+/// use, the accept loop takes further connections into the reserved lane.
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Extra connections that serve only control requests, so that `status` and
+/// `stop` still work when every normal slot is busy. When these are also in
+/// use, the accept loop waits.
+const RESERVED_CONNECTIONS: usize = 8;
+
+/// Read and write limit in the reserved lane, so that a silent client cannot
+/// hold it for [`IDLE_READ_TIMEOUT`].
+const RESERVED_IO_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Lane {
+    #[default]
+    Normal,
+    Reserved,
+}
+
+impl Lane {
+    fn serves(self, payload: &DaemonRequestPayload) -> bool {
+        match self {
+            Lane::Normal => true,
+            Lane::Reserved => match payload {
+                DaemonRequestPayload::Ping
+                | DaemonRequestPayload::Status
+                | DaemonRequestPayload::Shutdown => true,
+                DaemonRequestPayload::Ground(_)
+                | DaemonRequestPayload::Index(_)
+                | DaemonRequestPayload::ListCorpora
+                | DaemonRequestPayload::ListFiles(_)
+                | DaemonRequestPayload::ListTree(_)
+                | DaemonRequestPayload::AddMarkdown(_)
+                | DaemonRequestPayload::AddMarkdownBatch { .. }
+                | DaemonRequestPayload::ReadMarkdown(_)
+                | DaemonRequestPayload::DeleteMarkdown(_)
+                | DaemonRequestPayload::Backlinks(_)
+                | DaemonRequestPayload::CorpusStats { .. } => false,
+            },
+        }
+    }
+}
+
+/// How the accept loop admitted one connection.
+#[derive(Debug, Default)]
+struct Admission {
+    lane: Lane,
+    /// Cancelled when shutdown starts with every normal slot in use. A
+    /// connection that has not sent its request then closes at once.
+    saturated_shutdown: CancellationToken,
+}
 
 /// Upper bound on how long shutdown waits for in-flight work before releasing
 /// the socket and single-instance flock. A task that ignores this deadline is
@@ -562,6 +610,8 @@ async fn serve_on_listener(
 
     let shutdown = state.shutdown_token().clone();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let reserved = Arc::new(Semaphore::new(RESERVED_CONNECTIONS));
+    let saturated_shutdown = CancellationToken::new();
     let mut handlers: JoinSet<()> = JoinSet::new();
     loop {
         // Drain semantics (spec Curd 1 open question): cancelling the token
@@ -574,6 +624,8 @@ async fn serve_on_listener(
                 tracing::info!(target: "hallouminate::daemon", "shutdown requested; stopping accept loop");
                 break;
             }
+            // Reap finished handlers so the set holds only live ones.
+            Some(_) = handlers.join_next(), if !handlers.is_empty() => continue,
             accepted = listener.accept() => match accepted {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -587,26 +639,35 @@ async fn serve_on_listener(
         // spawning, so an accepted-but-unhandled `LocalStream` and its task
         // never accumulate unbounded while waiting for a permit; it is
         // acquired against `shutdown.cancelled()` so waiting for a permit
-        // never blocks drain/shutdown.
-        let permit = tokio::select! {
+        // never blocks drain/shutdown. `biased` takes a normal slot first.
+        let (lane, permit) = tokio::select! {
+            biased;
             _ = shutdown.cancelled() => {
                 tracing::info!(target: "hallouminate::daemon", "shutdown requested; stopping accept loop");
                 break;
             }
             acquired = Arc::clone(&semaphore).acquire_owned() => match acquired {
-                Ok(permit) => permit,
+                Ok(permit) => (Lane::Normal, permit),
+                Err(_closed) => break,
+            },
+            acquired = Arc::clone(&reserved).acquire_owned() => match acquired {
+                Ok(permit) => (Lane::Reserved, permit),
                 Err(_closed) => break,
             },
         };
         let state = state.clone();
         let conn = state.enter_connection(WorkClass::External);
+        let admission = Admission {
+            lane,
+            saturated_shutdown: saturated_shutdown.clone(),
+        };
         handlers.spawn(
             async move {
                 // Held for the handler's lifetime; decrements the active-connection
                 // count on drop so idle-exit never fires mid-request (ADR-003).
                 let _conn = conn;
                 let _permit = permit;
-                if let Err(e) = handle_connection(state, stream, idle_timeout).await {
+                if let Err(e) = handle_connection(state, stream, idle_timeout, admission).await {
                     tracing::warn!(
                         target: "hallouminate::daemon",
                         error = %e,
@@ -616,6 +677,11 @@ async fn serve_on_listener(
             }
             .with_current_subscriber(),
         );
+    }
+    // With every slot taken, connections that have not sent a request would
+    // hold the drain for longer than `daemon stop` waits.
+    if semaphore.available_permits() == 0 {
+        saturated_shutdown.cancel();
     }
     let shutdown_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     drain_handlers(&mut handlers, shutdown_deadline).await;
@@ -657,7 +723,16 @@ async fn handle_connection(
     state: DaemonState,
     stream: LocalStream,
     idle_timeout: Duration,
+    admission: Admission,
 ) -> anyhow::Result<()> {
+    let Admission {
+        lane,
+        saturated_shutdown,
+    } = admission;
+    let io_timeout = match lane {
+        Lane::Normal => idle_timeout,
+        Lane::Reserved => idle_timeout.min(RESERVED_IO_TIMEOUT),
+    };
     // Best-effort peer identity, checked below against the mutating-request
     // allowlist (B6 defense-in-depth). Captured before `into_split` since the
     // whole `LocalStream` (not either half) exposes the peer: `AsRawFd` on
@@ -683,16 +758,21 @@ async fn handle_connection(
         .cloned();
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = ipc_lines(read_half);
-    let frame = match tokio::time::timeout(idle_timeout, lines.next()).await {
-        Ok(frame) => frame,
-        Err(_) => {
-            tracing::debug!(
-                target: "hallouminate::daemon",
-                timeout_secs = idle_timeout.as_secs_f64(),
-                "connection idle timeout waiting for request line; closing",
-            );
-            return Ok(());
-        }
+    let frame = tokio::select! {
+        // A request that has already arrived wins over the shutdown cut.
+        biased;
+        read = tokio::time::timeout(io_timeout, lines.next()) => match read {
+            Ok(frame) => frame,
+            Err(_) => {
+                tracing::debug!(
+                    target: "hallouminate::daemon",
+                    timeout_secs = io_timeout.as_secs_f64(),
+                    "connection idle timeout waiting for request line; closing",
+                );
+                return Ok(());
+            }
+        },
+        _ = saturated_shutdown.cancelled() => return Ok(()),
     };
     let Some(frame) = frame else {
         return Ok(());
@@ -764,6 +844,9 @@ async fn handle_connection(
                 );
                 denied
             }
+            None if !lane.serves(&req.payload) => DaemonResponse::retryable(format!(
+                "the daemon is busy: all {MAX_CONCURRENT_CONNECTIONS} connections are in use; retry later"
+            )),
             None => {
                 let candidate_idle_clock = idle_clock_for(&req.payload);
                 let response = dispatch(&state, req).instrument(span).await;
@@ -790,7 +873,7 @@ async fn handle_connection(
         }
         FrameFit::Oversize => outcome.record(Outcome::InvalidParams),
     }
-    let write_result = tokio::time::timeout(idle_timeout, async {
+    let write_result = tokio::time::timeout(io_timeout, async {
         write_half.write_all(text.as_bytes()).await?;
         write_half.flush().await
     })
@@ -800,7 +883,7 @@ async fn handle_connection(
         Err(_) => {
             tracing::debug!(
                 target: "hallouminate::daemon",
-                timeout_secs = idle_timeout.as_secs_f64(),
+                timeout_secs = io_timeout.as_secs_f64(),
                 "connection idle timeout writing response; closing",
             );
         }
@@ -1291,7 +1374,7 @@ mod tests {
             Some(serde_json::from_str(&line).expect("decode response"))
         });
         let (stream, _) = listener.accept().await.expect("accept request");
-        handle_connection(state, stream, Duration::from_secs(5))
+        handle_connection(state, stream, Duration::from_secs(5), Admission::default())
             .await
             .expect("handle request");
         client.await.expect("request client")
@@ -1651,11 +1734,65 @@ mod tests {
             .await
             .expect("connect idle client");
         let (stream, _) = listener.accept().await.expect("accept idle request");
-        handle_connection(state, stream, Duration::from_millis(10))
-            .await
-            .expect("handle idle request");
+        handle_connection(
+            state,
+            stream,
+            Duration::from_millis(10),
+            Admission::default(),
+        )
+        .await
+        .expect("handle idle request");
         let mut lines = ipc_lines(client);
         assert_eq!(lines.next().await.transpose().expect("read idle EOF"), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_counts_only_live_handlers() {
+        let (capture, _guard) = crate::test_support::EventCapture::install();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        let state = DaemonState::open(cfg, None).await.expect("open state");
+        let socket = tmp.path().join("reap.sock");
+        let server = {
+            let state = state.clone();
+            let socket = socket.clone();
+            async move {
+                serve_with_idle_timeout(&state, &socket, Duration::from_millis(500)).await
+            }
+            .with_current_subscriber()
+        };
+        let server = tokio::spawn(server);
+        crate::test_support::wait_until(Duration::from_secs(5), "daemon socket", || async {
+            LocalStream::connect(&socket).await.is_ok()
+        })
+        .await;
+        for _ in 0..5 {
+            let mut stream = LocalStream::connect(&socket).await.expect("connect ping");
+            let mut request = ping_request_bytes();
+            request.push(b'\n');
+            stream.write_all(&request).await.expect("write ping");
+            let mut lines = ipc_lines(stream);
+            lines
+                .next()
+                .await
+                .expect("ping response")
+                .expect("read ping");
+        }
+        let _held = LocalStream::connect(&socket).await.expect("connect held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        state.shutdown_token().cancel();
+        server.await.expect("join").expect("serve");
+
+        let mut pending = Vec::new();
+        for event in capture.events_for("hallouminate::daemon") {
+            if let Some(count) = event.fields.get("pending") {
+                pending.push(count.clone());
+            }
+        }
+        assert_eq!(pending, ["1"]);
     }
 
     // A named-pipe client cannot half-close, so the Unix EOF tests above cannot
@@ -1684,7 +1821,7 @@ mod tests {
             let (stream, _) = listener.accept().await.expect("accept eof request");
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
-                handle_connection(state, stream, Duration::from_secs(60)),
+                handle_connection(state, stream, Duration::from_secs(60), Admission::default()),
             )
             .await;
             assert!(
