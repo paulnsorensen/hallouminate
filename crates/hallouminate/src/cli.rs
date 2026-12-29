@@ -448,12 +448,15 @@ pub async fn dispatch(cli: Cli, startup: hallouminate_config::Config) -> anyhow:
                 }
                 DaemonAction::Status => {
                     let mut call = ClientCall::start(&oplog, Client::Cli, "status", "status", None);
-                    let result = hallouminate_daemon::status_logged(&mut call).await;
+                    let result = hallouminate_daemon::status_extended_logged(&mut call).await;
                     match &result {
-                        Ok(hallouminate_daemon::DaemonStatus::Running(report)) => {
-                            print!("{}", render_status_report(report));
+                        Ok(Some(status)) => {
+                            print!(
+                                "{}",
+                                render_status_report(&status.report, &status.missing_folders)
+                            );
                         }
-                        Ok(hallouminate_daemon::DaemonStatus::NotRunning) => {
+                        Ok(None) => {
                             println!("not running")
                         }
                         Err(_) => {}
@@ -481,7 +484,10 @@ fn fallback_outcome<T>(result: &anyhow::Result<T>) -> Outcome {
 /// Render a daemon [`StatusReport`](hallouminate_daemon::StatusReport) for
 /// `daemon status`: one line per fact, every wire field represented. Names
 /// match the wire's snake_case so log greps and the JSON payload agree.
-fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
+fn render_status_report(
+    report: &hallouminate_daemon::StatusReport,
+    missing_folders: &[hallouminate_daemon::MissingFolder],
+) -> String {
     use hallouminate_daemon::{DebtLevel, TaskName};
     use std::fmt::Write as _;
 
@@ -543,15 +549,12 @@ fn render_status_report(report: &hallouminate_daemon::StatusReport) -> String {
             report.recent_watchdog_aborts,
         );
     }
-    if !report.missing_folders.is_empty() {
+    if !missing_folders.is_empty() {
         out.push_str("missing folders (optional; watched once created):\n");
-        for folder in report.missing_folders.iter().take(MISSING_FOLDER_LINES) {
+        for folder in missing_folders.iter().take(MISSING_FOLDER_LINES) {
             let _ = writeln!(out, "  {} ({})", folder.path, folder.corpora.join(", "));
         }
-        let hidden = report
-            .missing_folders
-            .len()
-            .saturating_sub(MISSING_FOLDER_LINES);
+        let hidden = missing_folders.len().saturating_sub(MISSING_FOLDER_LINES);
         if hidden > 0 {
             let _ = writeln!(out, "  ... and {hidden} more");
         }
@@ -1015,9 +1018,8 @@ mod tests {
             waiting_secs: Some(320),
             maintenance_blocking_secs: Some(41),
             recent_watchdog_aborts: 2,
-            missing_folders: Vec::new(),
         };
-        let rendered = render_status_report(&report);
+        let rendered = render_status_report(&report, &[]);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(
             lines,
@@ -1053,9 +1055,8 @@ mod tests {
             waiting_secs: None,
             maintenance_blocking_secs: None,
             recent_watchdog_aborts: 0,
-            missing_folders: Vec::new(),
         };
-        let rendered = render_status_report(&report);
+        let rendered = render_status_report(&report, &[]);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(
             lines,
@@ -1091,9 +1092,8 @@ mod tests {
             waiting_secs: None,
             maintenance_blocking_secs: None,
             recent_watchdog_aborts: 0,
-            missing_folders,
         };
-        let rendered = render_status_report(&report);
+        let rendered = render_status_report(&report, &missing_folders);
         let lines: Vec<&str> = rendered.lines().skip(6).collect();
         assert_eq!(lines.len(), 12, "{rendered}");
         assert_eq!(
@@ -1118,9 +1118,8 @@ mod tests {
             waiting_secs: None,
             maintenance_blocking_secs: None,
             recent_watchdog_aborts: 0,
-            missing_folders: Vec::new(),
         };
-        let rendered = render_status_report(&report);
+        let rendered = render_status_report(&report, &[]);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(
             lines,

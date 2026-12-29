@@ -60,6 +60,7 @@ type NativeDebouncer = notify_debouncer_full::Debouncer<NativeWatcher, NoCache>;
 enum RootResolution {
     Resolved,
     Unresolved,
+    Missing,
 }
 
 /// One watched location: the directory handed to `notify`, the corpus that
@@ -1255,8 +1256,7 @@ impl PumpState {
 
     /// Records an absent watch path. A registration whose roots are all
     /// absent has nothing to watch, so it counts as not degraded. The first
-    /// sighting makes one walk due, which removes the rows of a folder that
-    /// was deleted.
+    /// sighting schedules a cleanup walk. Periodic full scans still run.
     fn note_missing(
         &mut self,
         registry: &registry::WatchRegistry,
@@ -1457,6 +1457,8 @@ pub(crate) struct RuntimeRegistration {
     /// Corpora whose registration this call newly queued for a catch-up.
     /// Corpora that were already registered unchanged are not listed.
     pub(crate) queued: Vec<String>,
+    /// Missing paths observed while resolving this request's watch roots.
+    pub(crate) missing_by_corpus: HashMap<String, Vec<PathBuf>>,
 }
 
 /// Derives this call's `ConfigSource` from `repo_path` (`None` means the
@@ -1474,8 +1476,13 @@ pub(crate) fn register_runtime_corpora(
     let cfg = std::sync::Arc::new(cfg.clone());
     let mut limit_reached = false;
     let mut queued = Vec::new();
+    let mut missing_by_corpus = HashMap::new();
     for corpus in corpora {
         let roots = watch_roots_for(corpus);
+        let missing = missing_paths(&roots);
+        if !missing.is_empty() {
+            missing_by_corpus.insert(corpus.name.clone(), missing);
+        }
         if state
             .watch_registry()
             .is_registered_unchanged(&source, corpus, &cfg, &roots)
@@ -1503,6 +1510,7 @@ pub(crate) fn register_runtime_corpora(
         source,
         limit_reached,
         queued,
+        missing_by_corpus,
     })
 }
 
@@ -2030,17 +2038,8 @@ fn build_watch_root(corpus: &CorpusConfig, raw: &str) -> Option<WatchRoot> {
         Ok(canonical) => (canonical, RootResolution::Resolved),
         Err(_) => (root.clone(), RootResolution::Unresolved),
     };
-    if root.is_dir() {
-        Some(WatchRoot {
-            watched: root,
-            canonical_watched: canonical_root,
-            corpus: corpus.clone(),
-            canonical_file_root: None,
-            configured_file_root: None,
-            resolution,
-            mode: RecursiveMode::Recursive,
-        })
-    } else if root.is_file() {
+    let metadata = root.metadata();
+    if metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
         let parent = root.parent()?.to_path_buf();
         let canonical_watched = canonicalize_or_passthrough(&parent).into_path_buf();
         Some(WatchRoot {
@@ -2053,6 +2052,11 @@ fn build_watch_root(corpus: &CorpusConfig, raw: &str) -> Option<WatchRoot> {
             mode: RecursiveMode::NonRecursive,
         })
     } else {
+        let resolution = match metadata {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => RootResolution::Missing,
+            Err(_error) => RootResolution::Unresolved,
+            Ok(_metadata) => resolution,
+        };
         Some(WatchRoot {
             canonical_watched: canonical_root,
             watched: root,
@@ -2071,6 +2075,16 @@ fn watch_roots_for(corpus: &CorpusConfig) -> Vec<WatchRoot> {
         .iter()
         .filter_map(|raw| build_watch_root(corpus, raw))
         .collect()
+}
+
+fn missing_paths(roots: &[WatchRoot]) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    for root in roots {
+        if root.resolution == RootResolution::Missing {
+            missing.push(root.watched.clone());
+        }
+    }
+    missing
 }
 
 /// Resolve the configuration a changed path is indexed under: the retained
@@ -3118,7 +3132,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_root_gets_one_walk_and_one_more_for_each_change() {
+    async fn status_serves_the_previous_snapshot_during_a_slow_root_refresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = hallouminate_config::Config::default();
+        cfg.embeddings.enabled = false;
+        cfg.storage.ground_dir = tmp.path().join("ground").to_string_lossy().into_owned();
+        let state = DaemonState::open(cfg.clone(), None).await.expect("open");
+        let folder = tmp.path().join("optional");
+        let slow = tmp.path().join("slow");
+        std::fs::create_dir(&slow).expect("mkdir slow");
+        let corpora = [
+            corpus("optional", folder.to_str().unwrap(), &["**/*.md"]),
+            corpus("slow", slow.to_str().unwrap(), &["**/*.md"]),
+        ];
+        register_runtime_corpora(&state, None, &corpora, &cfg).expect("register");
+        let registry = state.watch_registry();
+        registry.refresh_roots(watch_roots_for);
+        std::fs::create_dir(&folder).expect("mkdir optional");
+
+        std::thread::scope(|scope| {
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                registry.refresh_roots(|corpus| {
+                    if corpus.name == "slow" {
+                        entered.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    watch_roots_for(corpus)
+                });
+            });
+            started.recv().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let state = &state;
+            scope.spawn(move || send.send(crate::status::report(state)).unwrap());
+            let report = receive.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            let report = report.expect("status must not wait for another root");
+            assert_eq!(
+                report.missing_folders,
+                [crate::MissingFolder {
+                    path: folder.display().to_string(),
+                    corpora: vec!["optional".to_owned()],
+                }]
+            );
+        });
+        assert!(crate::status::report(&state).missing_folders.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_root_keeps_its_snapshot_and_periodic_full_walk() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = hallouminate_config::Config::default();
         cfg.embeddings.enabled = false;
@@ -3136,6 +3199,7 @@ mod tests {
         let mut pump = PumpState::test_default();
         let mut tick = || {
             registry.mark_walks_due(Duration::from_secs(3600));
+            registry.refresh_roots(watch_roots_for);
             let snapshot = registry.snapshot_roots();
             let desired = PumpState::desired_watches(&snapshot);
             let ops =
@@ -3151,20 +3215,44 @@ mod tests {
 
         assert_eq!(tick(), 1, "the first walk of the registration");
         assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert_eq!(tick(), 1, "the periodic safety scan still runs");
+        assert_eq!(tick(), 0);
 
         std::fs::create_dir(&root).expect("create root");
+        let report = crate::status::report(&state);
+        assert_eq!(
+            report.missing_folders,
+            [crate::MissingFolder {
+                path: root.display().to_string(),
+                corpora: vec!["absent".to_owned()],
+            }],
+            "status must use the last reconcile, not probe the folder"
+        );
         assert_eq!(tick(), 1, "the folder appeared");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
 
         for (id, _) in registry.snapshot_roots() {
             registry.mark_watched(&id);
         }
         std::fs::remove_dir(&root).expect("remove root");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
         assert_eq!(
             [tick(), tick()],
             [0, 1],
             "one walk prunes the deleted folder at the next tick"
         );
         assert_eq!([tick(), tick(), tick()], [0, 0, 0]);
+        assert_eq!(crate::status::report(&state).missing_folders.len(), 1);
+        registry
+            .replace_source(
+                ConfigSource::Baseline,
+                Vec::new(),
+                std::sync::Arc::new(cfg),
+                watch_roots_for,
+            )
+            .expect("remove the registration");
+        assert!(crate::status::report(&state).missing_folders.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -509,6 +509,14 @@ pub struct StatusReport {
     /// this daemon started.
     #[serde(default)]
     pub recent_watchdog_aborts: u32,
+}
+
+/// Adds watcher observations without changing the fields of [`StatusReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedStatusReport {
+    /// The original status fields, at the top level of the wire payload.
+    #[serde(flatten)]
+    pub report: StatusReport,
     /// Configured corpus folders that do not exist on this machine, one entry
     /// for each distinct path. They are optional, so they do not count as
     /// degraded.
@@ -700,13 +708,23 @@ mod tests {
             "defer_count": 0,
             "watcher": {"events": 0, "reindexes": 0, "noop_reindexes": 0},
         });
-        let report: StatusReport =
-            serde_json::from_value(older.clone()).expect("an older daemon's payload");
-        assert_eq!(report.missing_folders, []);
+        let mut report: ExtendedStatusReport =
+            serde_json::from_value(older).expect("an older daemon's payload");
+        assert!(report.missing_folders.is_empty());
+        let empty = serde_json::to_value(&report).expect("encode an empty list");
+        assert!(empty.get("missing_folders").is_none());
 
-        let mut newer = older;
-        newer["a_field_from_a_newer_daemon"] = serde_json::json!([{"path": "/gone"}]);
-        serde_json::from_value::<StatusReport>(newer).expect("unknown fields are ignored");
+        report.missing_folders.push(MissingFolder {
+            path: "/gone".to_owned(),
+            corpora: vec!["wiki".to_owned()],
+        });
+        let newer = serde_json::to_value(&report).expect("encode the extended report");
+        assert_eq!(newer["missing_folders"][0]["path"], "/gone");
+        let legacy: StatusReport =
+            serde_json::from_value(newer.clone()).expect("old clients ignore new fields");
+        assert_eq!(legacy.debt, DebtLevel::Ok);
+        let current: ExtendedStatusReport = serde_json::from_value(newer).expect("new client");
+        assert_eq!(current.missing_folders, report.missing_folders);
     }
 
     #[test]

@@ -35,8 +35,7 @@ use hallouminate_domain::common::{
 use hallouminate_domain::corpus::FileEntry;
 use hallouminate_domain::corpus::{ScannedFile, scan};
 use hallouminate_domain::corpus::{
-    SlugResolution, blake3_bytes, find_wikilinks, missing_roots, normalize_slug, resolve_slug,
-    selection_warnings,
+    SlugResolution, blake3_bytes, find_wikilinks, normalize_slug, resolve_slug, selection_warnings,
 };
 use hallouminate_domain::corpus::{
     WriteError, WriteErrorKind, atomic_write_no_follow, delete_no_follow,
@@ -721,17 +720,20 @@ fn collect_recovery_warnings(
     source: &ConfigSource,
     coverage_targets: &[CorpusConfig],
     pinned: Option<&CorpusConfig>,
+    missing_by_corpus: &HashMap<String, Vec<PathBuf>>,
 ) -> Vec<Warning> {
     let mut present = Vec::new();
     for corpus in coverage_targets {
-        let missing = missing_roots(corpus).len();
+        let missing = missing_by_corpus.get(&corpus.name).map_or(0, Vec::len);
         if missing == 0 || missing < corpus.paths.len() {
             present.push(corpus.clone());
         }
     }
     let mut warnings = Vec::new();
-    if let Some(corpus) = pinned {
-        for path in missing_roots(corpus) {
+    if let Some(corpus) = pinned
+        && let Some(paths) = missing_by_corpus.get(&corpus.name)
+    {
+        for path in paths {
             warnings.push(Warning {
                 code: warning_codes::INDEX_RECONCILIATION.to_string(),
                 message: format!("{}: folder does not exist: {}", corpus.name, path.display()),
@@ -777,6 +779,7 @@ async fn handle_ground(
         source,
         limit_reached: registration_limit_reached,
         queued: _,
+        missing_by_corpus,
     } = match register_for_request(state, layers, &corpora, cfg) {
         Ok(result) => result,
         Err(error) => return DaemonResponse::invalid_params(error),
@@ -925,6 +928,7 @@ async fn handle_ground(
         &source,
         grounded,
         single_corpus.as_ref(),
+        &missing_by_corpus,
     ));
 
     let response = if let Some(limit) = req.snippet_chars {

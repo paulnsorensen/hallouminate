@@ -13,7 +13,9 @@ use anyhow::Context as _;
 
 use super::bootstrap::ensure_daemon_running;
 use super::client::{connect_at, daemon_busy};
-use super::ipc::{DaemonRequest, DaemonRequestPayload, DaemonResponse, StatusReport};
+use super::ipc::{
+    DaemonRequest, DaemonRequestPayload, DaemonResponse, ExtendedStatusReport, StatusReport,
+};
 use super::oplog::{ClientCall, Outcome};
 use super::server::{daemon_lock_released, lock_path_for};
 use super::socket::daemon_socket_path;
@@ -54,6 +56,18 @@ pub async fn status_logged(call: &mut ClientCall) -> anyhow::Result<DaemonStatus
     status_with(&socket, Some(call)).await
 }
 
+/// Requests status with watcher observations, or `None` if the daemon is unreachable.
+///
+/// # Errors
+///
+/// Returns the same errors as [`status`].
+pub async fn status_extended_logged(
+    call: &mut ClientCall,
+) -> anyhow::Result<Option<ExtendedStatusReport>> {
+    let socket = daemon_socket_path()?;
+    request_status(&socket, Some(call)).await
+}
+
 async fn status_at(socket: &Path) -> anyhow::Result<DaemonStatus> {
     status_with(socket, None).await
 }
@@ -62,6 +76,16 @@ pub(super) async fn status_with(
     socket: &Path,
     call: Option<&mut ClientCall>,
 ) -> anyhow::Result<DaemonStatus> {
+    Ok(match request_status(socket, call).await? {
+        Some(report) => DaemonStatus::Running(report),
+        None => DaemonStatus::NotRunning,
+    })
+}
+
+async fn request_status<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    call: Option<&mut ClientCall>,
+) -> anyhow::Result<Option<T>> {
     let client = match connect_at(socket).await {
         Ok(client) => client,
         Err(error) if daemon_busy(&error) => {
@@ -74,7 +98,7 @@ pub(super) async fn status_with(
             if let Some(call) = call {
                 call.unanswered(Outcome::Unavailable);
             }
-            return Ok(DaemonStatus::NotRunning);
+            return Ok(None);
         }
     };
     let req = DaemonRequest::new(
@@ -96,15 +120,15 @@ pub(super) async fn status_with(
     };
     match response {
         Ok(DaemonResponse::Ok { result }) => {
-            let report: StatusReport = serde_json::from_value(result)
+            let report = serde_json::from_value(result)
                 .map_err(|e| anyhow::anyhow!("daemon returned unexpected status payload: {e}"))?;
-            Ok(DaemonStatus::Running(report))
+            Ok(Some(report))
         }
         Ok(DaemonResponse::Err { kind, message }) => {
             anyhow::bail!("daemon status request failed ({kind:?}): {message}")
         }
         Err(error) if daemon_busy(&error) => Err(error),
-        Err(_) => Ok(DaemonStatus::NotRunning),
+        Err(_error) => Ok(None),
     }
 }
 
@@ -372,7 +396,6 @@ mod tests {
                     waiting_secs: None,
                     maintenance_blocking_secs: None,
                     recent_watchdog_aborts: 0,
-                    missing_folders: Vec::new(),
                 });
                 let mut response = serde_json::to_string(&response).expect("serialize response");
                 response.push('\n');

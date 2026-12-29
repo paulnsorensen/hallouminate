@@ -7509,6 +7509,44 @@ async fn failed_required_index_finalization_keeps_pending_backup_for_retry() {
     assert_eq!(file_identity(&backup), identity);
 }
 
+#[test]
+fn status_report_accepts_the_0_15_1_literal_and_exhaustive_pattern() {
+    let payload = serde_json::json!({
+        "per_task": [],
+        "debt": "ok",
+        "defer_count": 0,
+        "watcher": {"events": 0, "reindexes": 0, "noop_reindexes": 0},
+        "degraded_watch_roots": 0,
+        "waiting_files": 0,
+        "waiting_secs": null,
+        "maintenance_blocking_secs": null,
+        "recent_watchdog_aborts": 0,
+    });
+    let StatusReport {
+        per_task,
+        debt,
+        defer_count,
+        watcher,
+        degraded_watch_roots,
+        waiting_files,
+        waiting_secs,
+        maintenance_blocking_secs,
+        recent_watchdog_aborts,
+    } = serde_json::from_value(payload.clone()).expect("published status payload");
+    let report = StatusReport {
+        per_task,
+        debt,
+        defer_count,
+        watcher,
+        degraded_watch_roots,
+        waiting_files,
+        waiting_secs,
+        maintenance_blocking_secs,
+        recent_watchdog_aborts,
+    };
+    assert_eq!(serde_json::to_value(report).expect("serialize"), payload);
+}
+
 struct OptionalFolderFixture {
     _tmp: tempfile::TempDir,
     cwd: PathBuf,
@@ -7537,7 +7575,7 @@ async fn optional_folder_fixture() -> OptionalFolderFixture {
     let harness = DaemonHarness::spawn(cfg).await;
     OptionalFolderFixture {
         _tmp: tmp,
-        cwd: root,
+        cwd: seed_cwd(&root),
         absent,
         harness,
     }
@@ -7579,26 +7617,58 @@ impl OptionalFolderFixture {
             .expect("status ok")
     }
 
-    /// Waits until the corpus has a hit and no reconciliation warning, which
-    /// means that the watcher reconciled its registrations.
-    async fn wait_ready(&self, corpus: &str) {
+    async fn wait_indexed(&self, corpus: &str, file: &str, word: &str) {
+        let root = self.cwd.join(corpus);
+        let key = CorpusKey::from_configured_root(corpus, root.to_str().expect("UTF-8 path"));
+        let path = root.join(file);
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let result = self.ground(Some(corpus)).await;
-            let warned = result
-                .response
-                .warnings
-                .iter()
-                .any(|warning| warning.code == "index-reconciliation");
-            if !warned && !result.response.docs.is_empty() {
-                return;
+            let hits = self
+                .harness
+                .state()
+                .store()
+                .retrieve_phrase(&key, word, 10)
+                .await
+                .expect("read indexed chunks without triggering registration or fallback");
+            for hit in hits {
+                if Path::new(&hit.file_ref) == path && hit.text.contains(word) {
+                    return;
+                }
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "corpus {corpus} never became ready: {:?}",
+                "{} never had an indexed chunk containing {word}",
+                path.display(),
+            );
+            tokio::time::sleep(WATCH_POLL_EVERY).await;
+        }
+    }
+
+    async fn wait_ready(&self, corpus: &str, file: &str, word: &str) {
+        self.wait_indexed(corpus, file, word).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let result = self.ground(Some(corpus)).await;
+            let mut pending = false;
+            for warning in &result.response.warnings {
+                assert!(!warning.code.starts_with("lexical-fallback"), "{warning:?}");
+                pending |= warning.code == "index-reconciliation";
+            }
+            if !pending {
+                for doc in result.response.docs.values() {
+                    for chunk in &doc.chunks {
+                        if doc.path.as_deref() == Some(file) && chunk.snippet.contains(word) {
+                            return;
+                        }
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "corpus {corpus} never returned {file} with {word}: {:?}",
                 result.response.warnings,
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(WATCH_POLL_EVERY).await;
         }
     }
 }
@@ -7606,7 +7676,9 @@ impl OptionalFolderFixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_corpus_folder_is_not_degraded_and_is_watched_once_created() {
     let fixture = optional_folder_fixture().await;
-    fixture.wait_ready("present").await;
+    fixture
+        .wait_ready("present", "a.md", "sharedfolderword")
+        .await;
 
     let status = fixture.status().await;
     assert_eq!(status["degraded_watch_roots"], 0, "{status}");
@@ -7620,12 +7692,49 @@ async fn missing_corpus_folder_is_not_degraded_and_is_watched_once_created() {
     );
 
     std::fs::create_dir(&fixture.absent).expect("mkdir absent");
-    std::fs::write(fixture.absent.join("b.md"), "# B\n\nsharedfolderword\n").expect("write page");
-    fixture.wait_ready("absent").await;
+    let page = fixture.absent.join("b.md");
+    std::fs::write(&page, "# B\n\nsharedfolderword\n").expect("write page");
+    fixture
+        .wait_ready("absent", "b.md", "sharedfolderword")
+        .await;
 
     let status = fixture.status().await;
     assert_eq!(status["degraded_watch_roots"], 0, "{status}");
     assert_eq!(status.get("missing_folders"), None, "{status}");
+
+    let socket = fixture.harness.socket();
+    let before = watcher_counters(socket, &fixture.cwd).await.reindexes;
+    std::fs::write(&page, "# B\n\nsharedfolderword revisedfolderword\n").expect("edit page");
+    let after = await_watcher_reindex(socket, &fixture.cwd, before, Duration::from_secs(20)).await;
+    assert!(after > before, "the reattached watch must reindex the edit");
+    fixture
+        .wait_ready("absent", "b.md", "revisedfolderword")
+        .await;
+
+    let key = CorpusKey::from_configured_root("absent", fixture.absent.to_str().expect("path"));
+    std::fs::remove_file(page).expect("remove page");
+    std::fs::remove_dir(&fixture.absent).expect("remove folder");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let files = fixture
+            .harness
+            .state()
+            .store()
+            .list_files(&key)
+            .await
+            .expect("index");
+        let status = fixture.status().await;
+        if files.is_empty()
+            && status["missing_folders"][0]["corpora"] == serde_json::json!(["absent"])
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "folder not pruned: {status}"
+        );
+        tokio::time::sleep(WATCH_POLL_EVERY).await;
+    }
 
     fixture.harness.shutdown().await.expect("daemon shutdown");
 }
@@ -7633,7 +7742,9 @@ async fn missing_corpus_folder_is_not_degraded_and_is_watched_once_created() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ground_warns_about_a_missing_folder_only_when_its_corpus_is_pinned() {
     let fixture = optional_folder_fixture().await;
-    fixture.wait_ready("present").await;
+    fixture
+        .wait_ready("present", "a.md", "sharedfolderword")
+        .await;
 
     for corpus in [None, Some("present")] {
         let result = fixture.ground(corpus).await;
@@ -7655,16 +7766,13 @@ async fn ground_warns_about_a_missing_folder_only_when_its_corpus_is_pinned() {
         fixture.absent.display()
     );
     assert!(result.response.docs.is_empty());
-    assert_eq!(
-        result
-            .response
-            .warnings
-            .iter()
-            .filter(|warning| warning.code == "index-reconciliation")
-            .map(|warning| warning.message.as_str())
-            .collect::<Vec<_>>(),
-        [expected.as_str()],
-    );
+    let mut messages = Vec::new();
+    for warning in &result.response.warnings {
+        if warning.code == "index-reconciliation" {
+            messages.push(warning.message.as_str());
+        }
+    }
+    assert_eq!(messages, [expected.as_str()]);
 
     fixture.harness.shutdown().await.expect("daemon shutdown");
 }
