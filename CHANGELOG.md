@@ -13,6 +13,10 @@ for each release window.
 
 - Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
 
+### Fixed
+
+- Indexer: a frontmatter block with more than 256 `[` and `{` characters is now treated as malformed, so a crafted page can no longer stall indexing; the page body is still indexed, with a warning
+
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
 ### Changed

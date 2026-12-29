@@ -110,7 +110,7 @@ enum Block<'a> {
     /// Treated as plain content — not frontmatter.
     Absent,
     /// A delimited `---…---` block whose contents are not valid YAML for the
-    /// recognized schema.
+    /// recognized schema, or exceed [`MAX_FLOW_OPENERS`].
     Malformed,
     /// A delimited block that parsed. `rest` is the body after the closing
     /// fence; `lines` is the number of physical lines the block occupied
@@ -125,6 +125,22 @@ enum Block<'a> {
 
 pub(crate) fn is_frontmatter_fence(line: &str) -> bool {
     line.trim_end_matches(['\r', '\n']) == "---"
+}
+
+/// Upper bound on `[` plus `{` bytes in one block. libyaml rescans every open
+/// flow level on each token, so deep nesting costs far more time than its size
+/// suggests. The count includes quoted and commented brackets, so no quoting
+/// can evade it.
+const MAX_FLOW_OPENERS: usize = 256;
+
+fn exceeds_flow_opener_limit(yaml: &str) -> bool {
+    let mut openers = 0usize;
+    for byte in yaml.bytes() {
+        if byte == b'[' || byte == b'{' {
+            openers += 1;
+        }
+    }
+    openers > MAX_FLOW_OPENERS
 }
 
 // An invalid field in a valid mapping must not turn metadata into searchable text.
@@ -198,6 +214,10 @@ fn parse_block(body: &str) -> Block<'_> {
     let yaml = &body[yaml_start..yaml_end];
     let rest = &body[offset..];
 
+    if exceeds_flow_opener_limit(yaml) {
+        return Block::Malformed;
+    }
+
     let (fm, advisory) = if yaml.trim().is_empty() {
         (Frontmatter::default(), None)
     } else {
@@ -250,11 +270,11 @@ pub fn split_frontmatter(body: &str) -> (Option<Frontmatter>, &str, usize) {
 /// to be discarded. Absent and unterminated blocks add no warning.
 pub fn lint_frontmatter(body: &str) -> Vec<String> {
     match parse_block(body) {
-        Block::Malformed => vec![
-            "frontmatter block present but not valid YAML; it was indexed as body text \
-             (fix the leading `---` block or remove it)"
-                .to_string(),
-        ],
+        Block::Malformed => vec![format!(
+            "frontmatter block present but not valid YAML, or it holds more than \
+                 {MAX_FLOW_OPENERS} `[` and `{{` characters; it was indexed as body text \
+                 (fix the leading `---` block or remove it)"
+        )],
         Block::Parsed {
             fm: _,
             rest: _,
@@ -521,5 +541,40 @@ mod tests {
         let warnings = lint_frontmatter("---\n: : : not valid : :\n---\nbody\n");
         assert_eq!(warnings.len(), 1, "malformed → exactly one advisory");
         assert!(warnings[0].contains("frontmatter"), "{warnings:?}");
+    }
+
+    /// Valid YAML with exactly `openers` flow-collection openers (`[` or `{`).
+    fn page_with_flow_openers(openers: usize) -> String {
+        let lists = "[],".repeat(openers - 3);
+        format!("---\nstatus: draft\nsources: []\nextra: {{k: [{lists}]}}\n---\nbody\n")
+    }
+
+    fn assert_degrades_to_body_text(body: &str) {
+        assert_eq!(split_frontmatter(body), (None, body, 0));
+        let warnings = lint_frontmatter(body);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("frontmatter"), "{warnings:?}");
+    }
+
+    #[test]
+    fn block_at_the_flow_opener_limit_parses() {
+        let body = page_with_flow_openers(256);
+        let (fm, rest, _lines) = split_frontmatter(&body);
+        assert_eq!(fm.map(|fm| fm.status), Some(Some(LifecycleStatus::Draft)));
+        assert_eq!(rest, "body\n");
+        assert!(lint_frontmatter(&body).is_empty());
+    }
+
+    #[test]
+    fn block_over_the_flow_opener_limit_is_malformed() {
+        assert_degrades_to_body_text(&page_with_flow_openers(257));
+    }
+
+    #[test]
+    fn unclosed_flow_openers_degrade_to_body_text() {
+        for opener in ["[", "{"] {
+            let body = format!("---\n{}\n---\nbody\n", opener.repeat(2_000));
+            assert_degrades_to_body_text(&body);
+        }
     }
 }
