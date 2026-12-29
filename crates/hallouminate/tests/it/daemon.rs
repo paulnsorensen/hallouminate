@@ -6813,6 +6813,8 @@ async fn hold_silent_connections(
     socket: &Path,
     count: usize,
 ) -> Vec<hallouminate_daemon::transport::LocalStream> {
+    // Let the handler of the harness readiness ping release its connection.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut held = Vec::with_capacity(count);
     for _ in 0..count {
         let stream = hallouminate_daemon::transport::LocalStream::connect(socket)
