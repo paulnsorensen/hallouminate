@@ -28,10 +28,11 @@
 //! because GC only removes rows already proven unreferenced by the scan that
 //! produced its candidate list.
 //!
-//! The maintenance-debt gate (`backpressure::await_debt_gate`) runs before
-//! any of this: every catch-up call site clears the gate before calling
-//! `lock_corpus`, so a bounded Hard-debt block never holds a corpus lock
-//! that would head-of-line-block an unrelated mutation on the same corpus.
+//! No call site waits on the maintenance-debt gate
+//! (`backpressure::await_debt_gate`) while it holds `lock_corpus`, so a
+//! bounded Hard-debt block never head-of-line-blocks an unrelated mutation on
+//! the same corpus. The watcher catch-up scans and plans without that wait and
+//! refuses to write while debt is Hard.
 //!
 //! Stores, tokenizers, and embedders are cached by effective request config.
 //! A baseline embedder that fails during startup remains retryable: the next
@@ -1413,9 +1414,9 @@ impl DaemonState {
 
     /// Acquire only the global write-lane permit, without a corpus lock or
     /// the debt gate. Callers must already hold `lock_corpus` for the
-    /// corpus being written and must have already cleared
-    /// `backpressure::await_debt_gate` *before* taking that lock (the
-    /// catch-up scan/plan/apply split calls this just before `apply`).
+    /// corpus being written and must have already passed a debt check, with
+    /// no wait on Hard debt under that lock (the catch-up scan/plan/apply
+    /// split calls this just before `apply`).
     pub async fn acquire_write_lane(&self) -> Result<OwnedSemaphorePermit, &'static str> {
         super::backpressure::acquire_lane(self).await
     }

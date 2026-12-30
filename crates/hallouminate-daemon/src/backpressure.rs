@@ -2,15 +2,18 @@
 //! mutations pay for maintenance debt, reads never stall. `Soft` taxes
 //! each mutation with `debt_soft_delay_ms`; `Hard` blocks mutations until
 //! debt drops below Hard (the forced maintenance pass completing), bounded
-//! by `hard_block_wait_secs`, then fails with [`RETRYABLE_HARD_DEBT`]. The
-//! gate always runs BEFORE any corpus lock: [`acquire`] calls
-//! [`await_debt_gate`] before `lock_corpus`, and the catch-up scan/plan/
-//! apply split's two call sites (`dispatch::catch_up_index`,
-//! `watch::spawn_registration_catch_up`) call [`await_debt_gate`] themselves
-//! before their own `lock_corpus`, so a Hard-debt block never holds a corpus
-//! lock that would head-of-line-block an unrelated mutation on the same corpus.
+//! by `hard_block_wait_secs`, then fails with [`RETRYABLE_HARD_DEBT`]. No
+//! caller waits on Hard debt while it holds a corpus lock, because that
+//! would head-of-line-block an unrelated mutation on the same corpus.
+//! [`acquire`] and the boot catch-up (`dispatch::catch_up_index`) call
+//! [`await_debt_gate`] before `lock_corpus`.
+//! The watcher catch-up (`watch::spawn_registration_catch_up`) must not wait
+//! out Hard debt before it scans, because a search can wait for that pass.
+//! It calls [`charge_scan`], scans and plans, and asks [`defers_writes`]
+//! before it writes. A refused pass releases its lock and admission slot,
+//! and the watcher pump queues it again when debt drops below Hard.
 //! [`acquire_lane`] only takes the
-//! write-lane permit -- callers reaching it already cleared the gate and
+//! write-lane permit -- callers reaching it already passed a debt check and
 //! hold the corpus lock the catch-up split documents.
 //! The watcher pump must not wait out Hard debt, so it calls
 //! [`acquire_or_defer`], which refuses the write instead.
@@ -54,12 +57,10 @@ pub(super) async fn acquire(
     Ok(MutationGuard::new(permit, corpus_guard))
 }
 
-/// The debt-graduated gate alone, with no lock or permit acquired. Callers
-/// that will hold a corpus lock across a scan/plan/apply span -- the
-/// `dispatch::catch_up_index` and `watch::spawn_registration_catch_up` call
-/// sites -- must call this *before* `lock_corpus`, not after. A Hard-debt block
-/// must never run while a corpus lock is held, or an unrelated mutation on the
-/// same corpus head-of-line-blocks behind it for up to `hard_block_wait_secs`.
+/// The debt-graduated gate alone, with no lock or permit acquired. A
+/// Hard-debt block must never run while a corpus lock is held, or an unrelated
+/// mutation on the same corpus head-of-line-blocks behind it for up to
+/// `hard_block_wait_secs`.
 pub(super) async fn await_debt_gate(state: &DaemonState) -> Result<(), &'static str> {
     let daemon_cfg = &state.baseline().daemon;
     gate(
@@ -112,6 +113,21 @@ pub(super) async fn acquire_or_defer(
     }
 }
 
+/// The debt charge of a catch-up before its scan. `Soft` pays its delay.
+/// `Hard` does not wait: a scan writes nothing, and the caller asks
+/// [`defers_writes`] before it applies the plan.
+pub(super) async fn charge_scan(state: &DaemonState) {
+    match admission_level(state).await {
+        DebtLevel::Ok | DebtLevel::Hard => {}
+        DebtLevel::Soft => {
+            tokio::time::sleep(Duration::from_millis(
+                state.baseline().daemon.debt_soft_delay_ms,
+            ))
+            .await;
+        }
+    }
+}
+
 /// Whether [`acquire_or_defer`] would refuse a write now.
 pub(super) async fn defers_writes(state: &DaemonState) -> bool {
     match admission_level(state).await {
@@ -137,9 +153,9 @@ async fn admission_level(state: &DaemonState) -> DebtLevel {
     probe_admitting_hard_debt_without_maintenance(state, maintenance_disabled).await
 }
 
-/// The write-lane permit alone, for a caller that already cleared
-/// [`await_debt_gate`] and holds `lock_corpus` for the corpus it is about to
-/// mutate (the catch-up scan/plan/apply split -- see
+/// The write-lane permit alone, for a caller that already passed
+/// [`await_debt_gate`] or asked [`defers_writes`], and holds `lock_corpus` for
+/// the corpus it is about to mutate (the catch-up scan/plan/apply split -- see
 /// `DaemonState::acquire_write_lane`).
 pub(super) async fn acquire_lane(
     state: &DaemonState,

@@ -315,6 +315,8 @@ struct Registration {
     observation: Observation,
     pending: PendingWork,
     catch_up: CatchUpState,
+    /// When `catch_up` last became `Queued`.
+    queued_at: tokio::time::Instant,
     /// Set by `finish_catch_up` on a failed pass, cleared on the next
     /// success (`finish_catch_up(Ok)` is the sole clear site).
     last_error: Option<String>,
@@ -325,6 +327,10 @@ struct Registration {
     /// from re-admitting this registration until `mark_walks_due` clears it on
     /// the next reconcile tick, preventing a failing pass from busy-looping.
     retry_on_tick: bool,
+    /// Set by `defer_catch_up` when `Hard` debt refused the writes of a pass.
+    /// Gates `begin_next_catch_up` until `release_deferred`, so a reconcile
+    /// tick does not scan the root again while debt stays `Hard`.
+    deferred_since: Option<tokio::time::Instant>,
     /// Start time of the last full walk. `None` means that the watcher cannot
     /// vouch for the time since that walk, so the next reconcile tick queues
     /// another one.
@@ -339,6 +345,20 @@ struct Registration {
 }
 
 impl Registration {
+    fn queue_now(&mut self) {
+        self.catch_up = CatchUpState::Queued;
+        self.queued_at = tokio::time::Instant::now();
+    }
+
+    /// Ends the wait of a failed pass for its retry. The queue time restarts,
+    /// so it covers the wait for a slot and not the wait for the retry.
+    fn allow_retry(&mut self) {
+        if self.retry_on_tick {
+            self.retry_on_tick = false;
+            self.queued_at = tokio::time::Instant::now();
+        }
+    }
+
     fn saved_roots(&self, id: &RegistrationId) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         for root in &self.roots {
@@ -682,7 +702,9 @@ impl WatchRegistry {
                 observation: Observation::Watched,
                 pending: PendingWork::Idle,
                 catch_up: CatchUpState::Done,
+                queued_at: tokio::time::Instant::now(),
                 last_error: None,
+                deferred_since: None,
                 reconciled_once: true,
                 retry_on_tick: false,
                 last_full_walk: None,
@@ -810,7 +832,9 @@ impl WatchRegistry {
                 observation,
                 pending: PendingWork::Idle,
                 catch_up: CatchUpState::Queued,
+                queued_at: tokio::time::Instant::now(),
                 last_error: None,
+                deferred_since: None,
                 reconciled_once: false,
                 retry_on_tick: false,
                 last_full_walk: None,
@@ -953,7 +977,7 @@ impl WatchRegistry {
                 registration.checkout_absent_ticks = 0;
                 registration.last_full_walk = None;
                 if registration.catch_up == CatchUpState::InFlight {
-                    registration.catch_up = CatchUpState::Queued;
+                    registration.queue_now();
                     release_admission(&mut guard, &old_id);
                     guard.queue.push_back(new_id.clone());
                 }
@@ -1178,7 +1202,7 @@ impl WatchRegistry {
                 if existing.retirement_due {
                     existing.retirement_due = false;
                     existing.retirement_missing = false;
-                    existing.catch_up = CatchUpState::Queued;
+                    existing.queue_now();
                     guard.queue.push_back(id);
                 }
                 continue;
@@ -1206,7 +1230,9 @@ impl WatchRegistry {
                     observation: Observation::Watched,
                     pending: PendingWork::Idle,
                     catch_up: CatchUpState::Queued,
+                    queued_at: tokio::time::Instant::now(),
                     last_error: None,
+                    deferred_since: None,
                     reconciled_once: false,
                     retry_on_tick: false,
                     last_full_walk: None,
@@ -1711,7 +1737,7 @@ impl WatchRegistry {
                     if reg.retirement_missing {
                         reg.retirement_due = false;
                         reg.retirement_missing = false;
-                        reg.catch_up = CatchUpState::Queued;
+                        reg.queue_now();
                         revived.push(id.clone());
                     }
                     continue;
@@ -1724,7 +1750,7 @@ impl WatchRegistry {
                     if reg.retirement_missing {
                         reg.retirement_due = false;
                         reg.retirement_missing = false;
-                        reg.catch_up = CatchUpState::Queued;
+                        reg.queue_now();
                         revived.push(id.clone());
                     }
                 }
@@ -1882,6 +1908,12 @@ impl WatchRegistry {
                 if let Some(error) = &reg.last_error {
                     clauses.push(format!("failed reconciliation: {error}"));
                 }
+                if reg.deferred_since.is_some() {
+                    clauses.push(
+                        "index updates wait for storage maintenance and will retry automatically"
+                            .to_string(),
+                    );
+                }
                 if let Observation::Degraded { error, retrying } = &reg.observation {
                     if *retrying {
                         clauses.push(format!(
@@ -1935,7 +1967,7 @@ impl WatchRegistry {
         }
         for id in ids {
             if let Some(reg) = guard.regs.get_mut(&id) {
-                reg.retry_on_tick = false;
+                reg.allow_retry();
                 reg.last_full_walk = None;
             }
             Self::mark_dirty_locked(&mut guard, &id);
@@ -1966,7 +1998,7 @@ impl WatchRegistry {
                 .last_full_walk
                 .is_none_or(|started| started.elapsed() >= interval);
             if reg.retry_on_tick || unobserved || expired {
-                reg.retry_on_tick = false;
+                reg.allow_retry();
                 reg.last_full_walk = None;
                 due.push(id.clone());
             }
@@ -2053,7 +2085,7 @@ impl WatchRegistry {
             CatchUpState::Queued | CatchUpState::InFlight => false,
         };
         if !reg.retirement_due && catch_up_idle {
-            reg.catch_up = CatchUpState::Queued;
+            reg.queue_now();
             guard.queue.push_back(id.clone());
         }
     }
@@ -2067,7 +2099,8 @@ impl WatchRegistry {
     /// re-queued rather than admitted, so the reconcile tick's
     /// `mark_walks_due` -- not immediate re-admission -- is what retries a
     /// failing registration; this is what keeps a persistently failing pass
-    /// from busy-looping.
+    /// from busy-looping. A registration that `defer_catch_up` marked is
+    /// skipped the same way until `release_deferred`.
     ///
     /// Clears the pending work of each started registration: the pass covers
     /// everything that changed before it starts, so only a later change
@@ -2091,7 +2124,7 @@ impl WatchRegistry {
             if reg.retirement_due || reg.catch_up != CatchUpState::Queued {
                 continue;
             }
-            if reg.retry_on_tick {
+            if reg.retry_on_tick || reg.deferred_since.is_some() {
                 gated.push(id);
                 continue;
             }
@@ -2109,6 +2142,7 @@ impl WatchRegistry {
             leader.catch_up = CatchUpState::InFlight;
             leader.pending = PendingWork::Idle;
             leader.last_full_walk = Some(started);
+            leader.deferred_since = None;
             let mut members = vec![id.clone()];
             let group_members: Vec<RegistrationId> = inner
                 .queue
@@ -2129,6 +2163,7 @@ impl WatchRegistry {
                     member.catch_up = CatchUpState::InFlight;
                     member.pending = PendingWork::Idle;
                     member.last_full_walk = Some(started);
+                    member.deferred_since = None;
                 }
                 inner.queue.retain(|candidate| candidate != &member_id);
                 members.push(member_id);
@@ -2172,24 +2207,7 @@ impl WatchRegistry {
         outcome: Result<(), String>,
     ) -> PendingWork {
         let mut guard = self.lock();
-        let led_group = guard
-            .active
-            .iter()
-            .position(|group| group.leader == *id)
-            .map(|position| guard.active.remove(position));
-        let members: Vec<RegistrationId> = if let Some(group) = led_group {
-            if group.members.is_empty() {
-                if group.valid && guard.regs.contains_key(id) {
-                    vec![id.clone()]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                group.members
-            }
-        } else if guard.regs.contains_key(id) {
-            vec![id.clone()]
-        } else {
+        let Some(members) = take_pass_members(&mut guard, id) else {
             return PendingWork::Idle;
         };
         let mut returned = PendingWork::Idle;
@@ -2208,7 +2226,7 @@ impl WatchRegistry {
                         if reg.pending.is_idle() {
                             reg.catch_up = CatchUpState::Done;
                         } else {
-                            reg.catch_up = CatchUpState::Queued;
+                            reg.queue_now();
                             guard.queue.push_back(member_id.clone());
                         }
                     }
@@ -2216,7 +2234,7 @@ impl WatchRegistry {
                         reg.last_error = Some(error.clone());
                         reg.retry_on_tick = true;
                         reg.pending = PendingWork::FullRoot;
-                        reg.catch_up = CatchUpState::Queued;
+                        reg.queue_now();
                         guard.queue.push_back(member_id.clone());
                     }
                 }
@@ -2230,7 +2248,7 @@ impl WatchRegistry {
                     if pending.is_idle() {
                         reg.catch_up = CatchUpState::Done;
                     } else {
-                        reg.catch_up = CatchUpState::Queued;
+                        reg.queue_now();
                         guard.queue.push_back(member_id.clone());
                     }
                     pending
@@ -2239,7 +2257,7 @@ impl WatchRegistry {
                     reg.last_error = Some(error.clone());
                     reg.retry_on_tick = true;
                     reg.pending = PendingWork::FullRoot;
-                    reg.catch_up = CatchUpState::Queued;
+                    reg.queue_now();
                     guard.queue.push_back(member_id.clone());
                     PendingWork::FullRoot
                 }
@@ -2251,6 +2269,70 @@ impl WatchRegistry {
         self.signal_changed();
         self.settled.notify_waiters();
         returned
+    }
+
+    /// How long ago `id` entered the catch-up queue. Read at admission, this
+    /// is the time that the pass waited for its slot.
+    pub(crate) fn queued_for(&self, id: &RegistrationId) -> std::time::Duration {
+        match self.lock().regs.get(id) {
+            Some(reg) => reg.queued_at.elapsed(),
+            None => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Ends a pass that planned writes which `Hard` debt refused. Releases the
+    /// admission slot and any waiting search, and keeps the work of every
+    /// group member queued until `release_deferred`.
+    pub(crate) fn defer_catch_up(&self, id: &RegistrationId) {
+        let mut guard = self.lock();
+        let Some(members) = take_pass_members(&mut guard, id) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        for member_id in members {
+            let Some(reg) = guard.regs.get_mut(&member_id) else {
+                continue;
+            };
+            reg.reconciled_once = true;
+            reg.deferred_since = Some(now);
+            reg.retry_on_tick = false;
+            reg.pending = PendingWork::FullRoot;
+            reg.queue_now();
+            guard.queue.push_back(member_id);
+        }
+        guard.generation += 1;
+        drop(guard);
+        self.signal_changed();
+        self.settled.notify_waiters();
+    }
+
+    pub(crate) fn has_deferred(&self) -> bool {
+        for reg in self.lock().regs.values() {
+            if reg.deferred_since.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Makes every deferred registration due now. Returns how long each one
+    /// was deferred.
+    pub(crate) fn release_deferred(&self) -> Vec<std::time::Duration> {
+        let mut guard = self.lock();
+        let mut blocked = Vec::new();
+        for reg in guard.regs.values_mut() {
+            if let Some(since) = reg.deferred_since.take() {
+                blocked.push(since.elapsed());
+                reg.queued_at = tokio::time::Instant::now();
+            }
+        }
+        if blocked.is_empty() {
+            return blocked;
+        }
+        guard.generation += 1;
+        drop(guard);
+        self.signal_changed();
+        blocked
     }
 
     /// Reports whether any registration under `source` for a corpus in
@@ -2330,6 +2412,30 @@ impl WatchRegistry {
     }
 }
 
+/// Ends the pass of `id` and releases its admission slot. Returns the
+/// registrations that the pass covered, or `None` when `id` is unknown and led
+/// no pass.
+fn take_pass_members(inner: &mut Inner, id: &RegistrationId) -> Option<Vec<RegistrationId>> {
+    let known = inner.regs.contains_key(id);
+    let mut led = None;
+    for (position, group) in inner.active.iter().enumerate() {
+        if group.leader == *id {
+            led = Some(position);
+            break;
+        }
+    }
+    let Some(position) = led else {
+        return known.then(|| vec![id.clone()]);
+    };
+    let group = inner.active.remove(position);
+    if !group.members.is_empty() {
+        return Some(group.members);
+    }
+    if group.valid && known {
+        return Some(vec![id.clone()]);
+    }
+    Some(Vec::new())
+}
 /// Reports whether any in-flight group already holds one of `lock_keys`.
 fn active_locks_overlap(active: &[ActiveGroup], lock_keys: &[CorpusKey]) -> bool {
     for group in active {
@@ -3860,6 +3966,57 @@ mod tests {
         );
     }
 
+    /// WHY: a pass logs at `info` from 1 s of queue time. If the wait for the
+    /// retry counted, a corpus that keeps failing would log at every tick.
+    #[tokio::test(start_paused = true)]
+    async fn queue_time_excludes_the_wait_for_a_retry() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg, vec![]);
+        let id = baseline_id("wiki");
+        let minute = std::time::Duration::from_secs(60);
+        let second = std::time::Duration::from_secs(1);
+
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        registry.finish_catch_up(&id, Err("boom".into()));
+        tokio::time::advance(minute).await;
+        registry.mark_walks_due(minute);
+        assert_eq!(registry.queued_for(&id), std::time::Duration::ZERO);
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        registry.defer_catch_up(&id);
+        tokio::time::advance(minute).await;
+        assert_eq!(registry.release_deferred(), [minute]);
+        tokio::time::advance(second).await;
+        assert_eq!(registry.queued_for(&id), second);
+    }
+
+    /// WHY: a pass reads every file of its root. While debt stays `Hard` its
+    /// writes are refused each time, so a tick must not repeat the scan.
+    #[test]
+    fn deferred_pass_waits_for_release_and_not_for_the_tick() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg, vec![]);
+        let id = baseline_id("wiki");
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        assert!(!registry.has_deferred());
+
+        registry.defer_catch_up(&id);
+        assert!(registry.has_deferred());
+        assert!(!registry.has_error(&id), "a deferral is not a failure");
+        let warnings = registry.recovery_warnings_for(&ConfigSource::Baseline, &[corpus("wiki")]);
+        assert!(
+            warnings[0].1.contains("wait for storage maintenance"),
+            "{warnings:?}"
+        );
+        registry.mark_walks_due(std::time::Duration::ZERO);
+        assert_eq!(registry.begin_next_catch_up(1), None);
+
+        assert_eq!(registry.release_deferred().len(), 1);
+        assert!(!registry.has_deferred());
+        assert_eq!(registry.begin_next_catch_up(1), Some(id));
+    }
+
     #[test]
     fn repeated_pass_failure_is_recognized_until_a_success_clears_it() {
         let registry = WatchRegistry::new();
@@ -4977,6 +5134,60 @@ mod tests {
         assert_eq!(reg.last_error.as_deref(), Some("scan failed"));
         assert!(reg.retry_on_tick);
         assert!(guard.queue.contains(&member), "member is requeued");
+    }
+
+    /// WHY: a member left `InFlight` by a deferred shared pass has no owner,
+    /// so no tick queues it again and each first search waits the full limit.
+    #[test]
+    fn deferred_group_leader_defers_and_releases_its_members() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        let member_source = ConfigSource::RepoLayer(PathBuf::from("/repo-member"));
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg.clone(), vec![]);
+        registry.register(member_source.clone(), corpus("wiki"), cfg, vec![]);
+        let leader = baseline_id("wiki");
+        assert_eq!(registry.begin_next_catch_up(1), Some(leader.clone()));
+
+        registry.defer_catch_up(&leader);
+
+        let names = HashSet::from(["wiki"]);
+        for source in [&ConfigSource::Baseline, &member_source] {
+            assert!(!registry.first_reconcile_pending(source, &names));
+        }
+        assert_eq!(registry.begin_next_catch_up(1), None);
+        assert_eq!(registry.release_deferred().len(), 2);
+        let next = registry.begin_next_catch_up(1).expect("released group");
+        registry.finish_catch_up(&next, Ok(()));
+        for source in [ConfigSource::Baseline, member_source] {
+            let id = RegistrationId {
+                source,
+                corpus_key: leader.corpus_key.clone(),
+            };
+            assert_eq!(registry.catch_up_state(&id), Some(CatchUpState::Done));
+        }
+    }
+
+    /// WHY: a member that failed before it joined the deferred pass can run
+    /// alone after the release. Its old failure must not hold it until a tick.
+    #[test]
+    fn deferral_ends_the_retry_wait_of_an_earlier_failure() {
+        let registry = WatchRegistry::new();
+        let cfg = Arc::new(Config::default());
+        registry.register(ConfigSource::Baseline, corpus("wiki"), cfg, vec![]);
+        let id = baseline_id("wiki");
+        assert_eq!(registry.begin_next_catch_up(1), Some(id.clone()));
+        // A shared pass can sweep in a member that still has this flag.
+        registry
+            .lock()
+            .regs
+            .get_mut(&id)
+            .expect("registered")
+            .retry_on_tick = true;
+
+        registry.defer_catch_up(&id);
+        registry.release_deferred();
+
+        assert_eq!(registry.begin_next_catch_up(1), Some(id));
     }
 
     /// One walk covers a root that the baseline and a repo layer share.

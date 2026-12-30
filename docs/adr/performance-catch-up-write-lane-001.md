@@ -9,8 +9,11 @@ It acquires the global write lane only when the plan contains a mutation.
 An unchanged corpus returns without acquiring the global write lane.
 
 The lock order remains corpus guard, then global write lane.
-Maintenance-debt admission precedes both locks.
-Boot catch-up and watcher reconciliation use this contract.
+No caller waits on Hard maintenance debt while it holds either lock.
+Boot catch-up passes the debt gate before both locks.
+Watcher catch-up scans and plans first, because a first search waits for that pass.
+If the plan is not empty and debt is Hard, it releases the corpus guard and its admission slot.
+The watcher pump queues the pass again when debt drops below Hard. Reconcile ticks do not scan a deferred corpus before that.
 
 ## Reason
 
@@ -24,10 +27,10 @@ This split does not establish plan isolation from garbage collection.
 
 ## Evidence
 
-- `crates/hallouminate-daemon/src/dispatch.rs`: `catch_up_index`, `catch_up_corpus`.
+- `crates/hallouminate-daemon/src/dispatch.rs`: `catch_up_index`, `catch_up_corpus`, `plan_catch_up`, `apply_catch_up`.
 - `crates/hallouminate-daemon/src/watch/mod.rs`: `spawn_registration_catch_up`.
 - `crates/hallouminate-daemon/src/state.rs`: `lock_corpus`, `acquire_write_lane`.
-- Regressions: `catch_up_slow_scan_does_not_hold_write_lane`, `catch_up_scan_in_flight_blocks_same_corpus_guard`, `catch_up_apply_holds_lane_until_released`.
+- Regressions: `catch_up_slow_scan_does_not_hold_write_lane`, `catch_up_scan_in_flight_blocks_same_corpus_guard`, `catch_up_apply_holds_lane_until_released`, `hard_debt_releases_first_search_and_indexes_later`.
 
 ## Wiki destination
 

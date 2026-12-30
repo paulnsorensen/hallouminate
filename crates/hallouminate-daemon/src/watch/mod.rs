@@ -19,9 +19,10 @@
 //!
 //! Concurrency (spec Risk): every reindex takes the same per-corpus lock +
 //! global write-lane that `handle_index` / `handle_add_markdown` take, so a
-//! watch-triggered reindex never races the daemon's own writes. Catch-up goes
-//! through the debt gate; the pump uses `backpressure::acquire_or_defer`,
-//! because its one task must keep reconciling the roots while debt is Hard.
+//! watch-triggered reindex never races the daemon's own writes. Catch-up scans
+//! without a wait and refuses to write while debt is Hard; the pump uses
+//! `backpressure::acquire_or_defer`, because its one task must keep
+//! reconciling the roots while debt is Hard.
 
 mod native;
 pub(crate) mod registry;
@@ -31,6 +32,7 @@ pub(crate) use registry::{ConfigSource, WatchRegistry};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -1333,12 +1335,70 @@ impl PumpState {
     }
 }
 
+/// How one catch-up pass ended.
+enum PassEnd {
+    /// The plan was empty.
+    Current,
+    Applied(hallouminate_domain::indexer::ApplyStats),
+    /// `Hard` debt refused the writes of a non-empty plan.
+    Deferred,
+}
+
+/// Where the time of one catch-up pass went.
+#[derive(Default)]
+struct PassTiming {
+    queued: Duration,
+    debt_delay: Duration,
+    corpus_lock: Duration,
+    resources: Duration,
+    plan: Duration,
+    lane_wait: Duration,
+    apply: Duration,
+}
+
+impl PassTiming {
+    /// Logs the pass at `info` when it took at least 1 s, else at `debug`.
+    fn log(&self, corpus: &str, outcome: &str, run: Duration) {
+        macro_rules! pass_line {
+            ($level:ident) => {
+                tracing::$level!(
+                    target: "hallouminate::daemon",
+                    corpus = %corpus,
+                    outcome = %outcome,
+                    queued_ms = millis(self.queued),
+                    debt_delay_ms = millis(self.debt_delay),
+                    corpus_lock_ms = millis(self.corpus_lock),
+                    resources_ms = millis(self.resources),
+                    plan_ms = millis(self.plan),
+                    lane_wait_ms = millis(self.lane_wait),
+                    apply_ms = millis(self.apply),
+                    "watcher: catch-up pass finished",
+                )
+            };
+        }
+        if self.queued + run >= Duration::from_secs(1) {
+            pass_line!(info);
+        } else {
+            pass_line!(debug);
+        }
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Runs one registration's catch-up pass and records the outcome;
 /// `finish_catch_up` re-queues the registration when events arrived
-/// mid-flight.
+/// mid-flight. A pass that `Hard` debt refused ends in `defer_catch_up`, and
+/// the pump makes it due again.
 fn spawn_registration_catch_up(state: DaemonState, id: RegistrationId, tracker: &TaskTracker) {
     tracker.spawn(async move {
         let _conn = state.enter_connection(WorkClass::Internal);
+        let mut timing = PassTiming {
+            queued: state.watch_registry().queued_for(&id),
+            ..PassTiming::default()
+        };
         let Some((corpus, cfg)) = state.watch_registry().config_for(&id) else {
             state.watch_registry().finish_catch_up(
                 &id,
@@ -1347,75 +1407,32 @@ fn spawn_registration_catch_up(state: DaemonState, id: RegistrationId, tracker: 
             state.touch_activity(WorkClass::Internal, IdleClock::Keep);
             return;
         };
-        // Hold the per-corpus lock for the whole scan-through-apply span so
-        // no other writer to this corpus interleaves; the global write-lane
-        // permit is acquired by `catch_up_corpus` itself, only once a
-        // non-empty plan confirms there is real work to apply.
-        let outcome = {
-            // Wait out maintenance debt before taking the corpus lock, so a
-            // Hard-debt block never stalls same-corpus `index`/`add_markdown`.
-            match super::backpressure::await_debt_gate(&state).await {
-                Ok(()) => {}
-                Err(e) => {
-                    state.watch_registry().finish_catch_up(&id, Err(e.to_string()));
-                    state.touch_activity(WorkClass::Internal, IdleClock::Keep);
-                    return;
+        let started = Instant::now();
+        let pass = run_catch_up_pass(&state, &corpus, &cfg, &mut timing).await;
+        let run = started.elapsed();
+        let mut idle_clock = IdleClock::Keep;
+        let (label, outcome) = match pass {
+            Ok(PassEnd::Current) => ("current", Ok(())),
+            Ok(PassEnd::Applied(stats)) => {
+                if stats.embeddings_inserted > 0 {
+                    idle_clock = IdleClock::Restart;
                 }
+                ("applied", Ok(()))
             }
-            let keys = blocking_watch_io(|| corpus_lock_keys(&corpus));
-            let _guard = state.lock_corpus(&keys).await;
-            match state.resources_for(&cfg).await {
-                Ok(res) => {
-                    let reg = state.make_registry();
-                    let lane_state = state.clone();
-                    let shutdown = state.shutdown_token().clone();
-                    // Race the lane wait against shutdown so a catch-up
-                    // parked behind another writer's permit bails out as
-                    // soon as shutdown is requested, instead of holding the
-                    // corpus lock (and thus this task) open indefinitely.
-                    match super::dispatch::catch_up_corpus(&res, &reg, &corpus, move || {
-                        let lane_state = lane_state.clone();
-                        let shutdown = shutdown.clone();
-                        async move {
-                            tokio::select! {
-                                biased;
-                                () = shutdown.cancelled() => {
-                                    Err("daemon shutting down; catch-up cancelled before taking the write lane")
-                                }
-                                permit = lane_state.acquire_write_lane() => permit,
-                            }
-                        }
-                    })
-                    .await
-                    {
-                        Ok(Some(stats)) => {
-                            let idle_clock = if stats.embeddings_inserted > 0 {
-                                IdleClock::Restart
-                            } else {
-                                IdleClock::Keep
-                            };
-                            state.touch_activity(WorkClass::Internal, idle_clock);
-                            Ok(())
-                        }
-                        Ok(None) => {
-                            state.touch_activity(WorkClass::Internal, IdleClock::Keep);
-                            Ok(())
-                        }
-                        Err(e) => {
-                            report_reconcile_failure(&state, &id, &corpus.name, &e.to_string());
-                            state.touch_activity(WorkClass::Internal, IdleClock::Keep);
-                            Err(e.to_string())
-                        }
-                    }
-                }
-                Err(e) => {
-                    report_reconcile_failure(&state, &id, &corpus.name, &e.to_string());
-                    state.touch_activity(WorkClass::Internal, IdleClock::Keep);
-                    Err(e.to_string())
-                }
+            Ok(PassEnd::Deferred) => {
+                timing.log(&corpus.name, "deferred", run);
+                state.watch_registry().defer_catch_up(&id);
+                state.touch_activity(WorkClass::Internal, idle_clock);
+                return;
+            }
+            Err(e) => {
+                report_reconcile_failure(&state, &id, &corpus.name, &e.to_string());
+                ("failed", Err(e.to_string()))
             }
         };
+        state.touch_activity(WorkClass::Internal, idle_clock);
         let recovered = outcome.is_ok() && state.watch_registry().has_error(&id);
+        timing.log(&corpus.name, label, run);
         state.watch_registry().finish_catch_up(&id, outcome);
         if recovered {
             tracing::info!(
@@ -1426,6 +1443,83 @@ fn spawn_registration_catch_up(state: DaemonState, id: RegistrationId, tracker: 
             );
         }
     });
+}
+
+/// Makes the catch-up passes that `Hard` debt refused due again.
+fn release_deferred_passes(registry: &registry::WatchRegistry) {
+    let blocked = registry.release_deferred();
+    let Some(longest) = blocked.iter().max() else {
+        return;
+    };
+    tracing::info!(
+        target: "hallouminate::daemon",
+        registrations = blocked.len(),
+        blocked_ms = millis(*longest),
+        "watcher: catch-up passes resume after storage maintenance",
+    );
+}
+
+/// Scans, plans and applies one corpus. Holds the per-corpus lock for the
+/// whole scan-through-apply span so no other writer to this corpus
+/// interleaves; the write-lane permit is acquired only for a non-empty plan.
+async fn run_catch_up_pass(
+    state: &DaemonState,
+    corpus: &CorpusConfig,
+    cfg: &hallouminate_config::Config,
+    timing: &mut PassTiming,
+) -> anyhow::Result<PassEnd> {
+    let mark = Instant::now();
+    super::backpressure::charge_scan(state).await;
+    timing.debt_delay = mark.elapsed();
+    let keys = blocking_watch_io(|| corpus_lock_keys(corpus));
+    let mark = Instant::now();
+    let _guard = state.lock_corpus(&keys).await;
+    timing.corpus_lock = mark.elapsed();
+    let mark = Instant::now();
+    let res = state.resources_for(cfg).await;
+    timing.resources = mark.elapsed();
+    let res = res?;
+    let mark = Instant::now();
+    let plan = super::dispatch::plan_catch_up(&res, corpus).await;
+    timing.plan = mark.elapsed();
+    let Some(plan) = plan? else {
+        return Ok(PassEnd::Current);
+    };
+    // Before apply, which can embed before it takes the write lane.
+    if super::backpressure::defers_writes(state).await {
+        return Ok(PassEnd::Deferred);
+    }
+    let registry = state.make_registry();
+    let lane_wait_micros = std::sync::Arc::new(AtomicU64::new(0));
+    let lane_wait_total = lane_wait_micros.clone();
+    let lane_state = state.clone();
+    let shutdown = state.shutdown_token().clone();
+    let mark = Instant::now();
+    // Race the lane wait against shutdown so a catch-up parked behind another
+    // writer's permit bails out as soon as shutdown is requested, instead of
+    // holding the corpus lock (and thus this task) open indefinitely.
+    let stats = super::dispatch::apply_catch_up(&res, &registry, corpus, plan, move || {
+        let lane_state = lane_state.clone();
+        let shutdown = shutdown.clone();
+        let lane_wait_total = lane_wait_total.clone();
+        async move {
+            let mark = Instant::now();
+            let permit = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    Err("daemon shutting down; catch-up cancelled before taking the write lane")
+                }
+                permit = lane_state.acquire_write_lane() => permit,
+            };
+            let micros = u64::try_from(mark.elapsed().as_micros()).unwrap_or(u64::MAX);
+            lane_wait_total.fetch_add(micros, Ordering::Relaxed);
+            permit
+        }
+    })
+    .await;
+    timing.lane_wait = Duration::from_micros(lane_wait_micros.load(Ordering::Relaxed));
+    timing.apply = mark.elapsed().saturating_sub(timing.lane_wait);
+    Ok(PassEnd::Applied(stats?))
 }
 
 /// Logs a failed catch-up pass at `warn`, or at `debug` when the pass
@@ -1617,7 +1711,8 @@ struct PumpConfig {
 /// every registry-changed signal and on each reconcile tick, reloads
 /// repo-layer config on tick, and drains `pending` into
 /// `process_change_batch` after each iteration. While `Hard` debt blocks
-/// writes, changed paths stay in `pending` and one timer retries them all.
+/// writes, changed paths stay in `pending`, refused catch-up passes stay
+/// deferred in the registry, and one timer retries them all.
 /// Runs until `state`'s shutdown token is cancelled.
 async fn run_pump(
     state: DaemonState,
@@ -1640,6 +1735,9 @@ async fn run_pump(
     let retry_interval = super::backpressure::poll_interval(&state.baseline().daemon);
     let mut retry_at: Option<tokio::time::Instant> = None;
     loop {
+        if retry_at.is_none() && state.watch_registry().has_deferred() {
+            retry_at = Some(tokio::time::Instant::now() + retry_interval);
+        }
         tokio::select! {
             _ = shutdown.cancelled() => break,
             // The registry has exactly one consumer of `changed()`: this
@@ -1673,7 +1771,7 @@ async fn run_pump(
             // `notify_one()` carries a permit, so this is cancel-safe:
             // a wake that lands while this arm isn't being polled is
             // still observed the next time this select! runs it. Disabled
-            // while paths wait out Hard debt, so an event storm cannot turn
+            // while work waits out Hard debt, so an event storm cannot turn
             // into a probe storm.
             () = wake.notified(), if retry_at.is_none() => {}
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
@@ -1701,10 +1799,15 @@ async fn run_pump(
             .lock()
             .expect("watch pending-paths mutex")
             .is_empty();
-        if has_pending && super::backpressure::defers_writes(&state).await {
+        let has_deferred = state.watch_registry().has_deferred();
+        if !has_pending && !has_deferred {
+            continue;
+        }
+        if super::backpressure::defers_writes(&state).await {
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }
+        release_deferred_passes(state.watch_registry());
         let (paths, moved) = pending
             .lock()
             .expect("watch pending-paths mutex")
