@@ -1453,7 +1453,7 @@ fn release_deferred_passes(registry: &registry::WatchRegistry) {
     };
     tracing::info!(
         target: "hallouminate::daemon",
-        passes = blocked.len(),
+        registrations = blocked.len(),
         blocked_ms = millis(*longest),
         "watcher: catch-up passes resume after storage maintenance",
     );
@@ -1800,7 +1800,10 @@ async fn run_pump(
             .expect("watch pending-paths mutex")
             .is_empty();
         let has_deferred = state.watch_registry().has_deferred();
-        if (has_pending || has_deferred) && super::backpressure::defers_writes(&state).await {
+        if !has_pending && !has_deferred {
+            continue;
+        }
+        if super::backpressure::defers_writes(&state).await {
             retry_at = Some(tokio::time::Instant::now() + retry_interval);
             continue;
         }

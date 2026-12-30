@@ -825,6 +825,14 @@ async fn handle_ground(
             "ground cold wait finished",
         );
     }
+    // A retry during the search can clear the warning after we read stale rows.
+    let recovery_warnings = collect_recovery_warnings(
+        state,
+        &source,
+        grounded,
+        single_corpus.as_ref(),
+        &missing_by_corpus,
+    );
     let opts = ground_opts(cfg, &req);
     let eligible = match req.match_mode {
         GroundMatch::Ranked => EligibleSets::Build,
@@ -925,13 +933,7 @@ async fn handle_ground(
         });
     }
 
-    response.warnings.extend(collect_recovery_warnings(
-        state,
-        &source,
-        grounded,
-        single_corpus.as_ref(),
-        &missing_by_corpus,
-    ));
+    response.warnings.extend(recovery_warnings);
 
     let response = if let Some(limit) = req.snippet_chars {
         trim_snippets(&response, limit)
@@ -5672,6 +5674,55 @@ mod tests {
         watcher.join().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_debt_warning_survives_a_retry_during_ground() {
+        let _coord = crate::debt::OBSERVED_HARD_COORD.read().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        hard_debt_corpora(tmp.path(), &["test"]);
+        let state = hard_state_with_current_index(tmp.path(), "test").await;
+        std::fs::write(
+            tmp.path().join("test/a.md"),
+            "# Changed\n\nUpdated content.\n",
+        )
+        .expect("update");
+        let probe = state.coverage_probe();
+        probe.block_store();
+        let watcher = crate::watch::spawn_corpus_watcher(&state).expect("watcher starts");
+
+        let (result, ()) = tokio::join!(ground_coverage_corpus(&state, tmp.path()), async {
+            crate::test_support::wait_until(
+                Duration::from_secs(5),
+                "inventory after deferral",
+                || async { probe.requested_store() > 0 },
+            )
+            .await;
+            let registry = state.watch_registry();
+            assert!(registry.has_deferred());
+            let (id, _) = registry.snapshot_roots().pop().expect("registered root");
+            state.clear_forced_hard_debt();
+            crate::test_support::wait_until(
+                Duration::from_secs(15),
+                "retry before render",
+                || async {
+                    registry.catch_up_state(&id) == Some(crate::watch::registry::CatchUpState::Done)
+                },
+            )
+            .await;
+            probe.release_store();
+        });
+
+        assert!(
+            result.response.warnings.iter().any(|w| {
+                w.code == "index-reconciliation" && w.message.contains("storage maintenance")
+            }),
+            "{:?}",
+            result.response.warnings
+        );
+        assert_answered_from_index(&ground_coverage_corpus(&state, tmp.path()).await);
+        state.shutdown_token().cancel();
+        watcher.join().await;
+    }
+
     /// WHY: a pass that cannot write must release the search and the corpus
     /// lock at once, and index by itself when maintenance catches up.
     #[tokio::test]
@@ -5734,7 +5785,7 @@ mod tests {
         let mut resumed = Vec::new();
         for event in capture.events_for("hallouminate::daemon") {
             if event.fields.contains_key("blocked_ms") {
-                resumed.push(event.fields.get("passes").cloned());
+                resumed.push(event.fields.get("registrations").cloned());
             }
         }
         assert_eq!(resumed, [Some("1".to_string())]);
