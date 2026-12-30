@@ -3061,7 +3061,70 @@ impl LanceStore {
              AND (strpos(regexp_replace(lower(text), '\\s+', ' ', 'g'), '{needle}') > 0 \
              OR strpos(text, '[^') > 0)"
         ));
-        let phrase_filter = conditions.join(" AND ");
+        self.filtered_hits(
+            corpus_key,
+            "phrase_scan",
+            &conditions.join(" AND "),
+            limit,
+            scope,
+        )
+        .await
+    }
+
+    /// Retrieves up to `limit` chunks of one corpus key whose title or a
+    /// heading above or inside them is `topic`, in scan order. An `s` or
+    /// punctuation can follow the topic. The caller passes `topic` in
+    /// lowercase.
+    ///
+    /// The scan reads the parsed `structure` column, so it covers every
+    /// Markdown heading form and no example inside a code block. The test
+    /// for `,`, `]` or `}` after the closing quote leaves the JSON keys out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LanceDB scan or row decode fails.
+    async fn retrieve_heading_with(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        scope: Option<&RootScope>,
+    ) -> Result<Vec<SearchHit>> {
+        if !self.has_text_index().await? {
+            return Ok(Vec::new());
+        }
+        let quoted = serde_json::to_string(topic)
+            .map_err(|error| HallouminateError::Search(format!("encode heading: {error}")))?;
+        let opening = quoted.strip_suffix('"').unwrap_or(&quoted);
+        let mut pattern = String::new();
+        for ch in opening.chars() {
+            if ch.is_alphanumeric() {
+                pattern.push(ch);
+            } else {
+                // A code point never acts as a regex metacharacter.
+                pattern.push_str(&format!("\\x{{{:x}}}", u32::from(ch)));
+            }
+        }
+        let filter = format!(
+            "strpos(lower(structure), '{}') > 0 \
+             AND regexp_like(lower(structure), '{pattern}s?[^\"\\w]*\"[,\\]}}]')",
+            escape_sql_str(opening)
+        );
+        self.filtered_hits(corpus_key, "heading_scan", &filter, limit, scope)
+            .await
+    }
+
+    /// Reads up to `limit` rows of one corpus key that pass `filter`, in scan
+    /// order, over an already loaded `scope`, or one it loads itself when
+    /// `scope` is `None`.
+    async fn filtered_hits(
+        &self,
+        corpus_key: &CorpusKey,
+        name: &'static str,
+        filter: &str,
+        limit: usize,
+        scope: Option<&RootScope>,
+    ) -> Result<Vec<SearchHit>> {
         let loaded;
         let scope = match scope {
             Some(scope) => scope,
@@ -3078,16 +3141,10 @@ impl LanceStore {
                 ScoreSignal::Scan,
                 |prefilter, fetch| {
                     let filter = match prefilter {
-                        Some(prefilter) => format!("{prefilter} AND {phrase_filter}"),
-                        None => phrase_filter.clone(),
+                        Some(prefilter) => format!("{prefilter} AND {filter}"),
+                        None => filter.to_string(),
                     };
-                    scan_columns(
-                        &self.table,
-                        "phrase_scan",
-                        Some(filter),
-                        &HIT_COLUMNS,
-                        Some(fetch),
-                    )
+                    scan_columns(&self.table, name, Some(filter), &HIT_COLUMNS, Some(fetch))
                 },
             )
             .await?;
@@ -3266,6 +3323,17 @@ impl ChunkRetrieval for LanceStore {
     ) -> Result<Vec<SearchHit>> {
         let scope = handle.and_then(RootHandle::downcast_ref::<RootScope>);
         LanceStore::retrieve_phrase_with(self, corpus_key, phrase, limit, scope).await
+    }
+
+    async fn retrieve_heading_in(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        handle: Option<&RootHandle>,
+    ) -> Result<Vec<SearchHit>> {
+        let scope = handle.and_then(RootHandle::downcast_ref::<RootScope>);
+        LanceStore::retrieve_heading_with(self, corpus_key, topic, limit, scope).await
     }
 }
 
@@ -6577,6 +6645,56 @@ schema_version = 1
             vec![bodies[1], bodies[2]],
             "summary-only row must not match; body and footnote-split rows must"
         );
+    }
+
+    #[tokio::test]
+    async fn heading_scan_reads_parsed_headings_and_leaves_longer_ones_out() {
+        use hallouminate_domain::indexer::ChunkStructure;
+        use hallouminate_domain::search::ChunkRetrieval;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        let headings = [
+            "Index",
+            "Indexes?",
+            "Indexing",
+            "Index files",
+            "The title of `a.b` (v1)",
+            "a.b",
+            "axb",
+        ];
+        let mut file = synthetic_prepared("/tmp/headings.md", headings.len());
+        for (chunk, heading) in file.chunks.iter_mut().zip(headings) {
+            // The scan must not need the heading in the body.
+            chunk.text = heading.into();
+            chunk.search_text = "body".into();
+            chunk.structure = Some(ChunkStructure {
+                title: None,
+                headings: vec![(2, heading.into())],
+                generated_navigation: false,
+            });
+        }
+        store.apply_batch(vec![file]).await.expect("apply batch");
+
+        // `title` is also a key of the stored structure, which must not match.
+        for (topic, expected) in [
+            ("index", vec!["Index"]),
+            ("indexe", vec!["Indexes?"]),
+            ("a.b", vec!["a.b"]),
+            ("title", vec![]),
+        ] {
+            let hits = store
+                .retrieve_heading_in(&docs_key(), topic, 10, None)
+                .await
+                .expect("scan headings");
+            let mut texts = Vec::new();
+            for hit in &hits {
+                texts.push(hit.text.as_str());
+            }
+            assert_eq!(texts, expected, "{topic}");
+        }
     }
 
     #[tokio::test]

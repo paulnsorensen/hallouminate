@@ -81,9 +81,9 @@ pub const CONTAINS_WEIGHT: f32 = 0.5;
 /// heading equal to the query's topic. Equal to the vector weight, because
 /// either one names the subject of the chunk.
 const EXACT_WEIGHT: f32 = 1.0;
-/// Weight of the chunks that match the whole query exactly. It exceeds the
-/// sum of the other weights, so such a chunk ranks first.
-const WHOLE_MATCH_WEIGHT: f32 = 6.5;
+/// Weight of each list that holds the strongest exact matches. It exceeds
+/// the sum of the weights that are not exact evidence, so such a chunk leads.
+const LEADING_WEIGHT: f32 = 6.5;
 /// Bound on the ripgrep hits of a pass over the files of one candidate pool.
 /// It covers every matching line of ordinary pages.
 const POOL_RIPGREP_HITS: usize = 20_000;
@@ -208,6 +208,25 @@ pub trait ChunkRetrieval: Send + Sync {
     ) -> Result<Vec<SearchHit>> {
         self.retrieve_phrase(corpus_key, phrase, limit).await
     }
+
+    /// Retrieves up to `limit` chunks below a heading or a title that can
+    /// equal `topic`, unranked.
+    ///
+    /// The caller passes `topic` lowercased and collapsed, as for
+    /// [`retrieve_phrase`](ChunkRetrieval::retrieve_phrase), without a plural
+    /// `s`. A heading matches when only an `s` or punctuation follows the
+    /// topic. The default finds only headings that start with `#`, and also
+    /// returns longer headings.
+    async fn retrieve_heading_in(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        handle: Option<&RootHandle>,
+    ) -> Result<Vec<SearchHit>> {
+        self.retrieve_phrase_in(corpus_key, &format!("# {topic}"), limit, handle)
+            .await
+    }
 }
 
 /// Outcome of [`search_fused`]: the fused hits plus any warnings raised
@@ -276,19 +295,16 @@ pub(crate) struct RootSignals {
 /// Orders the entries of equal term count by their full-text relevance.
 ///
 /// A pass over the whole pool matches most of it, so many counts are equal.
-/// Path order among them would lift the files that sort first.
+/// Path order among them would lift the files that sort first. The strengths
+/// stay plain counts, because [`merge_signal`] compares them across roots.
 fn settle_ties_by_relevance(entries: &mut [SignalEntry], fts_scores: &HashMap<String, f32>) {
-    for entry in entries.iter_mut() {
-        let Some(count) = entry.strength else {
-            continue;
+    let relevance = |entry: &SignalEntry| fts_scores.get(&entry.chunk_id).copied().unwrap_or(0.0);
+    entries.sort_by(|left, right| {
+        let by_count = match (left.strength, right.strength) {
+            (Some(left), Some(right)) => right.total_cmp(&left),
+            (Some(_), None) | (None, Some(_)) | (None, None) => std::cmp::Ordering::Equal,
         };
-        let relevance = fts_scores.get(&entry.chunk_id).copied().unwrap_or(0.0);
-        // The addend stays below 1, so it never outweighs a matched term.
-        entry.strength = Some(count + relevance / (1.0 + relevance));
-    }
-    entries.sort_by(|left, right| match (left.strength, right.strength) {
-        (Some(left), Some(right)) => right.total_cmp(&left),
-        (Some(_), None) | (None, Some(_)) | (None, None) => std::cmp::Ordering::Equal,
+        by_count.then_with(|| relevance(right).total_cmp(&relevance(left)))
     });
 }
 
@@ -349,6 +365,7 @@ pub(crate) async fn gather_signals(
     let mostly_outside_pool = rg_stats.dropped_file_not_in_pool * 2 > rg_hits.len();
     let root_pass_missed = !rg_hits.is_empty()
         && (rg_chunk_counts.is_empty() || (rg_truncated && mostly_outside_pool));
+    let mut pool_run = None;
     if root_pass_missed {
         let pool_files = existing_files(&signals.hits);
         let rg_res = tokio::time::timeout(
@@ -356,13 +373,16 @@ pub(crate) async fn gather_signals(
             ripgrep::run(&pool_files, &terms, globs, POOL_RIPGREP_HITS),
         )
         .await;
-        (rg_hits, rg_truncated, rg_elapsed_ms, rg_unparseable) =
-            resolve_rg_run(rg_res, RIPGREP_TIMEOUT, corpus_key, &mut warnings);
+        pool_run = resolve_pool_run(rg_res, corpus_key, &mut warnings);
+    }
+    let read_pool = pool_run.is_some();
+    if let Some(run) = pool_run {
+        (rg_hits, rg_truncated, rg_elapsed_ms, rg_unparseable) = run;
         (rg_chunk_counts, rg_stats) = resolve_rg_hits_to_chunks(&signals.hits, &rg_hits);
     }
     let resolved_chunks = rg_chunk_counts.len();
     let mut rg = ranked_by_term_count(rg_chunk_counts, &signals.hits, &corpus_key.canonical_root);
-    if root_pass_missed {
+    if read_pool {
         settle_ties_by_relevance(&mut rg, &signals.fts_scores);
     }
 
@@ -807,7 +827,10 @@ pub fn rank_after(fallback: &mut [SearchHit], fused: &[SearchHit]) {
 
 /// Ranks the exact matches, strongest first. The four-signal order breaks
 /// ties, and chunks that only the exact match found follow by key.
-fn exact_lists(exact: &HashMap<String, ExactMatch>, baseline: &[(String, f32)]) -> [RankedList; 2] {
+///
+/// A whole match is in two leading lists and an equal title in one, so the
+/// best whole match ranks before every title, and a title before the rest.
+fn exact_lists(exact: &HashMap<String, ExactMatch>, baseline: &[(String, f32)]) -> [RankedList; 3] {
     let mut baseline_ranks = HashMap::with_capacity(baseline.len());
     for (rank, (key, _score)) in baseline.iter().enumerate() {
         baseline_ranks.insert(key.as_str(), rank);
@@ -825,18 +848,27 @@ fn exact_lists(exact: &HashMap<String, ExactMatch>, baseline: &[(String, f32)]) 
             .then_with(|| left.2.cmp(&right.2))
     });
     let mut whole = Vec::new();
+    let mut titled = Vec::new();
     let mut all = Vec::with_capacity(rated.len());
     for (rating, _, key) in rated {
         match rating {
-            ExactMatch::Whole => whole.push(key.clone()),
+            ExactMatch::Whole => {
+                whole.push(key.clone());
+                titled.push(key.clone());
+            }
+            ExactMatch::Title => titled.push(key.clone()),
             ExactMatch::Partial => {}
         }
         all.push(key);
     }
     [
         RankedList {
-            weight: WHOLE_MATCH_WEIGHT,
+            weight: LEADING_WEIGHT,
             chunk_ids: whole,
+        },
+        RankedList {
+            weight: LEADING_WEIGHT,
+            chunk_ids: titled,
         },
         RankedList {
             weight: EXACT_WEIGHT,
@@ -1141,26 +1173,43 @@ fn contains_term_counts(
     counts
 }
 
+/// The hits of one ripgrep pass, whether the pass was cut, its time in
+/// milliseconds, and the count of events that did not parse.
+type RgRun = (Vec<RipgrepHit>, bool, u64, usize);
+
+/// Resolves the pass over the pool files. A pass that failed or timed out
+/// raises its warning and gives `None`, so the caller keeps the root pass.
+fn resolve_pool_run(
+    rg_res: std::result::Result<Result<ripgrep::RipgrepRun>, tokio::time::error::Elapsed>,
+    corpus_key: &CorpusKey,
+    warnings: &mut Vec<Warning>,
+) -> Option<RgRun> {
+    let completed = match &rg_res {
+        Ok(Ok(_)) => true,
+        Ok(Err(_)) | Err(_) => false,
+    };
+    let run = resolve_rg_run(rg_res, RIPGREP_TIMEOUT, corpus_key, warnings);
+    completed.then_some(run)
+}
+
 /// Resolve the timed rg future's outcome into hits plus run stats,
-/// pushing a `Warning` on failure or timeout so both the empty-pool
-/// early return and the normal path surface the same signal — an rg
-/// failure must not go unreported just because the FTS/vector pool was
-/// empty on that request.
+/// pushing a `Warning` on failure or timeout, so no failed pass goes
+/// unreported.
 fn resolve_rg_run(
     rg_res: std::result::Result<Result<ripgrep::RipgrepRun>, tokio::time::error::Elapsed>,
     timeout: std::time::Duration,
     corpus_key: &CorpusKey,
     warnings: &mut Vec<Warning>,
-) -> (Vec<RipgrepHit>, bool, u64, usize) {
+) -> RgRun {
     let root = &corpus_key.canonical_root;
     match rg_res {
         Ok(Ok(run)) => (run.hits, run.truncated, run.elapsed_ms, run.unparseable),
         Ok(Err(error)) => {
-            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, err = %error, "ripgrep pass failed; ranking without the ripgrep signal");
+            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, err = %error, "ripgrep pass failed; ranking without its matches");
             warnings.push(Warning {
                 code: warning_codes::RIPGREP_FAILED.to_string(),
                 message: format!(
-                    "ripgrep pass failed in corpus root {} ({error}); ranking without the ripgrep signal",
+                    "ripgrep pass failed in corpus root {} ({error}); ranking without its matches",
                     root.display()
                 ),
             });
@@ -1171,12 +1220,12 @@ fn resolve_rg_run(
                 target: "hallouminate::search",
                 corpus = %corpus_key.name,
                 timeout_ms = timeout.as_millis() as u64,
-                "ripgrep pass timed out; ranking without the ripgrep signal"
+                "ripgrep pass timed out; ranking without its matches"
             );
             warnings.push(Warning {
                 code: warning_codes::RIPGREP_TIMEOUT.to_string(),
                 message: format!(
-                    "ripgrep pass timed out after {} ms; ranking without the ripgrep signal",
+                    "ripgrep pass timed out after {} ms; ranking without its matches",
                     timeout.as_millis()
                 ),
             });
@@ -2132,6 +2181,19 @@ mod tests {
         assert_eq!(ranked_ids(&store, "queue drain").await, ["equal", "longer"]);
     }
 
+    #[tokio::test]
+    async fn a_page_titled_as_the_query_ranks_first_from_outside_the_pool() {
+        let store = FakeIndexedStore {
+            fts: vec!["body".into()],
+            indexed: vec![
+                titled_hit("body", "Operations", "To drain a queue, use queue drain."),
+                titled_hit("equal", "Queue drain", "# Queue drain\n\nSteps."),
+            ],
+        };
+
+        assert_eq!(ranked_ids(&store, "queue drain").await, ["equal", "body"]);
+    }
+
     #[test]
     fn a_file_that_two_corpora_return_ranks_once_and_returns_twice() {
         let shared = || hit("shared", "/repo/wiki/shared.md", 1, 1);
@@ -2211,9 +2273,48 @@ mod tests {
 
         let mut order = Vec::new();
         for entry in &entries {
-            order.push(entry.chunk_id.as_str());
+            order.push((entry.chunk_id.as_str(), entry.strength));
         }
-        assert_eq!(order, ["most", "late", "early"]);
+        assert_eq!(
+            order,
+            [
+                ("most", Some(2.0)),
+                ("late", Some(1.0)),
+                ("early", Some(1.0))
+            ],
+            "the count must stay comparable with the counts of other roots"
+        );
+    }
+
+    #[test]
+    fn an_equal_title_leads_without_other_evidence_and_a_whole_match_leads_it() {
+        let exact = HashMap::from([
+            ("heading".to_string(), ExactMatch::Partial),
+            ("title".to_string(), ExactMatch::Title),
+        ]);
+        // The best score that the lists without exact evidence can give.
+        let other = RankedList {
+            weight: FTS_WEIGHT
+                + VECTOR_WEIGHT
+                + RIPGREP_WEIGHT
+                + CONTAINS_WEIGHT
+                + 0.5
+                + 0.35
+                + 0.35
+                + FILE_NAME_WEIGHT,
+            chunk_ids: vec!["body".into()],
+        };
+        let mut lists = exact_lists(&exact, &[]).to_vec();
+        lists.push(other.clone());
+        assert_eq!(fuse(&lists, RRF_K)[0].0, "title");
+
+        let exact = HashMap::from([
+            ("glossary".to_string(), ExactMatch::Whole),
+            ("body".to_string(), ExactMatch::Title),
+        ]);
+        let mut lists = exact_lists(&exact, &[]).to_vec();
+        lists.push(other);
+        assert_eq!(fuse(&lists, RRF_K)[0].0, "glossary");
     }
 
     #[test]
@@ -2483,6 +2584,27 @@ mod tests {
             ranked.push(entry.chunk_id.as_str());
         }
         assert_eq!(ranked, ["late", "early"]);
+    }
+
+    #[test]
+    fn a_failed_pool_pass_warns_and_yields_no_run_to_replace_the_root_pass() {
+        let mut warnings = Vec::new();
+        let failed = Err(crate::common::HallouminateError::Config(
+            "rg exploded".to_string(),
+        ));
+
+        assert!(resolve_pool_run(Ok(failed), &corpus_key(), &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, warning_codes::RIPGREP_FAILED);
+
+        let completed = Ok(ripgrep::RipgrepRun {
+            hits: Vec::new(),
+            truncated: false,
+            elapsed_ms: 1,
+            unparseable: 0,
+        });
+        assert!(resolve_pool_run(Ok(completed), &corpus_key(), &mut warnings).is_some());
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

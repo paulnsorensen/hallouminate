@@ -24,7 +24,7 @@ for each release window.
 - Indexer: frontmatter with more than 256 `[` and `{` characters combined no longer stalls indexing. The block stays searchable as body text but loses its structured metadata. `add_markdown` returns a warning
 - Search: a query that is an identifier (such as `queue-depth`), a page title or a glossary term now finds the page that holds it exactly, even when the full-text and vector searches miss it
 - Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
-- Search: a page that two corpora select no longer takes several places in the ranking, so it does not push other pages down
+- Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

@@ -9,8 +9,10 @@
 use std::collections::HashMap;
 
 use futures_util::future::try_join_all;
+use pulldown_cmark::{Event, Parser, Tag};
 
 use crate::common::{CorpusKey, Result};
+use crate::corpus::collect_heading_text;
 use crate::indexer::SearchHit;
 
 use super::phrase::collapse_whitespace;
@@ -23,8 +25,8 @@ const MAX_IDENTIFIERS: usize = 4;
 /// Longest query topic, in words, that can equal a heading.
 const MAX_HEADING_WORDS: usize = 8;
 
-/// Most rows one heading scan reads. The scan also returns longer headings
-/// that start with the topic, so it needs more rows than the pool has.
+/// Most rows one heading scan reads. The scan also returns the later chunks
+/// of a section, so it needs more rows than the pool has.
 const HEADING_SCAN_ROWS: usize = 500;
 
 /// The parts of a query that can match exactly.
@@ -43,6 +45,9 @@ pub(super) struct ExactQuery {
 pub(super) enum ExactMatch {
     /// Holds one identifier of the query, or a heading equal to its topic.
     Partial,
+    /// Belongs to a page whose title equals the topic, and is not generated
+    /// navigation.
+    Title,
     /// Holds the identifier that is the whole query, or the glossary entry
     /// for its topic.
     Whole,
@@ -112,20 +117,23 @@ impl ExactQuery {
         let Some(topic) = &self.topic else {
             return best;
         };
-        let title = match &hit.structure {
-            Some(structure) => structure.title.as_deref(),
-            None => None,
+        let (title, navigation) = match &hit.structure {
+            Some(structure) => (structure.title.as_deref(), structure.generated_navigation),
+            None => (None, false),
         };
         let title_matches = title.is_some_and(|title| same_words(title, topic));
-        if title_matches || holds_heading(&hit.text, topic) {
-            let found = if !title_matches && title.is_some_and(is_glossary) {
-                ExactMatch::Whole
-            } else {
-                ExactMatch::Partial
-            };
-            best = best.max(Some(found));
-        }
-        best
+        let found = if title_matches && !navigation {
+            Some(ExactMatch::Title)
+        } else if title_matches {
+            Some(ExactMatch::Partial)
+        } else if !holds_heading(&hit.text, topic) {
+            None
+        } else if title.is_some_and(is_glossary) {
+            Some(ExactMatch::Whole)
+        } else {
+            Some(ExactMatch::Partial)
+        };
+        best.max(found)
     }
 }
 
@@ -154,9 +162,8 @@ pub(super) async fn retrieve_exact(
         let Some(topic) = &topic else {
             return Ok(Vec::new());
         };
-        let phrase = format!("# {}", singular(topic));
         store
-            .retrieve_phrase_in(corpus_key, &phrase, HEADING_SCAN_ROWS, handle)
+            .retrieve_heading_in(corpus_key, singular(topic), HEADING_SCAN_ROWS, handle)
             .await
     };
     let (scanned, headed) = tokio::try_join!(try_join_all(scans), heading_scan)?;
@@ -206,18 +213,14 @@ fn is_identifier(word: &str) -> bool {
     false
 }
 
-/// Whether a Markdown heading line of `text` equals `topic`.
+/// Whether a Markdown heading of `text` equals `topic`.
 fn holds_heading(text: &str, topic: &str) -> bool {
-    let mut fenced = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
+    let mut events = Parser::new(text).into_offset_iter();
+    while let Some((event, _range)) = events.next() {
+        let Event::Start(Tag::Heading { .. }) = event else {
             continue;
-        }
-        if fenced || !line.starts_with('#') {
-            continue;
-        }
-        if same_words(line.trim_start_matches('#'), topic) {
+        };
+        if same_words(&collect_heading_text(&mut events), topic) {
             return true;
         }
     }
@@ -302,5 +305,17 @@ mod tests {
         assert!(!holds_heading("## Lantern list\n", "lantern"));
         assert!(!holds_heading("A lantern is a light.\n", "lantern"));
         assert!(!holds_heading("```sh\n# lantern\n```\n", "lantern"));
+        assert!(!holds_heading("~~~md\n## Lantern\n~~~\n", "lantern"));
+    }
+
+    #[test]
+    fn every_markdown_heading_form_counts() {
+        for text in [
+            "# Queue *drain*\n",
+            "Queue drain\n===========\n",
+            "## `Queue` drain ##\n",
+        ] {
+            assert!(holds_heading(text, "queue drain"), "{text}");
+        }
     }
 }
