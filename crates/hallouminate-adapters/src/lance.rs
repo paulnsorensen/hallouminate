@@ -25,11 +25,12 @@ use crate::embedder::{EMBEDDING_DIM, EmbedBatch, EmbedRole};
 use hallouminate_domain::common::{CorpusKey, HallouminateError, Result, RetiredRoot};
 use hallouminate_domain::corpus::{ClaimMark, LifecycleStatus};
 use hallouminate_domain::embeddings::canonical_model_name;
+use hallouminate_domain::footnotes::{FootnoteMode, apply_footnote_mode};
 use hallouminate_domain::indexer::{
     BatchWriteStats, ChunkStore, ChunkStructure, ContentKey, DerivationFingerprint, EmbeddingsMode,
     FileSnapshot, PreparedBatch, PreparedFile, Quantization, SearchHit, SignalLists,
 };
-use hallouminate_domain::search::{ChunkRetrieval, RootHandle, RootIndex};
+use hallouminate_domain::search::{ChunkRetrieval, RootHandle, RootIndex, collapse_whitespace};
 
 const TABLE_NAME: &str = "chunks";
 const FILES_TABLE_NAME: &str = "root_files";
@@ -719,6 +720,60 @@ async fn scan_columns(
             .await
             .map_err(map_lance_err)?;
         let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
+        Ok(batches)
+    })
+    .await
+}
+
+/// A footnote can split a real match or contain the only match. Check
+/// those rows before the limit, without collecting the candidate stream.
+async fn scan_phrase_rows(
+    table: &lancedb::Table,
+    filter: String,
+    needle: &str,
+    limit: usize,
+) -> Result<Vec<RecordBatch>> {
+    let table = table.clone();
+    let needle = needle.to_owned();
+    supervise_scan("phrase_scan", async move {
+        let mut stream = table
+            .query()
+            .only_if(filter)
+            .select(lancedb::query::Select::columns(&HIT_COLUMNS))
+            .execute()
+            .await
+            .map_err(map_lance_err)?;
+        let mut batches = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let Some(batch) = stream.try_next().await.map_err(map_lance_err)? else {
+                break;
+            };
+            let texts = string_col(&batch, "text")?;
+            let mut keep = Vec::with_capacity(batch.num_rows());
+            for row in 0..batch.num_rows() {
+                let text = texts.value(row);
+                if text.contains("[^") {
+                    let body = apply_footnote_mode(text, FootnoteMode::Exclude);
+                    if !collapse_whitespace(&body.to_lowercase()).contains(&needle) {
+                        keep.push(false);
+                        continue;
+                    }
+                }
+                keep.push(true);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let batch = batch.slice(0, keep.len());
+            let mask = arrow::array::BooleanArray::from(keep);
+            let batch = arrow::compute::filter_record_batch(&batch, &mask)
+                .map_err(|error| HallouminateError::Indexer(error.to_string()))?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
         Ok(batches)
     })
     .await
@@ -3010,9 +3065,9 @@ impl LanceStore {
     /// the same class that `collapse_whitespace` folds for the phrase.
     /// A last test requires the same fold of `text` (the body) to hold the
     /// phrase, or `text` to hold `[^`. Footnote exclusion removes only
-    /// `[^` ranges, so a row without `[^` has a body equal to `text`. This
-    /// keeps rows that match only in the breadcrumb or file summary out of
-    /// the scan cap. Only content rows the corpus key's map references
+    /// `[^` ranges, so a row without `[^` has a body equal to `text`. The
+    /// scan verifies the remaining rows after footnote removal before
+    /// counting them. Only content rows the corpus key's map references
     /// count. Returns an empty list when the table has no text index yet, as
     /// `retrieve_signals` does.
     ///
@@ -3048,7 +3103,7 @@ impl LanceStore {
                 anchor = segment;
             }
         }
-        let needle = escape_sql_str(&needle);
+        let escaped = escape_sql_str(&needle);
         let mut conditions: Vec<String> = Vec::new();
         if !anchor.is_empty() {
             conditions.push(format!(
@@ -3057,13 +3112,13 @@ impl LanceStore {
             ));
         }
         conditions.push(format!(
-            "strpos(regexp_replace(lower(search_text), '\\s+', ' ', 'g'), '{needle}') > 0 \
-             AND (strpos(regexp_replace(lower(text), '\\s+', ' ', 'g'), '{needle}') > 0 \
+            "strpos(regexp_replace(lower(search_text), '\\s+', ' ', 'g'), '{escaped}') > 0 \
+             AND (strpos(regexp_replace(lower(text), '\\s+', ' ', 'g'), '{escaped}') > 0 \
              OR strpos(text, '[^') > 0)"
         ));
         self.filtered_hits(
             corpus_key,
-            "phrase_scan",
+            Some(&needle),
             &conditions.join(" AND "),
             limit,
             scope,
@@ -3119,7 +3174,7 @@ impl LanceStore {
              AND regexp_like(lower(structure), '{pattern}s?{separator}*\"[,\\]}}]')",
             escape_sql_str(anchor)
         );
-        self.filtered_hits(corpus_key, "heading_scan", &filter, limit, scope)
+        self.filtered_hits(corpus_key, None, &filter, limit, scope)
             .await
     }
 
@@ -3129,7 +3184,7 @@ impl LanceStore {
     async fn filtered_hits(
         &self,
         corpus_key: &CorpusKey,
-        name: &'static str,
+        phrase: Option<&str>,
         filter: &str,
         limit: usize,
         scope: Option<&RootScope>,
@@ -3153,7 +3208,19 @@ impl LanceStore {
                         Some(prefilter) => format!("{prefilter} AND {filter}"),
                         None => filter.to_string(),
                     };
-                    scan_columns(&self.table, name, Some(filter), &HIT_COLUMNS, Some(fetch))
+                    async move {
+                        if let Some(needle) = phrase {
+                            return scan_phrase_rows(&self.table, filter, needle, fetch).await;
+                        }
+                        scan_columns(
+                            &self.table,
+                            "heading_scan",
+                            Some(filter),
+                            &HIT_COLUMNS,
+                            Some(fetch),
+                        )
+                        .await
+                    }
                 },
             )
             .await?;
@@ -6631,12 +6698,15 @@ schema_version = 1
             LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
                 .await
                 .expect("open store");
-        let mut file = synthetic_prepared("/tmp/phrase.md", 3);
         let bodies = [
             "unrelated words only",
-            "the Tax   Abatement applies",
+            "unrelated[^1] words",
+            "more words\n\n[^1]: tax abatement",
             "the tax[^1] abatement applies",
+            "the Tax   Abatement applies",
+            "the tax[^1] abatement applies\n\n[^1]: details",
         ];
+        let mut file = synthetic_prepared("/tmp/phrase.md", bodies.len());
         for (chunk, body) in file.chunks.iter_mut().zip(bodies) {
             chunk.text = body.into();
             chunk.search_text = format!("H summary tax abatement {body}");
@@ -6644,16 +6714,23 @@ schema_version = 1
         store.apply_batch(vec![file]).await.expect("apply batch");
 
         let hits = store
-            .retrieve_phrase(&docs_key(), "tax abatement", 10)
+            .retrieve_phrase(&docs_key(), "tax abatement", 2)
             .await
             .expect("scan phrase");
         let mut texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
         texts.sort_unstable();
         assert_eq!(
             texts,
-            vec![bodies[1], bodies[2]],
+            vec![bodies[4], bodies[5]],
             "summary-only row must not match; body and footnote-split rows must"
         );
+
+        let first = store
+            .retrieve_phrase(&docs_key(), "tax abatement", 1)
+            .await
+            .expect("scan one verified match");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].text, bodies[4]);
     }
 
     #[tokio::test]
