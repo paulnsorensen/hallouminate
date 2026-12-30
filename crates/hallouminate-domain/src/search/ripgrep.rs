@@ -3,9 +3,10 @@
 //! Covers the gap LanceDB's BM25 tokenizer misses: identifiers with
 //! embedded punctuation and raw substrings inside code fences. Matching
 //! is case-insensitive (`--ignore-case`), matching BM25's folded
-//! tokens. That coverage only reaches chunks the FTS/vector pool already
-//! retrieved (see `search::search_fused`), so a chunk BM25 misses entirely
-//! is still invisible to this pass.
+//! tokens. The ranked pass reads the corpus root, then the files of the
+//! candidate pool when the root pass spent its hits elsewhere (see
+//! `search::gather_signals`). The lexical fallback reads only files with no
+//! indexed rows.
 //!
 //! Each query term is passed as its own literal pattern, and every hit
 //! reports which terms matched it, so the caller can rank chunks by how
@@ -170,14 +171,24 @@ pub async fn run(
     let mut hits: Vec<RipgrepHit> = Vec::new();
     let mut limit_reached = false;
     let mut unparseable = 0usize;
+    // rg reports one file's matches in a row, so one entry saves a file
+    // system call for each further match.
+    let mut canonical: Option<(String, String)> = None;
     while let Some(line) = reader.next_line().await.map_err(HallouminateError::Io)? {
         match classify_line(&line) {
             ParsedLine::Hit(mut hit) => {
                 // Indexer stores file_ref as `canonicalize_or_passthrough`'d
                 // path; mirror that here so the fusion key (file_ref string
                 // equality) actually lines up.
-                let canon = canonicalize_or_passthrough(Path::new(&hit.file_ref));
-                hit.file_ref = canon.as_path().to_string_lossy().into_owned();
+                let resolved = match canonical {
+                    Some((reported, resolved)) if reported == hit.file_ref => resolved,
+                    Some(_) | None => canonicalize_or_passthrough(Path::new(&hit.file_ref))
+                        .as_path()
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+                canonical = Some((hit.file_ref, resolved.clone()));
+                hit.file_ref = resolved;
                 hits.push(hit);
             }
             ParsedLine::Malformed => unparseable += 1,

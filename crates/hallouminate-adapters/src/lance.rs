@@ -25,11 +25,12 @@ use crate::embedder::{EMBEDDING_DIM, EmbedBatch, EmbedRole};
 use hallouminate_domain::common::{CorpusKey, HallouminateError, Result, RetiredRoot};
 use hallouminate_domain::corpus::{ClaimMark, LifecycleStatus};
 use hallouminate_domain::embeddings::canonical_model_name;
+use hallouminate_domain::footnotes::{FootnoteMode, apply_footnote_mode};
 use hallouminate_domain::indexer::{
     BatchWriteStats, ChunkStore, ChunkStructure, ContentKey, DerivationFingerprint, EmbeddingsMode,
     FileSnapshot, PreparedBatch, PreparedFile, Quantization, SearchHit, SignalLists,
 };
-use hallouminate_domain::search::{ChunkRetrieval, RootHandle, RootIndex};
+use hallouminate_domain::search::{ChunkRetrieval, RootHandle, RootIndex, collapse_whitespace};
 
 const TABLE_NAME: &str = "chunks";
 const FILES_TABLE_NAME: &str = "root_files";
@@ -719,6 +720,60 @@ async fn scan_columns(
             .await
             .map_err(map_lance_err)?;
         let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
+        Ok(batches)
+    })
+    .await
+}
+
+/// A footnote can split a real match or contain the only match. Check
+/// those rows before the limit, without collecting the candidate stream.
+async fn scan_phrase_rows(
+    table: &lancedb::Table,
+    filter: String,
+    needle: &str,
+    limit: usize,
+) -> Result<Vec<RecordBatch>> {
+    let table = table.clone();
+    let needle = needle.to_owned();
+    supervise_scan("phrase_scan", async move {
+        let mut stream = table
+            .query()
+            .only_if(filter)
+            .select(lancedb::query::Select::columns(&HIT_COLUMNS))
+            .execute()
+            .await
+            .map_err(map_lance_err)?;
+        let mut batches = Vec::new();
+        let mut remaining = limit;
+        while remaining > 0 {
+            let Some(batch) = stream.try_next().await.map_err(map_lance_err)? else {
+                break;
+            };
+            let texts = string_col(&batch, "text")?;
+            let mut keep = Vec::with_capacity(batch.num_rows());
+            for row in 0..batch.num_rows() {
+                let text = texts.value(row);
+                if text.contains("[^") {
+                    let body = apply_footnote_mode(text, FootnoteMode::Exclude);
+                    if !collapse_whitespace(&body.to_lowercase()).contains(&needle) {
+                        keep.push(false);
+                        continue;
+                    }
+                }
+                keep.push(true);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let batch = batch.slice(0, keep.len());
+            let mask = arrow::array::BooleanArray::from(keep);
+            let batch = arrow::compute::filter_record_batch(&batch, &mask)
+                .map_err(|error| HallouminateError::Indexer(error.to_string()))?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
         Ok(batches)
     })
     .await
@@ -3010,9 +3065,9 @@ impl LanceStore {
     /// the same class that `collapse_whitespace` folds for the phrase.
     /// A last test requires the same fold of `text` (the body) to hold the
     /// phrase, or `text` to hold `[^`. Footnote exclusion removes only
-    /// `[^` ranges, so a row without `[^` has a body equal to `text`. This
-    /// keeps rows that match only in the breadcrumb or file summary out of
-    /// the scan cap. Only content rows the corpus key's map references
+    /// `[^` ranges, so a row without `[^` has a body equal to `text`. The
+    /// scan verifies the remaining rows after footnote removal before
+    /// counting them. Only content rows the corpus key's map references
     /// count. Returns an empty list when the table has no text index yet, as
     /// `retrieve_signals` does.
     ///
@@ -3048,7 +3103,7 @@ impl LanceStore {
                 anchor = segment;
             }
         }
-        let needle = escape_sql_str(&needle);
+        let escaped = escape_sql_str(&needle);
         let mut conditions: Vec<String> = Vec::new();
         if !anchor.is_empty() {
             conditions.push(format!(
@@ -3057,11 +3112,83 @@ impl LanceStore {
             ));
         }
         conditions.push(format!(
-            "strpos(regexp_replace(lower(search_text), '\\s+', ' ', 'g'), '{needle}') > 0 \
-             AND (strpos(regexp_replace(lower(text), '\\s+', ' ', 'g'), '{needle}') > 0 \
+            "strpos(regexp_replace(lower(search_text), '\\s+', ' ', 'g'), '{escaped}') > 0 \
+             AND (strpos(regexp_replace(lower(text), '\\s+', ' ', 'g'), '{escaped}') > 0 \
              OR strpos(text, '[^') > 0)"
         ));
-        let phrase_filter = conditions.join(" AND ");
+        self.filtered_hits(
+            corpus_key,
+            Some(&needle),
+            &conditions.join(" AND "),
+            limit,
+            scope,
+        )
+        .await
+    }
+
+    /// Retrieves up to `limit` chunks of one corpus key whose title or a
+    /// heading above or inside them can match the lowercase `topic`.
+    /// Separators between words can differ. An `s` or punctuation can
+    /// follow the topic.
+    ///
+    /// The scan reads the parsed `structure` column, so it covers every
+    /// Markdown heading form and no example inside a code block. The test
+    /// for `,`, `]` or `}` after the closing quote leaves the JSON keys out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LanceDB scan or row decode fails.
+    async fn retrieve_heading_with(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        scope: Option<&RootScope>,
+    ) -> Result<Vec<SearchHit>> {
+        if !self.has_text_index().await? {
+            return Ok(Vec::new());
+        }
+        // Only literal word characters enter the pattern. The domain checks
+        // the parsed heading before rating a candidate.
+        let mut anchor = "";
+        let separator = r#"(?:[^\w"\\]|\\[bfnrt"\\]|\\u00[01][0-9a-f])"#;
+        let mut pattern = String::from("[:,]\"");
+        for word in topic.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+            if word.is_empty() {
+                continue;
+            }
+            if !anchor.is_empty() {
+                pattern.push_str(separator);
+                pattern.push('+');
+            }
+            if word.len() > anchor.len() {
+                anchor = word;
+            }
+            pattern.push_str(word);
+        }
+        if anchor.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = format!(
+            "strpos(lower(structure), '{}') > 0 \
+             AND regexp_like(lower(structure), '{pattern}s?{separator}*\"[,\\]}}]')",
+            escape_sql_str(anchor)
+        );
+        self.filtered_hits(corpus_key, None, &filter, limit, scope)
+            .await
+    }
+
+    /// Reads up to `limit` rows of one corpus key that pass `filter`, in scan
+    /// order, over an already loaded `scope`, or one it loads itself when
+    /// `scope` is `None`.
+    async fn filtered_hits(
+        &self,
+        corpus_key: &CorpusKey,
+        phrase: Option<&str>,
+        filter: &str,
+        limit: usize,
+        scope: Option<&RootScope>,
+    ) -> Result<Vec<SearchHit>> {
         let loaded;
         let scope = match scope {
             Some(scope) => scope,
@@ -3078,16 +3205,22 @@ impl LanceStore {
                 ScoreSignal::Scan,
                 |prefilter, fetch| {
                     let filter = match prefilter {
-                        Some(prefilter) => format!("{prefilter} AND {phrase_filter}"),
-                        None => phrase_filter.clone(),
+                        Some(prefilter) => format!("{prefilter} AND {filter}"),
+                        None => filter.to_string(),
                     };
-                    scan_columns(
-                        &self.table,
-                        "phrase_scan",
-                        Some(filter),
-                        &HIT_COLUMNS,
-                        Some(fetch),
-                    )
+                    async move {
+                        if let Some(needle) = phrase {
+                            return scan_phrase_rows(&self.table, filter, needle, fetch).await;
+                        }
+                        scan_columns(
+                            &self.table,
+                            "heading_scan",
+                            Some(filter),
+                            &HIT_COLUMNS,
+                            Some(fetch),
+                        )
+                        .await
+                    }
                 },
             )
             .await?;
@@ -3266,6 +3399,17 @@ impl ChunkRetrieval for LanceStore {
     ) -> Result<Vec<SearchHit>> {
         let scope = handle.and_then(RootHandle::downcast_ref::<RootScope>);
         LanceStore::retrieve_phrase_with(self, corpus_key, phrase, limit, scope).await
+    }
+
+    async fn retrieve_heading_in(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        handle: Option<&RootHandle>,
+    ) -> Result<Vec<SearchHit>> {
+        let scope = handle.and_then(RootHandle::downcast_ref::<RootScope>);
+        LanceStore::retrieve_heading_with(self, corpus_key, topic, limit, scope).await
     }
 }
 
@@ -6554,12 +6698,15 @@ schema_version = 1
             LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
                 .await
                 .expect("open store");
-        let mut file = synthetic_prepared("/tmp/phrase.md", 3);
         let bodies = [
             "unrelated words only",
-            "the Tax   Abatement applies",
+            "unrelated[^1] words",
+            "more words\n\n[^1]: tax abatement",
             "the tax[^1] abatement applies",
+            "the Tax   Abatement applies",
+            "the tax[^1] abatement applies\n\n[^1]: details",
         ];
+        let mut file = synthetic_prepared("/tmp/phrase.md", bodies.len());
         for (chunk, body) in file.chunks.iter_mut().zip(bodies) {
             chunk.text = body.into();
             chunk.search_text = format!("H summary tax abatement {body}");
@@ -6567,16 +6714,94 @@ schema_version = 1
         store.apply_batch(vec![file]).await.expect("apply batch");
 
         let hits = store
-            .retrieve_phrase(&docs_key(), "tax abatement", 10)
+            .retrieve_phrase(&docs_key(), "tax abatement", 2)
             .await
             .expect("scan phrase");
         let mut texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
         texts.sort_unstable();
         assert_eq!(
             texts,
-            vec![bodies[1], bodies[2]],
+            vec![bodies[4], bodies[5]],
             "summary-only row must not match; body and footnote-split rows must"
         );
+
+        let first = store
+            .retrieve_phrase(&docs_key(), "tax abatement", 1)
+            .await
+            .expect("scan one verified match");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].text, bodies[4]);
+    }
+
+    #[tokio::test]
+    async fn heading_scan_reads_parsed_headings_and_leaves_longer_ones_out() {
+        use hallouminate_domain::indexer::ChunkStructure;
+        use hallouminate_domain::search::ChunkRetrieval;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        let headings = [
+            "Index",
+            "Indexes?",
+            "Indexing",
+            "Index files",
+            "The title of `a.b` (v1)",
+            "a.b",
+            "axb",
+            "Queue   drain",
+            "Queue-drain",
+            "Queue — drain?",
+            "Queue drain guide",
+            "Queueing drain",
+            "Queuedrain",
+            "Prefix \"Queue-drain\", extra",
+            "Queue-drain\", extra",
+            "Queue\tdrain",
+            "Queue\u{c}drain",
+            "Queue\u{1f}drain",
+        ];
+        let mut file = synthetic_prepared("/tmp/headings.md", headings.len());
+        for (chunk, heading) in file.chunks.iter_mut().zip(headings) {
+            // The scan must not need the heading in the body.
+            chunk.text = heading.into();
+            chunk.search_text = "body".into();
+            chunk.structure = Some(ChunkStructure {
+                title: None,
+                headings: vec![(2, heading.into())],
+                generated_navigation: false,
+            });
+        }
+        store.apply_batch(vec![file]).await.expect("apply batch");
+
+        // `title` is also a key of the stored structure, which must not match.
+        let variants = vec![
+            "Queue   drain",
+            "Queue-drain",
+            "Queue — drain?",
+            "Queue\tdrain",
+            "Queue\u{c}drain",
+            "Queue\u{1f}drain",
+        ];
+        for (topic, expected) in [
+            ("index", vec!["Index"]),
+            ("indexe", vec!["Indexes?"]),
+            ("a.b", vec!["a.b"]),
+            ("title", vec![]),
+            ("queue drain", variants.clone()),
+            ("queue-drain", variants),
+        ] {
+            let hits = store
+                .retrieve_heading_in(&docs_key(), topic, 10, None)
+                .await
+                .expect("scan headings");
+            let mut texts = Vec::new();
+            for hit in &hits {
+                texts.push(hit.text.as_str());
+            }
+            assert_eq!(texts, expected, "{topic}");
+        }
     }
 
     #[tokio::test]

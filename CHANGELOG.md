@@ -14,6 +14,8 @@ for each release window.
 - Daemon: when all 64 connections are busy, `daemon stop`, `status` and `restart` now work, and other requests get an immediate retryable error instead of waiting in line
 - Skills: `wiki-ingest` ships its `ingest-ledger` tool as a plain Python script, so the first use no longer downloads a 10 MB archive; the tool needs only Python 3.11 or later, with no network
 - Daemon: each query embedding waits for at most one passage group (up to four texts) during indexing, and indexing uses less peak memory
+- Search: a page whose file name holds only words of the query ranks higher
+- Search: `ground` scans corpus folders with several threads, so searches in a large repository take less time
 
 ### Fixed
 
@@ -21,6 +23,9 @@ for each release window.
 - Daemon: the first search in a checkout no longer waits for storage maintenance to allow index writes; the daemon retries deferred updates automatically
 - Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
 - Indexer: frontmatter with more than 256 `[` and `{` characters combined no longer stalls indexing. The block stays searchable as body text but loses its structured metadata. `add_markdown` returns a warning
+- Search: a query that is an identifier (such as `queue-depth`), a page title or a glossary term now finds the page that holds it exactly, even when the full-text and vector searches miss it
+- Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
+- Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

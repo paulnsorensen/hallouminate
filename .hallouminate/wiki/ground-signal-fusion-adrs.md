@@ -11,7 +11,7 @@ sources:
 
 Ranked ground combines four retrieval signals with bounded heading and authored-content signals. Phrase search remains separate, and generated navigation stays searchable.[^structure]
 
-ADR-001 through ADR-007 preserve the earlier fusion decisions. ADR-008 records the structural ranking added in PR #575.
+ADR-001 through ADR-007 preserve the earlier fusion decisions. ADR-008 records the structural ranking added in PR #575. ADR-009 adds exact matches to the candidate pool.
 
 **This page is the durable record, not a companion to one.** The implementation contract it was written against, `.cheese/specs/ground-signal-fusion.md`, lives under the gitignored `.cheese/` tree and is not in the repository — a future reader has these ADRs and the code, nothing else. Cite the code seams, not the spec.
 
@@ -59,7 +59,7 @@ The decisions shipped. Verified against the tree at 2026-08-09: `WeightedRRFRera
 - **Alternatives:** Restoring `w_rg`/`w_fm` to 1.0 to make the shipped build conform to criterion 2 as originally worded, rejected because it costs the measured 0.0137 Recall@5 regression for a criterion that, even satisfied, offers zero margin at its own tightest configuration. Leaving the criterion unresolved and unstated, rejected because that ships a violated acceptance criterion with nothing in the tree recording it.
 - **Consequences:** Criterion 2's original wording assumed roughly equal signal weights and cannot coexist with a dominant signal weight under any RRF weighting scheme — this is a general property of weighted RRF, not specific to this implementation. Future weight changes must re-check `max_weight <= sum of the two smallest weights` before assuming the invariant holds; the `fuse.rs` test now asserts against the live `search::*` weight constants rather than a hardcoded configuration, so a future weight change that breaks the invariant fails the test instead of passing silently.
 
-### ADR-007: Literal signals are scoped to the FTS/vector candidate pool [status: accepted]
+### ADR-007: Literal signals are scoped to the FTS/vector candidate pool [status: accepted, amended by ADR-009]
 
 - **Context:** `search_with_ripgrep` (`crates/hallouminate-domain/src/search.rs:77`) computes both literal signals over `signals.hits`, the map `store.retrieve_signals` populates from BM25 FTS and the vector search (`search.rs:88`, `search.rs:92`). `resolve_rg_hits_to_chunks(&signals.hits, &rg_hits)` (`search.rs:121`) filters ripgrep hits to chunks already present in that map, and `contains_term_counts(&signals.hits, &terms)` (`search.rs:146`) iterates the same map. Neither literal signal can therefore surface a chunk the FTS/vector pool did not already retrieve — they reorder the pool, not extend it. This is not a regression from `main`: the pre-existing `apply_rg_boost` was likewise applied in place over already-retrieved hits. It matters because `ripgrep.rs:3-6` describes the ripgrep signal as covering "the gap LanceDB's BM25 tokenizer misses: identifiers with embedded punctuation and raw substrings inside code fences" — precisely the chunks FTS may fail to retrieve. If such a chunk falls outside the FTS/vector top-`limit` pool, both literal signals return empty for it, and the gap the ripgrep signal exists to cover is not covered when it falls outside that pool.
 - **Decision:** Keep the pool-gating as shipped and document the constraint rather than fix it now. `search.rs`'s module doc and `search_with_ripgrep`'s doc comment, and `ripgrep.rs`'s module doc, now state that the two literal signals are scoped to the FTS/vector pool and reorder rather than contribute candidates.
@@ -82,17 +82,30 @@ Structural ranking gives relevant H1 titles stronger evidence than lower heading
 
 See [Domain model](domain-model.md) for the stored metadata and schema-rebuild contract.
 
+### ADR-009: Let exact matches add candidates, and give ripgrep a second pass [status: accepted]
+
+A chunk that holds the query exactly now enters the candidate pool itself, and ripgrep reads the pool files when its root pass spent its hits elsewhere. This amends ADR-007: ripgrep and `contains()` still only rank the pool.[^exact]
+
+- **Context:** Two defects hid exact matches in a large repository. BM25 splits `queue-depth` into words, so the page that holds the identifier can miss the pool. The root ripgrep pass stops at `limit` hits in path order, so the files that sort first used up the budget. In a private 60-query set on a monorepo, ground discarded every ripgrep hit in 55 queries.
+- **Exact match:** An identifier must occur in the chunk body. The scan checks rows with footnote markers after it removes footnotes. A repeated summary or a footnote definition alone cannot use up the match limit. The heading scan returns at most 500 candidates and allows different separators, so `queue drain` can find `Queue-drain` even when BM25 and vector search miss it. Ground checks the heading words before it ranks the chunk. The heading scan reads the parsed `structure` column, so it covers every Markdown heading form and no example inside a code block. A partial match has weight 1.0. A page whose title equals the topic gets one more list of weight 6.5, which exceeds the sum of the weights that are not exact evidence. A match of the whole query, or a glossary entry for its topic, gets two such lists, so the best one ranks before every title. A part of the query that matches more than `limit` chunks is ignored.
+- **Second ripgrep pass:** Ground reads the pool files when no root hit resolves, or when the root pass was cut and more than half of its hits lie outside the pool. Equal term counts of that pass settle by BM25 score, not by path. The counts themselves do not change, because fusion compares them across corpora. When the second pass fails, ground warns and keeps the matches of the root pass.
+- **File name:** A page whose name holds only query terms gets weight 0.5. A name of one word counts only for queries of at most three terms.
+- **Shared files:** Identical copies of a chunk rank once and return once per corpus. A path and chunk ordinal can refer to different revisions when roots index at different times. If the text, search text, structure, or line range differs, fusion keeps the scores separate without changing the public chunk ID.
+- **Alternatives:** Reading the pool files for every query was measured and rejected. It failed the 73-query evaluation, because broad ripgrep coverage in path order moved top chunks. Giving equal counts one shared rank and spreading the pool over more files failed the evaluation too.
+- **Consequences:** The evaluation passes with the committed baseline: two more queries pass on the top chunk, and one expected file moves from rank 8 to 9. The root ripgrep pass still cannot add a candidate, so issue #295 stays open for text that is not an identifier or a heading.
+
 ### Ripgrep resolution diagnostics
 
-Ground emits `ripgrep-unresolved` only when the candidate pool and ripgrep hits are nonempty, but no hits resolve to chunks.
+Ground emits `ripgrep-unresolved` only when the candidate pool and ripgrep hits are nonempty, but no hits resolve to chunks after the second pass of ADR-009.
 This warning reports hits dropped because their path is outside the retrieved candidate pool.
 It separately reports hits whose line falls outside that path's retrieved chunk ranges.
 The warning also states whether ripgrep output is truncated.
-These diagnostics reuse resolver counters; they do not add candidates, change ranking, or change the literal-signal weights.[^diagnostics]
+These diagnostics reuse resolver counters; they do not add candidates or change the literal-signal weights.[^diagnostics]
 
-[^diagnostics]: crates/hallouminate-domain/src/search.rs::search_fused; crates/hallouminate-domain/src/search/ripgrep.rs
+[^exact]: `crates/hallouminate-domain/src/search/exact.rs:30,103-202`; `crates/hallouminate-adapters/src/lance.rs:728-779,3141-3178`; `crates/hallouminate-domain/src/search.rs:608-662` (`fuse_together`), `gather_signals` and `named_files`.
+[^diagnostics]: crates/hallouminate-domain/src/search.rs::gather_signals; crates/hallouminate-domain/src/search/ripgrep.rs
 
-_Source: PR #561 diagnostics · Updated: 2026-10-01 · Supersedes: —_
+_Source: PR #561 diagnostics · Updated: 2026-12-29 · Supersedes: —_
 
 _Source: ranking audit session 2026-07-25 · Spec: .cheese/specs/ground-signal-fusion.md · Supersedes: —_
 

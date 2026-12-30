@@ -18,12 +18,11 @@
 //! bonus is not commensurate with a rank-derived score, which is the
 //! defect this design replaces.
 //!
-//! The two literal signals are computed over the FTS/vector candidate
-//! pool ([`search_fused`]), not the full corpus: they reorder
-//! candidates BM25 or the vector search already retrieved and cannot
-//! contribute a candidate of their own.
+//! The two literal signals rank the candidate pool, not the full corpus.
+//! BM25, the vector search and the exact match ([`exact`]) fill that pool.
 
 pub mod crossencoder;
+mod exact;
 pub mod fuse;
 mod lexical_fallback;
 pub mod phrase;
@@ -31,6 +30,7 @@ pub mod ripgrep;
 pub mod terms;
 
 use std::any::Any;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use crate::common::{CorpusKey, FileRef, Result};
 use crate::ground::{Warning, warning_codes};
 use crate::indexer::{SearchHit, SignalLists};
 use async_trait::async_trait;
+use exact::{ExactMatch, ExactQuery, retrieve_exact, singular};
 use fuse::{RankedList, fuse};
 use terms::split_terms;
 
@@ -76,6 +77,23 @@ pub const RIPGREP_WEIGHT: f32 = 0.5;
 /// FM-Index `contains()` signal weight. See [`RIPGREP_WEIGHT`] — the two
 /// literal signals are weighted together and for the same reason.
 pub const CONTAINS_WEIGHT: f32 = 0.5;
+/// Weight of the chunks that hold an identifier of the query verbatim, or a
+/// heading equal to the query's topic. Equal to the vector weight, because
+/// either one names the subject of the chunk.
+const EXACT_WEIGHT: f32 = 1.0;
+/// Weight of each list that holds the strongest exact matches. It exceeds
+/// the sum of the weights that are not exact evidence, so such a chunk leads.
+const LEADING_WEIGHT: f32 = 6.5;
+/// Bound on the ripgrep hits of a pass over the files of one candidate pool.
+/// It covers every matching line of ordinary pages.
+const POOL_RIPGREP_HITS: usize = 20_000;
+/// Weight of the files whose name holds only query terms. Equal to the H1
+/// weight, because both name the page.
+const FILE_NAME_WEIGHT: f32 = 0.5;
+/// Longest query, in terms, that a page name of one word can match.
+const MAX_TERMS_FOR_ONE_WORD_NAME: usize = 3;
+/// File names that say nothing about the page, in lowercase.
+const GENERIC_FILE_NAMES: [&str; 4] = ["index", "readme", "skill", "agents"];
 
 /// An opaque, store-owned view of one root's file map, loaded once per
 /// request. The store that made it downcasts it back; no other code reads it.
@@ -190,6 +208,25 @@ pub trait ChunkRetrieval: Send + Sync {
     ) -> Result<Vec<SearchHit>> {
         self.retrieve_phrase(corpus_key, phrase, limit).await
     }
+
+    /// Retrieves up to `limit` chunks below a heading or a title that can
+    /// equal `topic`, unranked.
+    ///
+    /// The caller passes `topic` lowercased and collapsed, as for
+    /// [`retrieve_phrase`](ChunkRetrieval::retrieve_phrase), without a plural
+    /// `s`. Stores can match different word separators. The caller checks
+    /// the parsed heading. The default finds only headings that start with
+    /// `#`, and also returns longer headings.
+    async fn retrieve_heading_in(
+        &self,
+        corpus_key: &CorpusKey,
+        topic: &str,
+        limit: usize,
+        handle: Option<&RootHandle>,
+    ) -> Result<Vec<SearchHit>> {
+        self.retrieve_phrase_in(corpus_key, &format!("# {topic}"), limit, handle)
+            .await
+    }
 }
 
 /// Outcome of [`search_fused`]: the fused hits plus any warnings raised
@@ -209,9 +246,9 @@ pub struct FusedSearch {
 /// Every returned hit's `score` is the fused RRF score, not the
 /// per-signal score the storage layer supplied.
 ///
-/// The ripgrep and FM-Index `contains()` passes below only filter and
-/// rank `signals.hits` — the pool `store.retrieve_signals` returned —
-/// so a chunk outside that FTS/vector pool is invisible to both.
+/// The ripgrep and FM-Index `contains()` passes only rank the pool that
+/// BM25, the vector search and the exact match found, so a chunk outside
+/// that pool is invisible to both.
 pub async fn search_fused(
     store: &dyn ChunkRetrieval,
     corpus_key: &CorpusKey,
@@ -220,27 +257,11 @@ pub async fn search_fused(
     limit: usize,
 ) -> Result<FusedSearch> {
     let root = store.load_root_index(corpus_key).await.ok().flatten();
-    let (indexed, handle) = match &root {
-        Some(RootIndex { files, handle }) => (Some(files.as_ref()), handle.as_ref()),
-        None => (None, None),
+    let handle = match &root {
+        Some(RootIndex { files: _, handle }) => handle.as_ref(),
+        None => None,
     };
-    search_fused_indexed(store, corpus_key, query, globs, limit, indexed, handle).await
-}
-
-/// [`search_fused`] with the root's indexed-file membership supplied by the
-/// caller, so one `indexed_file_refs` read serves both the cold-root skip
-/// and the lexical fallback. `handle` is the same read's store handle.
-pub(crate) async fn search_fused_indexed(
-    store: &dyn ChunkRetrieval,
-    corpus_key: &CorpusKey,
-    query: &str,
-    globs: &[String],
-    limit: usize,
-    indexed: Option<&HashSet<FileRef>>,
-    handle: Option<&RootHandle>,
-) -> Result<FusedSearch> {
-    let mut signals =
-        gather_signals(store, corpus_key, query, globs, limit, indexed, handle).await?;
+    let mut signals = gather_signals(store, corpus_key, query, globs, limit, handle).await?;
     let warnings = std::mem::take(&mut signals.warnings);
     Ok(FusedSearch {
         hits: fuse_roots(vec![signals], query, None),
@@ -265,26 +286,39 @@ pub(crate) struct RootSignals {
     vector: Vec<SignalEntry>,
     rg: Vec<SignalEntry>,
     contains: Vec<SignalEntry>,
+    /// The chunks that match the query exactly.
+    exact: HashMap<String, ExactMatch>,
     hits: HashMap<String, SearchHit>,
     pub(crate) warnings: Vec<Warning>,
-    /// Files whose ripgrep hits missed the retrieval pool, set only when the
-    /// `ripgrep-unresolved` warning has no other cause. A lexical fallback
-    /// that covers every file here makes that warning stale.
-    pub(crate) unpooled_files: Option<BTreeSet<String>>,
 }
 
-/// Retrieves one root's four signal lists, unfused.
+/// Orders the entries of equal term count by their full-text relevance.
 ///
-/// The ripgrep and FM-Index `contains()` passes below only filter and
-/// rank `signals.hits` — the pool `store.retrieve_signals` returned —
-/// so a chunk outside that FTS/vector pool is invisible to both.
+/// A pass over the whole pool matches most of it, so many counts are equal.
+/// Path order among them would lift the files that sort first. The strengths
+/// stay plain counts, because [`merge_signal`] compares them across roots.
+fn settle_ties_by_relevance(entries: &mut [SignalEntry], fts_scores: &HashMap<String, f32>) {
+    let relevance = |entry: &SignalEntry| fts_scores.get(&entry.chunk_id).copied().unwrap_or(0.0);
+    entries.sort_by(|left, right| {
+        let by_count = match (left.strength, right.strength) {
+            (Some(left), Some(right)) => right.total_cmp(&left),
+            (Some(_), None) | (None, Some(_)) | (None, None) => std::cmp::Ordering::Equal,
+        };
+        by_count.then_with(|| relevance(right).total_cmp(&relevance(left)))
+    });
+}
+
+/// Retrieves one root's signal lists, unfused.
+///
+/// The pool holds the chunks that BM25, the vector search or an exact match
+/// found. The ripgrep and FM-Index `contains()` passes below only rank that
+/// pool, so a chunk outside it is invisible to both.
 pub(crate) async fn gather_signals(
     store: &dyn ChunkRetrieval,
     corpus_key: &CorpusKey,
     query: &str,
     globs: &[String],
     limit: usize,
-    indexed: Option<&HashSet<FileRef>>,
     handle: Option<&RootHandle>,
 ) -> Result<RootSignals> {
     let terms = cap_terms(split_terms(query));
@@ -295,56 +329,62 @@ pub(crate) async fn gather_signals(
     if let Ok(true) | Err(_) = corpus_key.canonical_root.try_exists() {
         roots.push(corpus_key.canonical_root.to_string_lossy().into_owned());
     }
-    // Bound on total rg hits collected. Hits are pool-gated downstream by
-    // `resolve_rg_hits_to_chunks`, which attributes them to at most the
-    // pool's `limit` chunks -- and that mapping is lossy in both directions:
-    // many hits can land on one chunk, and hits in files outside the pool are
-    // dropped outright. So a budget far above `limit` mostly parses
-    // `RipgrepHit`s that are immediately discarded. A flat `limit` accepts
-    // some recall loss on hit-dense corpora in exchange for that waste.
-    // Note `ripgrep::run`'s per-file `--max-count` caps matching *lines*, so
-    // a term first appearing past that cap is missed regardless of this total.
-    let rg_budget = limit;
 
-    let signals_fut = store.retrieve_signals_in(corpus_key, query, limit, handle);
-    let rg_fut = tokio::time::timeout(
-        RIPGREP_TIMEOUT,
-        ripgrep::run(&roots, &terms, globs, rg_budget),
-    );
-    tokio::pin!(signals_fut);
+    let retrieval = async {
+        tokio::try_join!(
+            store.retrieve_signals_in(corpus_key, query, limit, handle),
+            retrieve_exact(store, corpus_key, ExactQuery::parse(query), limit, handle),
+        )
+    };
+    // `limit` hits are enough for a root whose pool holds most of its files.
+    let rg_fut = tokio::time::timeout(RIPGREP_TIMEOUT, ripgrep::run(&roots, &terms, globs, limit));
+    tokio::pin!(retrieval);
     tokio::pin!(rg_fut);
     let mut rg_done = None;
-    let signals = loop {
+    let (mut signals, (exact_query, exact_hits)) = loop {
         tokio::select! {
-            signals_res = &mut signals_fut => break signals_res?,
+            retrieved = &mut retrieval => break retrieved?,
             rg_res = &mut rg_fut, if rg_done.is_none() => rg_done = Some(rg_res),
         }
     };
+    for hit in exact_hits {
+        signals.hits.entry(hit.chunk_id.clone()).or_insert(hit);
+    }
+    if signals.hits.is_empty() {
+        return Ok(RootSignals::default());
+    }
     let rg_res = match rg_done {
         Some(rg_res) => rg_res,
-        None => {
-            // A cold root (empty pool, no indexed files) leaves ripgrep
-            // nothing to rank, so its pass is dropped. The lexical
-            // fallback owns that root.
-            if signals.hits.is_empty() && indexed.is_some_and(HashSet::is_empty) {
-                return Ok(RootSignals::default());
-            }
-            rg_fut.await
-        }
+        None => rg_fut.await,
     };
-    if signals.hits.is_empty() {
-        let _ = resolve_rg_run(rg_res, RIPGREP_TIMEOUT, corpus_key, &mut warnings);
-        return Ok(RootSignals {
-            warnings,
-            ..RootSignals::default()
-        });
-    }
-    let (rg_hits, rg_truncated, rg_elapsed_ms, rg_unparseable) =
+    let (mut rg_hits, mut rg_truncated, mut rg_elapsed_ms, mut rg_unparseable) =
         resolve_rg_run(rg_res, RIPGREP_TIMEOUT, corpus_key, &mut warnings);
-
-    let (rg_chunk_counts, rg_stats) = resolve_rg_hits_to_chunks(&signals.hits, &rg_hits);
+    let (mut rg_chunk_counts, mut rg_stats) = resolve_rg_hits_to_chunks(&signals.hits, &rg_hits);
+    // In a large root the files that sort first can use up the hits of a cut
+    // pass, so read the files of the pool instead.
+    let mostly_outside_pool = rg_stats.dropped_file_not_in_pool * 2 > rg_hits.len();
+    let root_pass_missed = !rg_hits.is_empty()
+        && (rg_chunk_counts.is_empty() || (rg_truncated && mostly_outside_pool));
+    let mut pool_run = None;
+    if root_pass_missed {
+        let pool_files = existing_files(&signals.hits);
+        let rg_res = tokio::time::timeout(
+            RIPGREP_TIMEOUT,
+            ripgrep::run(&pool_files, &terms, globs, POOL_RIPGREP_HITS),
+        )
+        .await;
+        pool_run = resolve_pool_run(rg_res, corpus_key, &mut warnings);
+    }
+    let read_pool = pool_run.is_some();
+    if let Some(run) = pool_run {
+        (rg_hits, rg_truncated, rg_elapsed_ms, rg_unparseable) = run;
+        (rg_chunk_counts, rg_stats) = resolve_rg_hits_to_chunks(&signals.hits, &rg_hits);
+    }
     let resolved_chunks = rg_chunk_counts.len();
-    let rg = ranked_by_term_count(rg_chunk_counts, &signals.hits, &corpus_key.canonical_root);
+    let mut rg = ranked_by_term_count(rg_chunk_counts, &signals.hits, &corpus_key.canonical_root);
+    if read_pool {
+        settle_ties_by_relevance(&mut rg, &signals.fts_scores);
+    }
 
     tracing::debug!(
         target: "hallouminate::search",
@@ -358,24 +398,15 @@ pub(crate) async fn gather_signals(
         elapsed_ms = rg_elapsed_ms,
         "ripgrep signal resolved"
     );
-    let mut unpooled_files = None;
     if !rg_hits.is_empty() && resolved_chunks == 0 {
-        if rg_stats.dropped_line_out_of_range == 0 {
-            let mut files = BTreeSet::new();
-            for rg_hit in &rg_hits {
-                files.insert(rg_hit.file_ref.clone());
-            }
-            unpooled_files = Some(files);
-        } else {
-            tracing::warn!(
-                target: "hallouminate::search",
-                corpus = %corpus_key.name,
-                rg_hits = rg_hits.len(),
-                dropped_file_not_in_pool = rg_stats.dropped_file_not_in_pool,
-                dropped_line_out_of_range = rg_stats.dropped_line_out_of_range,
-                "ripgrep signal produced hits but resolved to zero chunks"
-            );
-        }
+        tracing::warn!(
+            target: "hallouminate::search",
+            corpus = %corpus_key.name,
+            rg_hits = rg_hits.len(),
+            dropped_file_not_in_pool = rg_stats.dropped_file_not_in_pool,
+            dropped_line_out_of_range = rg_stats.dropped_line_out_of_range,
+            "ripgrep signal produced hits but resolved to zero chunks"
+        );
         warnings.push(Warning {
             code: warning_codes::RIPGREP_UNRESOLVED.to_string(),
             message: format!(
@@ -420,6 +451,12 @@ pub(crate) async fn gather_signals(
     } = signals;
     let fts = raw_entries(fts, &fts_scores, |score| score);
     let vector = raw_entries(vector, &vector_distances, |distance| -distance);
+    let mut exact = HashMap::new();
+    for (chunk_id, hit) in &hits {
+        if let Some(rating) = exact_query.rate(hit) {
+            exact.insert(chunk_id.clone(), rating);
+        }
+    }
 
     tracing::debug!(
         target: "hallouminate::search",
@@ -427,6 +464,7 @@ pub(crate) async fn gather_signals(
         vector = %signal_order_log(&vector, &hits),
         rg = %signal_order_log(&rg, &hits),
         fm = %signal_order_log(&contains, &hits),
+        exact_matches = exact.len(),
         "pre-fusion signal order"
     );
     Ok(RootSignals {
@@ -435,10 +473,26 @@ pub(crate) async fn gather_signals(
         vector,
         rg,
         contains,
+        exact,
         hits,
         warnings,
-        unpooled_files,
     })
+}
+
+/// The distinct files of `pool` that are still on disk, sorted. A file that
+/// left the disk after its last index pass would fail the ripgrep pass.
+fn existing_files(pool: &HashMap<String, SearchHit>) -> Vec<String> {
+    let mut files = BTreeSet::new();
+    for hit in pool.values() {
+        files.insert(hit.file_ref.as_str());
+    }
+    let mut existing = Vec::with_capacity(files.len());
+    for file in files {
+        if Path::new(file).exists() {
+            existing.push(file.to_string());
+        }
+    }
+    existing
 }
 
 /// Pairs each chunk_id with its raw store score, mapped so higher is better.
@@ -466,7 +520,7 @@ struct MergedEntry {
 
 /// Orders one signal's entries from every root as one list, best first:
 /// by raw strength, then the priority corpus on equal strength, then by
-/// rank within the root.
+/// rank within the root. A chunk that two roots return keeps its best place.
 fn merge_signal(mut entries: Vec<MergedEntry>) -> Vec<String> {
     entries.sort_by(|left, right| {
         let by_strength = match (left.strength, right.strength) {
@@ -478,9 +532,12 @@ fn merge_signal(mut entries: Vec<MergedEntry>) -> Vec<String> {
             .then_with(|| left.rank.cmp(&right.rank))
             .then_with(|| left.root.cmp(&right.root))
     });
+    let mut seen = HashSet::with_capacity(entries.len());
     let mut keys = Vec::with_capacity(entries.len());
     for entry in entries {
-        keys.push(entry.key);
+        if seen.insert(entry.key.clone()) {
+            keys.push(entry.key);
+        }
     }
     keys
 }
@@ -533,7 +590,9 @@ fn fuse_together(
     let mut vector = Vec::new();
     let mut rg = Vec::new();
     let mut contains = Vec::new();
-    let mut hits = HashMap::new();
+    let mut exact = HashMap::new();
+    let mut hits: HashMap<String, SearchHit> = HashMap::new();
+    let mut copies: HashMap<String, Vec<SearchHit>> = HashMap::new();
     for (root, signals) in roots.into_iter().enumerate() {
         let RootSignals {
             corpus,
@@ -541,14 +600,40 @@ fn fuse_together(
             vector: root_vector,
             rg: root_rg,
             contains: root_contains,
+            exact: root_exact,
             hits: root_hits,
             warnings: _,
-            unpooled_files: _,
         } = signals;
         let priority = priority_corpus == Some(corpus.as_str());
-        // Two roots can return the same chunk_id for a file that both
-        // corpora select, so keys carry the root.
-        let key = |chunk_id: &str| format!("{root}/{chunk_id}");
+        // IDs identify a path and ordinal, not a revision. Two roots can
+        // index the same file at different times.
+        let mut keys = HashMap::new();
+        for (chunk_id, hit) in root_hits {
+            let mut version = 0;
+            loop {
+                let key = format!("{version}/{chunk_id}");
+                match hits.entry(key.clone()) {
+                    Entry::Occupied(first) => {
+                        let first = first.get();
+                        if first.text != hit.text
+                            || first.search_text != hit.search_text
+                            || first.structure != hit.structure
+                            || first.line_start != hit.line_start
+                            || first.line_end != hit.line_end
+                        {
+                            version += 1;
+                            continue;
+                        }
+                        copies.entry(key.clone()).or_default().push(hit);
+                    }
+                    Entry::Vacant(free) => {
+                        free.insert(hit);
+                    }
+                }
+                keys.insert(chunk_id, key);
+                break;
+            }
+        }
         for (merged, list) in [
             (&mut fts, root_fts),
             (&mut vector, root_vector),
@@ -556,17 +641,24 @@ fn fuse_together(
             (&mut contains, root_contains),
         ] {
             for (rank, entry) in list.into_iter().enumerate() {
+                let SignalEntry { chunk_id, strength } = entry;
+                let Some(key) = keys.get(&chunk_id) else {
+                    continue;
+                };
                 merged.push(MergedEntry {
-                    key: key(&entry.chunk_id),
-                    strength: entry.strength,
+                    key: key.clone(),
+                    strength,
                     priority,
                     rank,
                     root,
                 });
             }
         }
-        for (chunk_id, hit) in root_hits {
-            hits.insert(key(&chunk_id), hit);
+        for (chunk_id, rating) in root_exact {
+            if let Some(key) = keys.remove(&chunk_id) {
+                let best = exact.entry(key).or_insert(rating);
+                *best = rating.max(*best);
+            }
         }
     }
     let mut lists = vec![
@@ -589,15 +681,20 @@ fn fuse_together(
     ];
     let baseline = fuse(&lists, RRF_K);
     lists.extend(structural_lists(&hits, terms, &baseline));
+    lists.extend(exact_lists(&exact, &baseline));
     let fused = fuse(&lists, RRF_K);
 
     let mut ranked = Vec::with_capacity(fused.len());
-    for (key, score) in fused {
-        let Some(mut hit) = hits.remove(&key) else {
+    for (chunk_id, score) in fused {
+        let Some(mut hit) = hits.remove(&chunk_id) else {
             continue;
         };
         hit.score = score;
         ranked.push(hit);
+        for mut copy in copies.remove(&chunk_id).unwrap_or_default() {
+            copy.score = score;
+            ranked.push(copy);
+        }
     }
     ranked
 }
@@ -750,6 +847,58 @@ pub fn rank_after(fallback: &mut [SearchHit], fused: &[SearchHit]) {
     }
 }
 
+/// Ranks the exact matches, strongest first. The four-signal order breaks
+/// ties, and chunks that only the exact match found follow by key.
+///
+/// A whole match is in two leading lists and an equal title in one, so the
+/// best whole match ranks before every title, and a title before the rest.
+fn exact_lists(exact: &HashMap<String, ExactMatch>, baseline: &[(String, f32)]) -> [RankedList; 3] {
+    let mut baseline_ranks = HashMap::with_capacity(baseline.len());
+    for (rank, (key, _score)) in baseline.iter().enumerate() {
+        baseline_ranks.insert(key.as_str(), rank);
+    }
+    let mut rated = Vec::with_capacity(exact.len());
+    for (key, rating) in exact {
+        let rank = baseline_ranks.get(key.as_str()).copied();
+        rated.push((*rating, rank.unwrap_or(usize::MAX), key.clone()));
+    }
+    rated.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let mut whole = Vec::new();
+    let mut titled = Vec::new();
+    let mut all = Vec::with_capacity(rated.len());
+    for (rating, _, key) in rated {
+        match rating {
+            ExactMatch::Whole => {
+                whole.push(key.clone());
+                titled.push(key.clone());
+            }
+            ExactMatch::Title => titled.push(key.clone()),
+            ExactMatch::Partial => {}
+        }
+        all.push(key);
+    }
+    [
+        RankedList {
+            weight: LEADING_WEIGHT,
+            chunk_ids: whole,
+        },
+        RankedList {
+            weight: LEADING_WEIGHT,
+            chunk_ids: titled,
+        },
+        RankedList {
+            weight: EXACT_WEIGHT,
+            chunk_ids: all,
+        },
+    ]
+}
+
 fn heading_overlap(terms: &[String], heading: &str) -> usize {
     let heading_terms = split_terms(heading);
     if heading_terms.is_empty() {
@@ -832,7 +981,80 @@ fn structural_lists(
             weight: 0.35,
             chunk_ids: authored,
         },
+        RankedList {
+            weight: FILE_NAME_WEIGHT,
+            chunk_ids: named_files(hits, terms, baseline),
+        },
     ]
+}
+
+/// The best chunk of each file whose name holds only query terms, most
+/// terms first.
+fn named_files(
+    hits: &HashMap<String, SearchHit>,
+    terms: &[String],
+    baseline: &[(String, f32)],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut named = Vec::new();
+    for (chunk_id, _score) in baseline {
+        let Some(hit) = hits.get(chunk_id) else {
+            continue;
+        };
+        if !seen.insert(hit.file_ref.as_str()) {
+            continue;
+        }
+        let matched = matched_name_terms(Path::new(&hit.file_ref), terms);
+        if matched > 0 {
+            named.push((matched, chunk_id.clone()));
+        }
+    }
+    // The sort is stable, so files with equal counts keep the baseline order.
+    named.sort_by_key(|(matched, _)| std::cmp::Reverse(*matched));
+    let mut chunk_ids = Vec::with_capacity(named.len());
+    for (_, chunk_id) in named {
+        chunk_ids.push(chunk_id);
+    }
+    chunk_ids
+}
+
+/// Counts the words of the page name of `file`, or returns 0 when one of
+/// them is not a query term or when the name says too little about the query.
+/// A generic file name takes the name of its directory. Numbers do not
+/// count, because they only order files.
+fn matched_name_terms(file: &Path, terms: &[String]) -> usize {
+    let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
+        return 0;
+    };
+    let name = if GENERIC_FILE_NAMES.contains(&stem.to_lowercase().as_str()) {
+        let directory = file.parent().and_then(Path::file_name);
+        match directory.and_then(|name| name.to_str()) {
+            Some(name) => name,
+            None => return 0,
+        }
+    } else {
+        stem
+    };
+    let mut matched = 0;
+    for word in split_terms(&name.replace(['_', '-', '.'], " ")) {
+        if word.chars().all(char::is_numeric) {
+            continue;
+        }
+        let mut found = false;
+        for term in terms {
+            found |= singular(term) == singular(&word);
+        }
+        if !found {
+            return 0;
+        }
+        matched += 1;
+    }
+    // One word names the page of a short query, but a long query holds many
+    // words that also name a page about something else.
+    if matched == 1 && terms.len() > MAX_TERMS_FOR_ONE_WORD_NAME {
+        return 0;
+    }
+    matched
 }
 
 /// Diagnostic-only rendering of a ranked chunk-id list as `file:line`
@@ -973,26 +1195,43 @@ fn contains_term_counts(
     counts
 }
 
+/// The hits of one ripgrep pass, whether the pass was cut, its time in
+/// milliseconds, and the count of events that did not parse.
+type RgRun = (Vec<RipgrepHit>, bool, u64, usize);
+
+/// Resolves the pass over the pool files. A pass that failed or timed out
+/// raises its warning and gives `None`, so the caller keeps the root pass.
+fn resolve_pool_run(
+    rg_res: std::result::Result<Result<ripgrep::RipgrepRun>, tokio::time::error::Elapsed>,
+    corpus_key: &CorpusKey,
+    warnings: &mut Vec<Warning>,
+) -> Option<RgRun> {
+    let completed = match &rg_res {
+        Ok(Ok(_)) => true,
+        Ok(Err(_)) | Err(_) => false,
+    };
+    let run = resolve_rg_run(rg_res, RIPGREP_TIMEOUT, corpus_key, warnings);
+    completed.then_some(run)
+}
+
 /// Resolve the timed rg future's outcome into hits plus run stats,
-/// pushing a `Warning` on failure or timeout so both the empty-pool
-/// early return and the normal path surface the same signal — an rg
-/// failure must not go unreported just because the FTS/vector pool was
-/// empty on that request.
+/// pushing a `Warning` on failure or timeout, so no failed pass goes
+/// unreported.
 fn resolve_rg_run(
     rg_res: std::result::Result<Result<ripgrep::RipgrepRun>, tokio::time::error::Elapsed>,
     timeout: std::time::Duration,
     corpus_key: &CorpusKey,
     warnings: &mut Vec<Warning>,
-) -> (Vec<RipgrepHit>, bool, u64, usize) {
+) -> RgRun {
     let root = &corpus_key.canonical_root;
     match rg_res {
         Ok(Ok(run)) => (run.hits, run.truncated, run.elapsed_ms, run.unparseable),
         Ok(Err(error)) => {
-            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, err = %error, "ripgrep pass failed; ranking without the ripgrep signal");
+            tracing::warn!(target: "hallouminate::search", corpus = %corpus_key.name, err = %error, "ripgrep pass failed; ranking without its matches");
             warnings.push(Warning {
                 code: warning_codes::RIPGREP_FAILED.to_string(),
                 message: format!(
-                    "ripgrep pass failed in corpus root {} ({error}); ranking without the ripgrep signal",
+                    "ripgrep pass failed in corpus root {} ({error}); ranking without its matches",
                     root.display()
                 ),
             });
@@ -1003,12 +1242,12 @@ fn resolve_rg_run(
                 target: "hallouminate::search",
                 corpus = %corpus_key.name,
                 timeout_ms = timeout.as_millis() as u64,
-                "ripgrep pass timed out; ranking without the ripgrep signal"
+                "ripgrep pass timed out; ranking without its matches"
             );
             warnings.push(Warning {
                 code: warning_codes::RIPGREP_TIMEOUT.to_string(),
                 message: format!(
-                    "ripgrep pass timed out after {} ms; ranking without the ripgrep signal",
+                    "ripgrep pass timed out after {} ms; ranking without its matches",
                     timeout.as_millis()
                 ),
             });
@@ -1846,13 +2085,310 @@ mod tests {
         );
     }
 
+    /// A store whose phrase lookup covers `indexed`, which can hold chunks
+    /// that the full-text list does not return.
+    struct FakeIndexedStore {
+        fts: Vec<String>,
+        indexed: Vec<SearchHit>,
+    }
+
+    #[async_trait]
+    impl ChunkRetrieval for FakeIndexedStore {
+        async fn retrieve_signals(
+            &self,
+            _corpus_key: &CorpusKey,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<SignalLists> {
+            let mut hits = HashMap::new();
+            for hit in &self.indexed {
+                if self.fts.contains(&hit.chunk_id) {
+                    hits.insert(hit.chunk_id.clone(), hit.clone());
+                }
+            }
+            Ok(SignalLists {
+                fts: self.fts.clone(),
+                vector: Vec::new(),
+                fts_scores: HashMap::new(),
+                vector_distances: HashMap::new(),
+                hits,
+            })
+        }
+
+        async fn retrieve_phrase(
+            &self,
+            _corpus_key: &CorpusKey,
+            phrase: &str,
+            limit: usize,
+        ) -> Result<Vec<SearchHit>> {
+            let mut found = Vec::new();
+            for hit in &self.indexed {
+                if hit.text.to_lowercase().contains(phrase) && found.len() < limit {
+                    found.push(hit.clone());
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    fn titled_hit(chunk_id: &str, title: &str, text: &str) -> SearchHit {
+        SearchHit {
+            text: text.into(),
+            search_text: text.into(),
+            structure: Some(crate::indexer::ChunkStructure {
+                title: Some(title.into()),
+                headings: vec![(1, title.into())],
+                generated_navigation: false,
+            }),
+            ..hit(chunk_id, &format!("/repo/wiki/{chunk_id}.md"), 1, 10)
+        }
+    }
+
+    async fn ranked_ids(store: &FakeIndexedStore, query: &str) -> Vec<String> {
+        let result = search_fused(store, &corpus_key(), query, &[], 10)
+            .await
+            .expect("search over a fake store");
+        let mut ids = Vec::new();
+        for hit in result.hits {
+            ids.push(hit.chunk_id);
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_holds_the_queried_identifier_ranks_first_from_outside_the_pool() {
+        let store = FakeIndexedStore {
+            fts: vec!["queues".into(), "depth".into()],
+            indexed: vec![
+                titled_hit("queues", "Queue depth", "The queue has a depth."),
+                SearchHit {
+                    search_text: "Summary: queue-depth\nQueue, depth.".into(),
+                    ..titled_hit("depth", "Depth", "Queue, depth.")
+                },
+                titled_hit("settings", "Settings", "Set `queue-depth` to 4."),
+            ],
+        };
+
+        assert_eq!(ranked_ids(&store, "queue-depth").await[0], "settings");
+    }
+
+    #[tokio::test]
+    async fn a_glossary_entry_answers_a_question_about_its_term_first() {
+        let store = FakeIndexedStore {
+            fts: vec!["lanterns".into(), "usage".into()],
+            indexed: vec![
+                titled_hit("lanterns", "Lanterns", "# Lanterns\n\nList of lanterns."),
+                titled_hit("usage", "Usage", "Hang the lantern."),
+                titled_hit(
+                    "glossary",
+                    "Glossary",
+                    "## Hook\n\nHolds things.\n\n## Lantern\n\nA light.",
+                ),
+            ],
+        };
+
+        assert_eq!(
+            ranked_ids(&store, "What is a lantern?").await[0],
+            "glossary"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_title_equal_to_the_query_beats_a_longer_title_with_better_word_rank() {
+        let store = FakeIndexedStore {
+            fts: vec!["longer".into(), "equal".into()],
+            indexed: vec![
+                titled_hit("longer", "Queue drain operations", "queue drain"),
+                titled_hit("equal", "Queue drain", "queue drain"),
+            ],
+        };
+
+        assert_eq!(ranked_ids(&store, "queue drain").await, ["equal", "longer"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_titled_as_the_query_ranks_first_from_outside_the_pool() {
+        let store = FakeIndexedStore {
+            fts: vec!["body".into()],
+            indexed: vec![
+                titled_hit("body", "Operations", "To drain a queue, use queue drain."),
+                titled_hit("equal", "Queue drain", "# Queue drain\n\nSteps."),
+            ],
+        };
+
+        assert_eq!(ranked_ids(&store, "queue drain").await, ["equal", "body"]);
+    }
+
+    #[test]
+    fn a_file_that_two_corpora_return_ranks_once_and_returns_twice() {
+        let shared = || hit("shared", "/repo/wiki/shared.md", 1, 1);
+        let next = hit("next", "/repo/docs/next.md", 1, 1);
+        let roots = vec![
+            root_signals("wiki", &[("shared", 9.0)], &[], vec![shared()]),
+            root_signals(
+                "docs",
+                &[("shared", 9.0), ("next", 8.0)],
+                &[],
+                vec![shared(), next],
+            ),
+        ];
+
+        let mut got = Vec::new();
+        for hit in fuse_roots(roots, "distinctiveterm", None) {
+            got.push((hit.chunk_id, hit.score));
+        }
+
+        let first = 2.0 / 60.0 + 0.35 / 60.0;
+        assert_eq!(
+            got,
+            [
+                ("shared".to_string(), first),
+                ("shared".to_string(), first),
+                ("next".to_string(), 2.0 / 61.0 + 0.35 / 61.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn different_revisions_of_one_chunk_do_not_share_exact_evidence() {
+        let old = titled_hit("shared", "Operations", "queue depth");
+        let current = titled_hit("shared", "Operations", "queue-depth");
+        let stale = root_signals("wiki", &[("shared", 9.0)], &[], vec![old]);
+        let mut fresh = root_signals("docs", &[], &[], vec![current]);
+        fresh.exact.insert("shared".into(), ExactMatch::Whole);
+
+        let ranked = fuse_roots(vec![stale, fresh], "queue-depth", Some("wiki"));
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].text, "queue-depth");
+        assert_eq!(ranked[1].text, "queue depth");
+        assert!(ranked[0].score > ranked[1].score);
+        assert_eq!(ranked[0].chunk_id, "shared");
+        assert_eq!(ranked[1].chunk_id, "shared");
+    }
+
+    #[test]
+    fn a_page_name_counts_only_when_every_word_is_a_query_term() {
+        let terms = split_terms("lantern cache testing");
+        for (file, expected) in [
+            ("/w/lantern-cache.md", 2),
+            ("/w/12-Lantern_Caches.md", 2),
+            ("/w/lantern/index.md", 1),
+            ("/w/lantern-cache/README.md", 2),
+            ("/w/lantern-cache-errors.md", 0),
+            ("/w/lantern/notes.md", 0),
+            ("/w/2026.md", 0),
+        ] {
+            assert_eq!(
+                matched_name_terms(Path::new(file), &terms),
+                expected,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_name_of_one_word_counts_only_for_a_short_query() {
+        let page = Path::new("/w/lantern.md");
+
+        assert_eq!(
+            matched_name_terms(page, &split_terms("lantern cache testing")),
+            1
+        );
+        assert_eq!(
+            matched_name_terms(page, &split_terms("lantern cache testing errors")),
+            0
+        );
+    }
+
+    #[test]
+    fn equal_term_counts_order_by_relevance_and_never_pass_a_higher_count() {
+        let mut entries = Vec::new();
+        for (chunk_id, count) in [("most", 2.0), ("early", 1.0), ("late", 1.0)] {
+            entries.push(SignalEntry {
+                chunk_id: chunk_id.to_string(),
+                strength: Some(count),
+            });
+        }
+        let scores = HashMap::from([("early".to_string(), 1.0), ("late".to_string(), 90.0)]);
+
+        settle_ties_by_relevance(&mut entries, &scores);
+
+        let mut order = Vec::new();
+        for entry in &entries {
+            order.push((entry.chunk_id.as_str(), entry.strength));
+        }
+        assert_eq!(
+            order,
+            [
+                ("most", Some(2.0)),
+                ("late", Some(1.0)),
+                ("early", Some(1.0))
+            ],
+            "the count must stay comparable with the counts of other roots"
+        );
+    }
+
+    #[test]
+    fn an_equal_title_leads_without_other_evidence_and_a_whole_match_leads_it() {
+        let exact = HashMap::from([
+            ("heading".to_string(), ExactMatch::Partial),
+            ("title".to_string(), ExactMatch::Title),
+        ]);
+        // The best score that the lists without exact evidence can give.
+        let other = RankedList {
+            weight: FTS_WEIGHT
+                + VECTOR_WEIGHT
+                + RIPGREP_WEIGHT
+                + CONTAINS_WEIGHT
+                + 0.5
+                + 0.35
+                + 0.35
+                + FILE_NAME_WEIGHT,
+            chunk_ids: vec!["body".into()],
+        };
+        let mut lists = exact_lists(&exact, &[]).to_vec();
+        lists.push(other.clone());
+        assert_eq!(fuse(&lists, RRF_K)[0].0, "title");
+
+        let exact = HashMap::from([
+            ("glossary".to_string(), ExactMatch::Whole),
+            ("body".to_string(), ExactMatch::Title),
+        ]);
+        let mut lists = exact_lists(&exact, &[]).to_vec();
+        lists.push(other);
+        assert_eq!(fuse(&lists, RRF_K)[0].0, "glossary");
+    }
+
+    #[test]
+    fn a_file_name_ranks_the_best_chunk_of_the_file_once() {
+        let hits = pool(vec![
+            hit("other", "/w/other.md", 1, 1),
+            hit("one", "/w/lantern.md", 1, 1),
+            hit("two", "/w/lantern.md", 2, 2),
+            hit("both", "/w/lantern-cache.md", 1, 1),
+        ]);
+        let baseline = vec![
+            ("other".into(), 4.0),
+            ("one".into(), 3.0),
+            ("two".into(), 2.0),
+            ("both".into(), 1.0),
+        ];
+
+        assert_eq!(
+            named_files(&hits, &split_terms("lantern cache"), &baseline),
+            ["both", "one"]
+        );
+    }
+
     struct UnresolvedRgFixture {
         _root: tempfile::TempDir,
         corpus_key: CorpusKey,
         store: FakeFusionStore,
     }
 
-    fn unresolved_rg_fixture(file_drops: usize, line_drops: usize) -> UnresolvedRgFixture {
+    /// Builds `line_drops` pool files whose matching line is outside the
+    /// lines of their chunk, as after an edit that the index has not seen.
+    fn unresolved_rg_fixture(line_drops: usize) -> UnresolvedRgFixture {
         let root = tempfile::tempdir().expect("ripgrep fixture root");
         let corpus_key = CorpusKey {
             name: "fixtures".into(),
@@ -1862,20 +2398,18 @@ mod tests {
             hit("first", "/outside/first.md", 1, 1),
             hit("second", "/outside/second.md", 1, 1),
         ];
-        for index in 0..file_drops + line_drops {
+        for index in 0..line_drops {
             let path = corpus_key
                 .canonical_root
                 .join(format!("match-{index:03}.md"));
             std::fs::write(&path, "distinctiveterm private matched text\n")
                 .expect("write real ripgrep match");
-            if index >= file_drops {
-                candidates.push(hit(
-                    &format!("range-{index}"),
-                    path.to_str().expect("UTF-8 fixture path"),
-                    2,
-                    3,
-                ));
-            }
+            candidates.push(hit(
+                &format!("range-{index}"),
+                path.to_str().expect("UTF-8 fixture path"),
+                2,
+                3,
+            ));
         }
         let store = FakeFusionStore {
             fts: vec!["first".into(), "second".into()],
@@ -1890,19 +2424,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unresolved_warning_reports_exact_drop_counts_and_truncation() {
-        for (file_drops, line_drops, limit, truncated) in [
-            (2, 0, 10, false),
-            (0, 3, 10, false),
-            (2, 3, 10, false),
-            (2, 0, 2, true),
-            (50, 0, 100, false),
-        ] {
+    async fn unresolved_warning_reports_the_exact_drop_count() {
+        for (line_drops, limit) in [(3, 10), (50, 10)] {
             let UnresolvedRgFixture {
                 _root,
                 corpus_key,
                 store,
-            } = unresolved_rg_fixture(file_drops, line_drops);
+            } = unresolved_rg_fixture(line_drops);
             let result = search_fused(&store, &corpus_key, "distinctiveterm", &[], limit)
                 .await
                 .expect("search with unresolved real ripgrep hits");
@@ -1917,8 +2445,7 @@ mod tests {
             assert_eq!(
                 result.warnings[0].message,
                 format!(
-                    "ripgrep signal produced {} hits but resolved to zero chunks in corpus root {}; dropped_file_not_in_pool={file_drops}, dropped_line_out_of_range={line_drops}, truncated={truncated}",
-                    file_drops + line_drops,
+                    "ripgrep signal produced {line_drops} hits but resolved to zero chunks in corpus root {}; dropped_file_not_in_pool=0, dropped_line_out_of_range={line_drops}, truncated=false",
                     corpus_key.canonical_root.display(),
                 ),
             );
@@ -2011,58 +2538,115 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    /// Files that sort first can use up the hits of the root pass. A pool
+    /// file that sorts last must still get its ripgrep evidence.
     #[tokio::test]
-    async fn file_not_in_pool_only_drops_log_at_debug_and_still_warns_the_caller() {
-        use tracing::instrument::WithSubscriber;
+    async fn files_outside_the_pool_do_not_take_ripgrep_evidence_from_pool_files() {
+        let root = tempfile::tempdir().expect("ripgrep fixture root");
+        let corpus_key = CorpusKey {
+            name: "fixtures".into(),
+            canonical_root: root.path().canonicalize().expect("canonical fixture root"),
+        };
+        for index in 0..100 {
+            let path = corpus_key
+                .canonical_root
+                .join(format!("early-{index:03}.md"));
+            std::fs::write(&path, "distinctiveterm\n").expect("write early file");
+        }
+        let late = corpus_key.canonical_root.join("zz-late.md");
+        std::fs::write(&late, "distinctiveterm\n").expect("write late file");
+        let store = FakeFusionStore {
+            fts: vec!["late".into()],
+            vector: Vec::new(),
+            hits: pool(vec![hit(
+                "late",
+                late.to_str().expect("UTF-8 fixture path"),
+                1,
+                1,
+            )]),
+        };
 
-        let UnresolvedRgFixture {
-            _root,
-            corpus_key,
-            store,
-        } = unresolved_rg_fixture(2, 0);
-        let capture = SearchTraceCapture::new();
         let result = search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
-            .with_subscriber(capture.clone())
             .await
-            .expect("search with pool-gated ripgrep hits");
+            .expect("search with many matching files outside the pool");
 
-        let mut codes = Vec::new();
-        for warning in &result.warnings {
-            codes.push(warning.code.as_str());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(
+            result.hits[0].score,
+            2.0 / 60.0 + 0.5 / 60.0 + 0.35 / 60.0,
+            "full-text, ripgrep and authored evidence"
+        );
+    }
+
+    /// A cut root pass that reaches one early pool file still misses the pool
+    /// files that sort last.
+    #[tokio::test]
+    async fn a_cut_root_pass_mostly_outside_the_pool_reads_the_pool_files() {
+        let root = tempfile::tempdir().expect("ripgrep fixture root");
+        let corpus_key = CorpusKey {
+            name: "fixtures".into(),
+            canonical_root: root.path().canonicalize().expect("canonical fixture root"),
+        };
+        for index in 0..100 {
+            let path = corpus_key
+                .canonical_root
+                .join(format!("early-{index:03}.md"));
+            std::fs::write(&path, "distinctiveterm\n").expect("write early file");
         }
-        assert_eq!(codes, vec!["ripgrep-unresolved"]);
-        let warns = capture.events_at(tracing::Level::WARN);
-        assert!(
-            warns.is_empty(),
-            "pool gating is expected, not a WARN: {warns:?}"
-        );
-        let mut resolved = Vec::new();
-        for fields in capture.events_at(tracing::Level::DEBUG) {
-            if fields.get("message").map(String::as_str) == Some("ripgrep signal resolved") {
-                resolved.push(fields);
-            }
+        let late = corpus_key.canonical_root.join("zz-late.md");
+        std::fs::write(&late, "distinctiveterm and otherterm\n").expect("write late file");
+        let mut candidates = Vec::new();
+        for (chunk_id, path) in [
+            ("early", corpus_key.canonical_root.join("early-000.md")),
+            ("late", late),
+        ] {
+            let path = path.to_str().expect("UTF-8 fixture path");
+            candidates.push(hit(chunk_id, path, 1, 1));
         }
-        assert_eq!(resolved.len(), 1, "{resolved:?}");
-        assert_eq!(
-            resolved[0].get("corpus").map(String::as_str),
-            Some("fixtures")
-        );
-        assert_eq!(
-            resolved[0].get("resolved_chunks").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            resolved[0]
-                .get("dropped_file_not_in_pool")
-                .map(String::as_str),
-            Some("2")
-        );
-        assert_eq!(
-            resolved[0]
-                .get("dropped_line_out_of_range")
-                .map(String::as_str),
-            Some("0")
-        );
+        let store = FakeFusionStore {
+            fts: vec!["early".into(), "late".into()],
+            vector: Vec::new(),
+            hits: pool(candidates),
+        };
+
+        let signals = gather_signals(
+            &store,
+            &corpus_key,
+            "distinctiveterm otherterm",
+            &[],
+            10,
+            None,
+        )
+        .await
+        .expect("signals of a large root");
+
+        let mut ranked = Vec::new();
+        for entry in &signals.rg {
+            ranked.push(entry.chunk_id.as_str());
+        }
+        assert_eq!(ranked, ["late", "early"]);
+    }
+
+    #[test]
+    fn a_failed_pool_pass_warns_and_yields_no_run_to_replace_the_root_pass() {
+        let mut warnings = Vec::new();
+        let failed = Err(crate::common::HallouminateError::Config(
+            "rg exploded".to_string(),
+        ));
+
+        assert!(resolve_pool_run(Ok(failed), &corpus_key(), &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, warning_codes::RIPGREP_FAILED);
+
+        let completed = Ok(ripgrep::RipgrepRun {
+            hits: Vec::new(),
+            truncated: false,
+            elapsed_ms: 1,
+            unparseable: 0,
+        });
+        assert!(resolve_pool_run(Ok(completed), &corpus_key(), &mut warnings).is_some());
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]
@@ -2071,7 +2655,7 @@ mod tests {
             _root,
             corpus_key,
             store: _store,
-        } = unresolved_rg_fixture(0, 0);
+        } = unresolved_rg_fixture(0);
         let capture = SearchTraceCapture::new();
         let mut warnings = Vec::new();
         let failure = Err(crate::common::HallouminateError::Config(
@@ -2092,7 +2676,7 @@ mod tests {
             _root,
             corpus_key,
             store: _store,
-        } = unresolved_rg_fixture(0, 0);
+        } = unresolved_rg_fixture(0);
         let capture = SearchTraceCapture::new();
         let mut warnings = Vec::new();
         let elapsed = tokio::time::timeout(
@@ -2114,37 +2698,34 @@ mod tests {
     async fn line_out_of_range_drops_warn_with_the_corpus() {
         use tracing::instrument::WithSubscriber;
 
-        for (file_drops, line_drops) in [(0, 3), (2, 3)] {
-            let UnresolvedRgFixture {
-                _root,
-                corpus_key,
-                store,
-            } = unresolved_rg_fixture(file_drops, line_drops);
-            let capture = SearchTraceCapture::new();
-            search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
-                .with_subscriber(capture.clone())
-                .await
-                .expect("search with out-of-range ripgrep hits");
+        let UnresolvedRgFixture {
+            _root,
+            corpus_key,
+            store,
+        } = unresolved_rg_fixture(3);
+        let capture = SearchTraceCapture::new();
+        search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
+            .with_subscriber(capture.clone())
+            .await
+            .expect("search with out-of-range ripgrep hits");
 
-            let warns = capture.events_at(tracing::Level::WARN);
-            assert_eq!(warns.len(), 1, "{warns:?}");
-            let warn = &warns[0];
+        let warns = capture.events_at(tracing::Level::WARN);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let warn = &warns[0];
+        assert_eq!(
+            warn.get("message").map(String::as_str),
+            Some("ripgrep signal produced hits but resolved to zero chunks")
+        );
+        for (field, expected) in [
+            ("corpus", "fixtures"),
+            ("rg_hits", "3"),
+            ("dropped_file_not_in_pool", "0"),
+            ("dropped_line_out_of_range", "3"),
+        ] {
             assert_eq!(
-                warn.get("message").map(String::as_str),
-                Some("ripgrep signal produced hits but resolved to zero chunks")
-            );
-            assert_eq!(warn.get("corpus").map(String::as_str), Some("fixtures"));
-            assert_eq!(
-                warn.get("rg_hits"),
-                Some(&(file_drops + line_drops).to_string())
-            );
-            assert_eq!(
-                warn.get("dropped_file_not_in_pool"),
-                Some(&file_drops.to_string())
-            );
-            assert_eq!(
-                warn.get("dropped_line_out_of_range"),
-                Some(&line_drops.to_string())
+                warn.get(field).map(String::as_str),
+                Some(expected),
+                "{field}"
             );
         }
     }
@@ -2194,10 +2775,17 @@ mod tests {
             name: "fixtures".into(),
             canonical_root: root.path().to_path_buf(),
         };
+        let path = root.path().join("a.md");
+        std::fs::write(&path, "unrelated\n").expect("write candidate");
         let store = FakeFusionStore {
             fts: vec!["a".into()],
             vector: Vec::new(),
-            hits: pool(vec![hit_with_search_text("a", "unrelated")]),
+            hits: pool(vec![hit(
+                "a",
+                path.to_str().expect("UTF-8 fixture path"),
+                1,
+                1,
+            )]),
         };
 
         let result = search_fused(
@@ -2227,9 +2815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_pool_early_return_still_surfaces_a_failed_ripgrep_warning() {
-        // Finding 6: the empty-pool early return used to discard rg_res
-        // outright, so a failed/timed-out rg on this path warned nobody.
+    async fn an_empty_pool_does_not_warn_about_an_unused_ripgrep_pass() {
         let root = tempfile::tempdir().expect("tempdir");
         let corpus_key = CorpusKey {
             name: "fixtures".into(),
@@ -2241,6 +2827,7 @@ mod tests {
             hits: HashMap::new(),
         };
 
+        // An unclosed glob class makes any ripgrep pass fail with a warning.
         let result = search_fused(
             &store,
             &corpus_key,
@@ -2251,15 +2838,7 @@ mod tests {
         .await
         .expect("an empty pool must not fail the query");
 
-        assert_eq!(
-            result
-                .warnings
-                .iter()
-                .map(|w| w.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ripgrep-failed"],
-            "a failed ripgrep pass must be reported even when the FTS/vector pool was empty"
-        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         assert!(result.hits.is_empty());
     }
 

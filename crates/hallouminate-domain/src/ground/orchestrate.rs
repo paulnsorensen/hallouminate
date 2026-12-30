@@ -301,35 +301,10 @@ async fn search_root_ranked(
             (None, None)
         }
     };
-    let mut signals = gather_signals(
-        store,
-        corpus_key,
-        query,
-        &corpus.globs,
-        limit,
-        indexed,
-        handle,
-    )
-    .await?;
+    let mut signals =
+        gather_signals(store, corpus_key, query, &corpus.globs, limit, handle).await?;
     signals.warnings.extend(listing_warning);
     let lexical = lexical_fallback_search(corpus_key, query, &eligible, indexed, limit).await;
-    if let Some(unpooled) = &signals.unpooled_files {
-        let mut covered = HashSet::new();
-        for hit in &lexical.hits {
-            covered.insert(hit.file_ref.as_str());
-        }
-        let mut resolved = true;
-        for file in unpooled {
-            if !covered.contains(file.as_str()) {
-                resolved = false;
-            }
-        }
-        if resolved {
-            signals
-                .warnings
-                .retain(|warning| warning.code != "ripgrep-unresolved");
-        }
-    }
     signals.warnings.extend(lexical.warnings);
     Ok(CorpusSearch {
         signals,
@@ -1770,9 +1745,13 @@ mod tests {
         let key_a = CorpusKey::from_configured_root("warnings", root_a);
         let key_b = CorpusKey::from_configured_root("warnings", root_b);
 
-        let mut hit_a = hit_for_timeout_test("a.md", 0.1);
+        let file_a = format!("{root_a}/a.md");
+        let file_b = format!("{root_b}/b.md");
+        std::fs::write(&file_a, "spice\n").expect("write a");
+        std::fs::write(&file_b, "spice\n").expect("write b");
+        let mut hit_a = hit_for_timeout_test(&file_a, 0.1);
         hit_a.corpus_key = key_a.clone();
-        let mut hit_b = hit_for_timeout_test("b.md", 0.2);
+        let mut hit_b = hit_for_timeout_test(&file_b, 0.2);
         hit_b.corpus_key = key_b.clone();
         let store = FakeChunkStore {
             hits: vec![hit_a, hit_b],
@@ -2453,7 +2432,16 @@ mod tests {
             let without = store
                 .without_handle
                 .load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!((with, without), (1, 0), "{match_mode:?} reuses the handle");
+            // Ranked also scans for headings equal to the query.
+            let reads = match match_mode {
+                GroundMatch::Ranked => 2,
+                GroundMatch::Phrase => 1,
+            };
+            assert_eq!(
+                (with, without),
+                (reads, 0),
+                "{match_mode:?} reuses the handle"
+            );
         }
     }
 

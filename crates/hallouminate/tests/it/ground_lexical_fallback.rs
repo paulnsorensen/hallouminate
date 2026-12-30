@@ -306,7 +306,7 @@ async fn ground_lexical_fallback_ranks_below_fused_hits_of_other_corpora() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ground_lexical_fallback_clears_ripgrep_unresolved_when_it_covers_the_unpooled_file() {
+async fn ground_lexical_fallback_is_the_only_warning_for_a_fresh_unindexed_file() {
     let _guard = LANCE_WRITE_LOCK.lock().await;
     let store_dir = tempfile::tempdir().expect("store dir");
     let corpus_dir = tempfile::tempdir().expect("corpus dir");
@@ -334,12 +334,12 @@ async fn ground_lexical_fallback_clears_ripgrep_unresolved_when_it_covers_the_un
     assert_eq!(
         warning_codes(&response),
         vec!["lexical-fallback"],
-        "a covered unpooled file leaves no stale ripgrep-unresolved warning"
+        "a file that only the fallback covers raises no ripgrep warning"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ground_lexical_fallback_keeps_ripgrep_unresolved_for_files_it_cannot_cover() {
+async fn ground_raises_no_ripgrep_warning_for_a_file_the_corpus_excludes() {
     let _guard = LANCE_WRITE_LOCK.lock().await;
     let store_dir = tempfile::tempdir().expect("store dir");
     let corpus_dir = tempfile::tempdir().expect("corpus dir");
@@ -360,10 +360,10 @@ async fn ground_lexical_fallback_keeps_ripgrep_unresolved_for_files_it_cannot_co
 
     let response = ground(&[corpus], &store, None).await;
 
-    assert_eq!(
-        warning_codes(&response),
-        vec!["ripgrep-unresolved"],
-        "the excluded file is not fallback-eligible, so the genuine failure stays"
+    assert!(
+        warning_codes(&response).is_empty(),
+        "an excluded file is not a missed result: {:?}",
+        warning_codes(&response)
     );
     assert!(!doc_names(&response).contains(&"excluded.md".to_string()));
 }
