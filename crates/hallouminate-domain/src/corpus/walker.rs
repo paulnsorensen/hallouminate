@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 use crate::common::{
     CorpusConfig, CorpusKey, FileRef, HallouminateError, Mtime, Result, epoch_millis, expand_tilde,
@@ -67,6 +68,8 @@ fn owning_root<'a>(file: &Path, roots: &'a [ScanRoot]) -> Option<&'a ScanRoot> {
     }
     owner
 }
+
+/// Returns the files that `corpus` selects, sorted by path.
 pub fn scan(corpus: &CorpusConfig) -> Result<Vec<ScannedFile>> {
     let include = build_globset(&corpus.globs)?;
     let exclude = build_globset(&corpus.exclude)?;
@@ -88,6 +91,7 @@ pub fn scan(corpus: &CorpusConfig) -> Result<Vec<ScannedFile>> {
             &mut out,
         )?;
     }
+    out.sort_by(|left, right| left.file.as_path().cmp(right.file.as_path()));
     Ok(out)
 }
 
@@ -173,6 +177,37 @@ fn excluded_directories(exclude: &[String]) -> Result<Option<GlobSet>> {
     build_globset(&directories)
 }
 
+/// The regular files that `builder` reaches, in no fixed order.
+///
+/// Several threads walk the tree, because one thread spends most of the time
+/// waiting for directory reads.
+fn walk_files(builder: &WalkBuilder) -> Result<Vec<ignore::DirEntry>> {
+    let walked = Mutex::new((Vec::new(), None));
+    builder.build_parallel().run(|| {
+        Box::new(|entry| {
+            let mut walked = walked.lock().unwrap_or_else(PoisonError::into_inner);
+            let (files, failure) = &mut *walked;
+            match entry {
+                Ok(entry) => {
+                    if entry.file_type().is_some_and(|kind| kind.is_file()) {
+                        files.push(entry);
+                    }
+                    WalkState::Continue
+                }
+                Err(error) => {
+                    *failure = Some(error);
+                    WalkState::Quit
+                }
+            }
+        })
+    });
+    let (files, failure) = walked.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(error) = failure {
+        return Err(HallouminateError::Indexer(format!("walk error: {error}")));
+    }
+    Ok(files)
+}
+
 /// Walk `root.configured_path`, keeping only files owned by `root` itself
 /// (deeper overlapping roots claim their own descendants on their own walk).
 /// Applies traversal filters (gitignore, opt-in) but not include/exclude —
@@ -196,14 +231,7 @@ fn walk_owned_entries(
     }
     let base = match_base(root);
     let mut out = Vec::new();
-    for entry in builder.build() {
-        let entry = entry.map_err(|e| HallouminateError::Indexer(format!("walk error: {e}")))?;
-        let Some(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
+    for entry in walk_files(&builder)? {
         // The walk follows no links, so only the root itself can need
         // resolution, and that happened once in `configured_roots`.
         let Ok(below_root) = entry.path().strip_prefix(&root.configured_path) else {
