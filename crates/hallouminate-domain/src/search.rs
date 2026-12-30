@@ -214,9 +214,9 @@ pub trait ChunkRetrieval: Send + Sync {
     ///
     /// The caller passes `topic` lowercased and collapsed, as for
     /// [`retrieve_phrase`](ChunkRetrieval::retrieve_phrase), without a plural
-    /// `s`. A heading matches when only an `s` or punctuation follows the
-    /// topic. The default finds only headings that start with `#`, and also
-    /// returns longer headings.
+    /// `s`. Stores can match different word separators. The caller checks
+    /// the parsed heading. The default finds only headings that start with
+    /// `#`, and also returns longer headings.
     async fn retrieve_heading_in(
         &self,
         corpus_key: &CorpusKey,
@@ -591,7 +591,7 @@ fn fuse_together(
     let mut rg = Vec::new();
     let mut contains = Vec::new();
     let mut exact = HashMap::new();
-    let mut hits = HashMap::new();
+    let mut hits: HashMap<String, SearchHit> = HashMap::new();
     let mut copies: HashMap<String, Vec<SearchHit>> = HashMap::new();
     for (root, signals) in roots.into_iter().enumerate() {
         let RootSignals {
@@ -605,6 +605,35 @@ fn fuse_together(
             warnings: _,
         } = signals;
         let priority = priority_corpus == Some(corpus.as_str());
+        // IDs identify a path and ordinal, not a revision. Two roots can
+        // index the same file at different times.
+        let mut keys = HashMap::new();
+        for (chunk_id, hit) in root_hits {
+            let mut version = 0;
+            loop {
+                let key = format!("{version}/{chunk_id}");
+                match hits.entry(key.clone()) {
+                    Entry::Occupied(first) => {
+                        let first = first.get();
+                        if first.text != hit.text
+                            || first.search_text != hit.search_text
+                            || first.structure != hit.structure
+                            || first.line_start != hit.line_start
+                            || first.line_end != hit.line_end
+                        {
+                            version += 1;
+                            continue;
+                        }
+                        copies.entry(key.clone()).or_default().push(hit);
+                    }
+                    Entry::Vacant(free) => {
+                        free.insert(hit);
+                    }
+                }
+                keys.insert(chunk_id, key);
+                break;
+            }
+        }
         for (merged, list) in [
             (&mut fts, root_fts),
             (&mut vector, root_vector),
@@ -613,8 +642,11 @@ fn fuse_together(
         ] {
             for (rank, entry) in list.into_iter().enumerate() {
                 let SignalEntry { chunk_id, strength } = entry;
+                let Some(key) = keys.get(&chunk_id) else {
+                    continue;
+                };
                 merged.push(MergedEntry {
-                    key: chunk_id,
+                    key: key.clone(),
                     strength,
                     priority,
                     rank,
@@ -623,19 +655,9 @@ fn fuse_together(
             }
         }
         for (chunk_id, rating) in root_exact {
-            let best = exact.entry(chunk_id).or_insert(rating);
-            *best = rating.max(*best);
-        }
-        // Two corpora can select the same file. Its chunks then carry the
-        // same chunk_id, rank once, and return once for each corpus.
-        for (chunk_id, hit) in root_hits {
-            match hits.entry(chunk_id) {
-                Entry::Occupied(first) => {
-                    copies.entry(first.key().clone()).or_default().push(hit);
-                }
-                Entry::Vacant(free) => {
-                    free.insert(hit);
-                }
+            if let Some(key) = keys.remove(&chunk_id) {
+                let best = exact.entry(key).or_insert(rating);
+                *best = rating.max(*best);
             }
         }
     }
@@ -2139,7 +2161,10 @@ mod tests {
             fts: vec!["queues".into(), "depth".into()],
             indexed: vec![
                 titled_hit("queues", "Queue depth", "The queue has a depth."),
-                titled_hit("depth", "Depth", "Queue, depth, queue, depth."),
+                SearchHit {
+                    search_text: "Summary: queue-depth\nQueue, depth.".into(),
+                    ..titled_hit("depth", "Depth", "Queue, depth.")
+                },
                 titled_hit("settings", "Settings", "Set `queue-depth` to 4."),
             ],
         };
@@ -2222,6 +2247,23 @@ mod tests {
                 ("next".to_string(), 2.0 / 61.0 + 0.35 / 61.0),
             ]
         );
+    }
+
+    #[test]
+    fn different_revisions_of_one_chunk_do_not_share_exact_evidence() {
+        let old = titled_hit("shared", "Operations", "queue depth");
+        let current = titled_hit("shared", "Operations", "queue-depth");
+        let stale = root_signals("wiki", &[("shared", 9.0)], &[], vec![old]);
+        let mut fresh = root_signals("docs", &[], &[], vec![current]);
+        fresh.exact.insert("shared".into(), ExactMatch::Whole);
+
+        let ranked = fuse_roots(vec![stale, fresh], "queue-depth", Some("wiki"));
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].text, "queue-depth");
+        assert_eq!(ranked[1].text, "queue depth");
+        assert!(ranked[0].score > ranked[1].score);
+        assert_eq!(ranked[0].chunk_id, "shared");
+        assert_eq!(ranked[1].chunk_id, "shared");
     }
 
     #[test]
@@ -2773,7 +2815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_pool_runs_no_ripgrep_pass() {
+    async fn an_empty_pool_does_not_warn_about_an_unused_ripgrep_pass() {
         let root = tempfile::tempdir().expect("tempdir");
         let corpus_key = CorpusKey {
             name: "fixtures".into(),

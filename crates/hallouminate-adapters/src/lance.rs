@@ -3072,9 +3072,9 @@ impl LanceStore {
     }
 
     /// Retrieves up to `limit` chunks of one corpus key whose title or a
-    /// heading above or inside them is `topic`, in scan order. An `s` or
-    /// punctuation can follow the topic. The caller passes `topic` in
-    /// lowercase.
+    /// heading above or inside them can match the lowercase `topic`.
+    /// Separators between words can differ. An `s` or punctuation can
+    /// follow the topic.
     ///
     /// The scan reads the parsed `structure` column, so it covers every
     /// Markdown heading form and no example inside a code block. The test
@@ -3093,22 +3093,31 @@ impl LanceStore {
         if !self.has_text_index().await? {
             return Ok(Vec::new());
         }
-        let quoted = serde_json::to_string(topic)
-            .map_err(|error| HallouminateError::Search(format!("encode heading: {error}")))?;
-        let opening = quoted.strip_suffix('"').unwrap_or(&quoted);
-        let mut pattern = String::new();
-        for ch in opening.chars() {
-            if ch.is_alphanumeric() {
-                pattern.push(ch);
-            } else {
-                // A code point never acts as a regex metacharacter.
-                pattern.push_str(&format!("\\x{{{:x}}}", u32::from(ch)));
+        // Only literal word characters enter the pattern. The domain checks
+        // the parsed heading before rating a candidate.
+        let mut anchor = "";
+        let separator = r#"(?:[^\w"\\]|\\[bfnrt"\\]|\\u00[01][0-9a-f])"#;
+        let mut pattern = String::from("[:,]\"");
+        for word in topic.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+            if word.is_empty() {
+                continue;
             }
+            if !anchor.is_empty() {
+                pattern.push_str(separator);
+                pattern.push('+');
+            }
+            if word.len() > anchor.len() {
+                anchor = word;
+            }
+            pattern.push_str(word);
+        }
+        if anchor.is_empty() {
+            return Ok(Vec::new());
         }
         let filter = format!(
             "strpos(lower(structure), '{}') > 0 \
-             AND regexp_like(lower(structure), '{pattern}s?[^\"\\w]*\"[,\\]}}]')",
-            escape_sql_str(opening)
+             AND regexp_like(lower(structure), '{pattern}s?{separator}*\"[,\\]}}]')",
+            escape_sql_str(anchor)
         );
         self.filtered_hits(corpus_key, "heading_scan", &filter, limit, scope)
             .await
@@ -6664,6 +6673,17 @@ schema_version = 1
             "The title of `a.b` (v1)",
             "a.b",
             "axb",
+            "Queue   drain",
+            "Queue-drain",
+            "Queue — drain?",
+            "Queue drain guide",
+            "Queueing drain",
+            "Queuedrain",
+            "Prefix \"Queue-drain\", extra",
+            "Queue-drain\", extra",
+            "Queue\tdrain",
+            "Queue\u{c}drain",
+            "Queue\u{1f}drain",
         ];
         let mut file = synthetic_prepared("/tmp/headings.md", headings.len());
         for (chunk, heading) in file.chunks.iter_mut().zip(headings) {
@@ -6679,11 +6699,21 @@ schema_version = 1
         store.apply_batch(vec![file]).await.expect("apply batch");
 
         // `title` is also a key of the stored structure, which must not match.
+        let variants = vec![
+            "Queue   drain",
+            "Queue-drain",
+            "Queue — drain?",
+            "Queue\tdrain",
+            "Queue\u{c}drain",
+            "Queue\u{1f}drain",
+        ];
         for (topic, expected) in [
             ("index", vec!["Index"]),
             ("indexe", vec!["Indexes?"]),
             ("a.b", vec!["a.b"]),
             ("title", vec![]),
+            ("queue drain", variants.clone()),
+            ("queue-drain", variants),
         ] {
             let hits = store
                 .retrieve_heading_in(&docs_key(), topic, 10, None)

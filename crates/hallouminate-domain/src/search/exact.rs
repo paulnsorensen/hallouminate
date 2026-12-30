@@ -15,7 +15,7 @@ use crate::common::{CorpusKey, Result};
 use crate::corpus::collect_heading_text;
 use crate::indexer::SearchHit;
 
-use super::phrase::collapse_whitespace;
+use super::phrase::{body_occurrence_count, collapse_whitespace};
 use super::terms::split_terms;
 use super::{ChunkRetrieval, RootHandle};
 
@@ -102,16 +102,14 @@ impl ExactQuery {
     /// Rates one chunk, or returns `None` when it holds no exact match.
     pub(super) fn rate(&self, hit: &SearchHit) -> Option<ExactMatch> {
         let mut best = None;
-        if !self.identifiers.is_empty() {
-            let text = hit.search_text.to_lowercase();
-            for identifier in &self.identifiers {
-                if text.contains(identifier.as_str()) {
-                    best = Some(if self.sole_identifier {
-                        ExactMatch::Whole
-                    } else {
-                        ExactMatch::Partial
-                    });
-                }
+        for identifier in &self.identifiers {
+            if body_occurrence_count(&hit.text, identifier) > 0 {
+                best = Some(if self.sole_identifier {
+                    ExactMatch::Whole
+                } else {
+                    ExactMatch::Partial
+                });
+                break;
             }
         }
         let Some(topic) = &self.topic else {
@@ -170,7 +168,8 @@ pub(super) async fn retrieve_exact(
 
     let mut found = HashMap::new();
     let mut distinctive = Vec::new();
-    for (identifier, hits) in identifiers.into_iter().zip(scanned) {
+    for (identifier, mut hits) in identifiers.into_iter().zip(scanned) {
+        hits.retain(|hit| body_occurrence_count(&hit.text, &identifier) > 0);
         if hits.len() > limit {
             continue;
         }

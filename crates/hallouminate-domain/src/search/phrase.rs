@@ -214,7 +214,7 @@ fn occurrence_count(text: &str, needle: &str) -> usize {
 /// Counts the occurrences of `needle` in the chunk body. The count skips
 /// footnote definitions, the breadcrumb, and the file summary, so a phrase
 /// that only the summary holds does not count for every chunk of the file.
-fn body_occurrence_count(text: &str, needle: &str) -> usize {
+pub(super) fn body_occurrence_count(text: &str, needle: &str) -> usize {
     if !text.contains("[^") {
         return occurrence_count(text, needle);
     }
