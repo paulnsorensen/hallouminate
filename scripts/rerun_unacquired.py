@@ -24,6 +24,7 @@ ANNOTATION = (
 )
 CI = ".github/workflows/ci.yml"
 NIGHTLY = ".github/workflows/nightly.yml"
+NIGHTLY_INSTALL = "Install published nightly on Ubuntu"
 WORKFLOWS = {CI: "CI", NIGHTLY: "Nightly (main)"}
 EVENTS = {"push", "schedule", "workflow_dispatch"}
 # Workflow path -> the job that only repeats the result of other jobs, and the
@@ -158,8 +159,9 @@ def decide(
         return Decision(SKIP, "its commit is no longer the head of main")
     if run["run_number"] < newest_nightly:
         return Decision(SKIP, "a newer nightly run exists")
-    # All jobs: the published version contains the attempt number.
-    return Decision(RERUN_ALL, f"lost: {quoted(lost)}")
+    # A writer needs a fresh attempt and the release retry guard.
+    action = RERUN_FAILED if lost == [NIGHTLY_INSTALL] else RERUN_ALL
+    return Decision(action, f"lost: {quoted(lost)}")
 
 
 def evaluate(run: dict, repo: str, github: GitHub) -> Decision:
@@ -181,9 +183,12 @@ def evaluate(run: dict, repo: str, github: GitHub) -> Decision:
     }
     head_sha = newest_nightly = None
     if workflow_path(run) == NIGHTLY:
-        # A rerun uses the original workflow, not today's main. Its job name
-        # identifies the guarded revision even when no runner took that job.
-        if not any(
+        # A later install-only attempt has no prepare job. Its unique name
+        # identifies the read-only job; all writer attempts still need the guard.
+        install_only = (
+            run["run_attempt"] > 1 and len(jobs) == 1 and jobs[0]["name"] == NIGHTLY_INSTALL
+        )
+        if not install_only and not any(
             job["name"] == "Guard retries and prepare nightly release" for job in jobs
         ):
             return Decision(SKIP, "the nightly workflow lacks the retry guard")

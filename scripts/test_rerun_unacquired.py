@@ -7,7 +7,9 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from textwrap import dedent
 from unittest.mock import patch
 
@@ -20,6 +22,7 @@ RUNS = json.loads((ROOT / "scripts/testdata/unacquired_runs.json").read_text())
 REPO = "paulnsorensen/hallouminate"
 HEAD = "3a71fdb58edf059b7bb83f71eddf1641f358a7e1"
 PREPARE = "Guard retries and prepare nightly release"
+INSTALL = "Install published nightly on Ubuntu"
 NIGHTLY = (ROOT / subject.NIGHTLY).read_text()
 
 
@@ -162,6 +165,59 @@ class Main(unittest.TestCase):
         )
         self.assertIn("51062068649", output)
 
+    def test_sweep_retries_only_the_lost_install_job(self) -> None:
+        run_id = "52263605197"
+        endpoint = f"repos/{REPO}/actions/runs/{run_id}/rerun-failed-jobs"
+        for attempt, posts, reason in [
+            (1, [endpoint], "rerun failed jobs"),
+            (2, [endpoint], "rerun failed jobs"),
+            (3, [], "attempt limit reached"),
+        ]:
+            with self.subTest(attempt=attempt):
+                github = FakeGitHub(run_id)
+                record = github.records[run_id]
+                record["run"]["run_attempt"] = attempt
+                record["jobs"][0]["name"] = INSTALL
+                if attempt == 1:
+                    record["jobs"].append({"name": "publish", "conclusion": "success"})
+                else:
+                    record["jobs"] = record["jobs"][:1]
+                code, output = run_main(github)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(github.posts, posts, output)
+                self.assertIn(reason, output)
+
+    def test_sweep_does_not_retry_a_stale_or_failed_install(self) -> None:
+        for state, reason in [
+            ({"head_sha": "b" * 40}, "head of main"),
+            ({"run_number": 572}, "a newer nightly run exists"),
+            ({}, "no job was lost"),
+        ]:
+            with self.subTest(state=state):
+                github = FakeGitHub("52263605197", "52248321009")
+                record = github.records["52263605197"]
+                record["run"].update(state)
+                github.records["52248321009"]["run"]["run_number"] = 573
+                record["run"]["run_attempt"] = 2
+                record["jobs"] = record["jobs"][:1]
+                record["jobs"][0]["name"] = INSTALL
+                if not state:
+                    record["jobs"][0].update(conclusion="failure", runner_id=42)
+                code, output = run_main(github, "--run-id", "52263605197")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(github.posts, [])
+                self.assertIn(reason, output)
+
+    def test_sweep_keeps_full_retries_for_the_publisher(self) -> None:
+        run_id = "52263605197"
+        github = FakeGitHub(run_id)
+        record = github.records[run_id]
+        record["jobs"][0]["name"] = "publish"
+        record["jobs"].append({"name": INSTALL, "conclusion": "skipped"})
+        code, output = run_main(github)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(github.posts, [f"repos/{REPO}/actions/runs/{run_id}/rerun"])
+
     @patch.object(subject, "datetime")
     def test_sweep_respects_the_age_cutoff_for_both_workflows(self, clock):
         clock.now.return_value = datetime.fromisoformat("2026-12-29T10:15:30Z")
@@ -187,12 +243,20 @@ class Main(unittest.TestCase):
                     )
 
     def test_sweep_skips_an_unguarded_nightly_even_at_main_head(self):
-        github = FakeGitHub("52263605197")
-        github.records["52263605197"]["jobs"][-1]["name"] = "prepare-release"
-        code, output = run_main(github)
-        self.assertEqual(code, 0)
-        self.assertEqual(github.posts, [])
-        self.assertIn("retry guard", output)
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                github = FakeGitHub("52263605197")
+                record = github.records["52263605197"]
+                if attempt == 1:
+                    record["jobs"][-1]["name"] = "prepare-release"
+                else:
+                    record["run"]["run_attempt"] = attempt
+                    record["jobs"] = record["jobs"][:1]
+                    record["jobs"][0]["name"] = "publish-and-smoke (ubuntu-latest)"
+                code, output = run_main(github)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(github.posts, [])
+                self.assertIn("retry guard", output)
 
     def test_dry_run_reruns_nothing(self):
         github = FakeGitHub("52317384153", "52263605197")
@@ -355,11 +419,12 @@ class Workflows(unittest.TestCase):
             NIGHTLY,
         )
         self.assertIn(
-            "  publish-and-smoke:\n    needs: [prepare-release, build]\n", NIGHTLY
+            "  publish:\n    needs: [prepare-release, build]\n", NIGHTLY
         )
 
     def test_rerun_of_failed_jobs_only_stops_before_every_write(self):
-        writers = NIGHTLY.split("\n  build:\n")[1].split("\n  publish-and-smoke:\n")
+        release = NIGHTLY.split("\n  install-nightly:\n")[0]
+        writers = release.split("\n  build:\n")[1].split("\n  publish:\n")
         self.assertEqual(len(writers), 2)
         for job in writers:
             first = job.split("    steps:\n")[1].split("\n      - uses:")[0]
@@ -377,6 +442,87 @@ class Workflows(unittest.TestCase):
                         capture_output=True,
                     )
                     self.assertEqual(result.returncode, code, result.stdout)
+
+    def test_install_is_read_only_and_pins_the_version_returned_by_publish(self) -> None:
+        self.assertIn("\n  install-nightly:\n", NIGHTLY)
+        publish, install = NIGHTLY.split("\n  publish:\n")[1].split("\n  install-nightly:\n")
+        self.assertEqual(NIGHTLY.count("os: macos-latest\n"), 1)
+        self.assertIn("target: aarch64-apple-darwin\n            os: macos-latest\n", NIGHTLY)
+        self.assertIn("    runs-on: ubuntu-latest\n", publish)
+        self.assertIn("    name: " + INSTALL + "\n", install)
+        self.assertIn("    needs: publish\n", install)
+        self.assertIn("    runs-on: ubuntu-latest\n", install)
+        self.assertIn("    permissions: {}\n", install)
+        self.assertIn("      - name: Publish (idempotent)\n        id: publish\n", publish)
+        self.assertIn("    version: ${{ steps.publish.outputs.version }}\n", publish)
+        self.assertIn("    VERSION: ${{ needs.publish.outputs.version }}\n", install)
+
+        version = "0.0.0-experimental.582.1"
+        package = "@paulnsorensen/hallouminate-nightly"
+        publish_script = dedent(publish.rsplit("        run: |\n", 1)[1])
+        install_script = dedent(install.rsplit("        run: |\n", 1)[1])
+        npm = """
+        npm() {
+            case "$1:$PRIOR_PUBLISH" in
+                view:yes) echo "$VERSION" ;;
+                view:*) echo "$VIEW_ERROR" >&2; return 1 ;;
+                publish:*) echo "$*"; return "$PUBLISH_EXIT" ;;
+                *) echo "$*" ;;
+            esac
+        }
+        """
+        npx = """
+        npx() {
+            echo "$*" >&2
+            [ "$INSTALL_OK" = yes ] || return 1
+            echo "hallouminate 0.1.0 (nightly)"
+        }
+        sleep() { :; }
+        """
+        env = {"PATH": os.environ["PATH"], "PKG": package}
+        with TemporaryDirectory() as tmp:
+            bash = partial(subprocess.run, cwd=tmp, check=False, text=True, capture_output=True)
+            published = ""
+            for prior, error, publish_exit, expect_publish, success in [
+                ("yes", "", "0", False, True),
+                ("no", "E404", "0", True, True),
+                ("no", "E403", "0", False, False),
+                ("no", "E404", "1", True, False),
+            ]:
+                with self.subTest(prior=prior, view_error=error, publish_exit=publish_exit):
+                    step_output = Path(tmp) / f"output-{prior}-{error}-{publish_exit}"
+                    step_output.touch()
+                    result = bash(
+                        ["bash", "-c", dedent(npm) + publish_script],
+                        env=dict(
+                            env,
+                            VERSION=version,
+                            PRIOR_PUBLISH=prior,
+                            VIEW_ERROR=error,
+                            PUBLISH_EXIT=publish_exit,
+                            GITHUB_OUTPUT=str(step_output),
+                        ),
+                    )
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                    self.assertEqual("pkg set version=" in result.stdout, expect_publish)
+                    self.assertEqual("publish --tag latest" in result.stdout, expect_publish)
+                    output = step_output.read_text()
+                    self.assertEqual(output, f"version={version}\n" if success else "")
+                    if success and expect_publish:
+                        published = output.removeprefix("version=").strip()
+            for output, install_ok, code, calls in [
+                (published, "yes", 0, 1),
+                (published, "no", 1, 30),
+                ("", "yes", 1, 0),
+            ]:
+                with self.subTest(output=output, install_ok=install_ok):
+                    result = bash(
+                        ["bash", "-c", dedent(npx) + install_script],
+                        env=dict(env, VERSION=output, GITHUB_RUN_ATTEMPT="2", INSTALL_OK=install_ok),
+                    )
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                    requests = [line for line in result.stdout.splitlines() if line.startswith("--yes")]
+                    self.assertEqual(requests, [f"--yes {package}@{version} --version"] * calls)
 
 
 if __name__ == "__main__":
