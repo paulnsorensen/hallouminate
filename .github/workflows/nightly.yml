@@ -37,6 +37,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   NIGHTLY_TAG: nightly
+  PKG: "@paulnsorensen/hallouminate-nightly"
 
 jobs:
   # Upsert the rolling prerelease first so the matrix jobs only upload assets
@@ -116,7 +117,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       # Every nightly keeps the same CARGO_PKG_VERSION. The daemon Ping reports
       # this ID instead, so a new nightly `serve` replaces an older nightly
-      # daemon. Keep it equal to the npm VERSION in publish-and-smoke.
+      # daemon. Keep it equal to the npm VERSION in publish.
       HALLOUMINATE_BUILD_ID: 0.0.0-experimental.${{ github.run_number }}.${{ github.run_attempt }}
       # Release marker: keeps the installed default data, cache, state, and
       # socket paths. Builds without it use hallouminate-dev directories.
@@ -224,26 +225,15 @@ jobs:
           gh release upload "$NIGHTLY_TAG" \
             "${stage}.tar.xz" "${stage}.tar.xz.sha256" --clobber
 
-  # Publish + smoke in ONE job definition (no cross-job handoff to race).
-  # Every matrix leg derives the same version string from run_number +
-  # run_attempt, so the smoke test pins the EXACT version instead of
-  # resolving the `latest` dist-tag (which raced npm's read-after-write
-  # replication and failed with ETARGET). Only the ubuntu leg publishes.
-  # Re-runs never conflict because VERSION embeds run_attempt — each re-run
-  # mints a fresh version; the publish guard below is cheap defense only.
-  # Both legs then retry the pinned npx install until the registry serves it.
-  publish-and-smoke:
+  publish:
     needs: [prepare-release, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write # OIDC trusted publishing — no NPM_TOKEN secret needed
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
     env:
-      PKG: "@paulnsorensen/hallouminate-nightly"
       VERSION: 0.0.0-experimental.${{ github.run_number }}.${{ github.run_attempt }}
     steps:
       - name: Require a guarded attempt
@@ -263,7 +253,7 @@ jobs:
           node-version: 26 # bundled npm (>= 11.5.1) satisfies OIDC trusted publishing
       # This package IS the nightly channel, so its newest build is `latest`.
       - name: Publish (idempotent)
-        if: matrix.os == 'ubuntu-latest'
+        id: publish
         working-directory: ./npm-nightly
         run: |
           set -euo pipefail
@@ -271,30 +261,44 @@ jobs:
           # (network, auth) fails loudly instead of falling through to publish.
           if npm view "${PKG}@${VERSION}" version >/dev/null 2>view-err.txt; then
             echo "${PKG}@${VERSION} already published — skipping"
-            exit 0
-          fi
-          if ! grep -q "E404" view-err.txt; then
+          elif grep -q "E404" view-err.txt; then
+            npm pkg set version="$VERSION"
+            npm publish --tag latest --access public
+          else
             echo "npm view failed for a non-404 reason:"
             cat view-err.txt
             exit 1
           fi
-          npm pkg set version="$VERSION"
-          npm publish --tag latest --access public
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  install-nightly:
+    name: Install published nightly on Ubuntu
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      # Failed-jobs-only retries retain this output from the successful publish.
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
       - name: Smoke test pinned nightly version
         shell: bash
-        # Stream postinstall output to the foreground so an install failure is
-        # visible in the log instead of npm's hidden debug file. prefer-online
-        # keeps retries from replaying a cached registry miss. The macOS leg
-        # has nothing to wait on except the ubuntu publish; the retry loop IS
-        # the synchronization. The budget is 30 attempts 30 seconds apart
-        # (about 15 minutes): in run 478 the registry served the version only
-        # 5 minutes 9 seconds after `npm publish` returned, so 10 attempts
-        # (about 4.5 minutes) failed with ETARGET.
+        # Prefer online reads so npm does not replay a cached miss. Run the
+        # postinstall in the foreground so failures appear in the log.
+        # In run 478 the registry took over 5 minutes to serve the version.
+        # Allow 30 attempts, 30 seconds apart.
         env:
           npm_config_foreground_scripts: "true"
           npm_config_prefer_online: "true"
         run: |
           set -euo pipefail
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::The publish job did not report a nightly version."
+            exit 1
+          fi
           attempts=30
           for attempt in $(seq 1 "$attempts"); do
             set +e
