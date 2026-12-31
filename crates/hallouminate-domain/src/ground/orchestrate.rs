@@ -1745,13 +1745,13 @@ mod tests {
         let key_a = CorpusKey::from_configured_root("warnings", root_a);
         let key_b = CorpusKey::from_configured_root("warnings", root_b);
 
-        let file_a = format!("{root_a}/a.md");
-        let file_b = format!("{root_b}/b.md");
+        let file_a = key_a.canonical_root.join("a.md");
+        let file_b = key_b.canonical_root.join("b.md");
         std::fs::write(&file_a, "spice\n").expect("write a");
         std::fs::write(&file_b, "spice\n").expect("write b");
-        let mut hit_a = hit_for_timeout_test(&file_a, 0.1);
+        let mut hit_a = hit_for_timeout_test(file_a.to_str().expect("utf-8 file a"), 0.1);
         hit_a.corpus_key = key_a.clone();
-        let mut hit_b = hit_for_timeout_test(&file_b, 0.2);
+        let mut hit_b = hit_for_timeout_test(file_b.to_str().expect("utf-8 file b"), 0.2);
         hit_b.corpus_key = key_b.clone();
         let store = FakeChunkStore {
             hits: vec![hit_a, hit_b],
