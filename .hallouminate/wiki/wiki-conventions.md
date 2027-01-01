@@ -37,12 +37,47 @@ case. No spaces, no capitals, no extensions other than `.md`. The file
 stem is what other wiki pages link to and what shows up in `ground`
 outline paths.
 
+## Search frontmatter on every new page
+
+Every new wiki page opens with four frontmatter keys from the Open
+Knowledge Format: `type`, `title`, `description` and `tags`. Search uses
+the last three to find the page. `type` is for other readers of the
+format; hallouminate ignores it.[^authoring]
+
+```markdown
+---
+type: Decision
+title: "Page leases"
+description: "A page lease expires after 30 seconds, so a crashed writer cannot block a page."
+tags: [mutex, stale lock, concurrency]
+---
+# Page leases
+```
+
+- `title` is the same text as the H1, and the H1 stays. Each one counts as
+  the page title in search.
+- `description` is one sentence that states the conclusion of the page. In
+  the page summary, which holds 280 characters, `title` and `description`
+  replace the H1 and the first paragraph. A vague description hurts search.
+- `tags` are words that a reader would search for and that the page text
+  does not use. Search reads the leading tags that fit in 120 characters.
+- `type` is one of `Architecture`, `Decision`, `Convention`, `Workflow`,
+  `Gotcha`, `Source`, `Goal` (roadmap goals only) or `Reference`.
+- Put `title` and `description` in double quotes. Write each key once: if
+  one of the three search keys appears twice, indexing ignores all three,
+  and `add_markdown` does not warn.[^frontmatter]
+- `index.md` and `log.md` do not get the keys. They are navigation and a
+  journal, and must not outrank topic pages.
+
+An edit of an old page does not add these keys. If the page has them, keep
+them correct.
+
 ## Optional frontmatter (lifecycle + provenance)
 
-A page **may** open with a YAML frontmatter block: a leading `---`
-fence on line 1, key/value lines, then a closing `---` fence. It
-carries lifecycle and provenance metadata and is entirely optional —
-most pages have none, and every field inside is optional too.
+The frontmatter block of a page is a leading `---` fence on line 1,
+key/value lines, then a closing `---` fence. It **may** also carry
+lifecycle and provenance metadata. These fields are all optional, and
+most pages have none.
 
 ```text
 ---
@@ -62,15 +97,6 @@ frontmatter block from chunk text and keeps citations on their original
 lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
 valid `status`.[^frontmatter]
-
-Three more keys feed search: `title`, `description` and `tags`. They let
-imported pages, such as Open Knowledge Format pages, be found by their
-own metadata. A wiki page does not need `title`, because its H1 is the
-title. If a page has both, each one counts as the page title, and the
-frontmatter `title` and `description` replace the H1 and the first
-paragraph in the page summary. Write `tags` as a list, or as one string
-with commas between the tags. Write each key once; if one of the three
-appears twice, indexing ignores all three.[^frontmatter]
 
 `ground` shows indexed page labels, while `wiki-audit` reads the current
 page. Neither `status` nor `last_verified` proves who checked a claim or
@@ -260,7 +286,7 @@ ancestor `index.md` link lists stay in sync.
 1. list_tree                                 (see the existing shape)
 2. ground "<topic adjacent search>"          (find related entries)
 3. read_markdown index.md                    (confirm naming + style)
-4. draft the new page (H1 first line, kebab-case slug, link siblings)
+4. draft the new page (search frontmatter, H1, kebab-case slug, link siblings)
 5. add_markdown { corpus: "repo:hallouminate:wiki",
                   path: "<slug>.md" or "<dir>/<slug>.md",
                   content: "<markdown>",
@@ -282,11 +308,12 @@ auto-index only touches the marker block.
 
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
-[^guides]: plugins/hallouminate/README.md:120-122; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
+[^authoring]: `plugins/hallouminate/skills/references/authoring.md` § Frontmatter
+[^guides]: plugins/hallouminate/README.md:121-123; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
 [^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-51; site/src/content/docs/mcp.md:86-94
 [^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:53-102
-[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:87-95,130-136
-[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:238-264
-[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:46-56
+[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
+[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
+[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:47-57
 
-_Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: —_
+_Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: "a wiki page does not need `title`" · 2027-01-01_
