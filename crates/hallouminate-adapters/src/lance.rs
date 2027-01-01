@@ -5878,6 +5878,7 @@ schema_version = 1
             title: Some("Valid title".into()),
             headings: vec![(2, "Valid heading".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         };
         file.chunks[2].structure = Some(structure.clone());
         let key = key_for(&file);
@@ -6771,11 +6772,22 @@ schema_version = 1
                 title: None,
                 headings: vec![(2, heading.into())],
                 generated_navigation: false,
+                frontmatter_title: None,
             });
         }
+        file.chunks[0]
+            .structure
+            .as_mut()
+            .expect("structure set above")
+            .frontmatter_title = Some("Falcon rota".into());
+        file.chunks[1]
+            .structure
+            .as_mut()
+            .expect("structure set above")
+            .frontmatter_title = Some("How to rotate the falcon".into());
         store.apply_batch(vec![file]).await.expect("apply batch");
 
-        // `title` is also a key of the stored structure, which must not match.
+        // Each title key is also text of the stored structure, which must not match.
         let variants = vec![
             "Queue   drain",
             "Queue-drain",
@@ -6789,6 +6801,12 @@ schema_version = 1
             ("indexe", vec!["Indexes?"]),
             ("a.b", vec!["a.b"]),
             ("title", vec![]),
+            ("frontmatter_title", vec![]),
+            ("falcon rota", vec!["Index"]),
+            // A known limit, not a goal (ADR-010): the scan needs the topic at
+            // the start of the title.
+            ("how to rotate the falcon", vec!["Indexes?"]),
+            ("rotate the falcon", vec![]),
             ("queue drain", variants.clone()),
             ("queue-drain", variants),
         ] {
@@ -6814,6 +6832,7 @@ schema_version = 1
             title: Some("Lantern cache".into()),
             headings: vec![(1, "Lantern cache".into())],
             generated_navigation: true,
+            frontmatter_title: Some("Lantern store".into()),
         };
         let mut file = synthetic_prepared(file_ref, 1);
         file.chunks[0].search_text = "structureoriginaltoken".into();
@@ -6840,6 +6859,7 @@ schema_version = 1
             title: None,
             headings: vec![(2, "New section".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         };
         let mut file = synthetic_prepared(file_ref, 1);
         file.content_hash = "edited".into();

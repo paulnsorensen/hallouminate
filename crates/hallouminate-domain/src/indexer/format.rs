@@ -28,12 +28,31 @@ use super::chunk::{ChunkStructure, PreparedChunk, PreparedFile};
 use crate::common::{CorpusKey, FileRef, HallouminateError, Mtime, Result};
 use crate::corpus::{
     Chunk, ClaimMark, CorpusChunker, Frontmatter, INDEX_END_MARKER, INDEX_START_MARKER,
-    build_line_starts, byte_to_line, extract_claim_marks, extract_keywords, extract_summary,
-    marks_to_canonical_json, split_frontmatter, strip_claim_marks,
+    build_line_starts, byte_to_line, extract_claim_marks, extract_keywords, extract_page_summary,
+    extract_summary, marks_to_canonical_json, split_frontmatter, strip_claim_marks,
 };
 use crate::footnotes::{FootnoteMode, apply_footnote_mode};
 
 use super::writer::file_ref_string;
+
+/// Most characters of page tags that each chunk repeats in its search text.
+const TAGS_CAP: usize = 120;
+
+/// The file-level line of the search text: the summary, then the leading tags
+/// that fit in [`TAGS_CAP`].
+fn describe_page(summary: &str, tags: &[String]) -> String {
+    let mut description = summary.to_string();
+    let mut used = 0;
+    for tag in tags {
+        used += tag.chars().count() + 1;
+        if used > TAGS_CAP {
+            break;
+        }
+        description.push(' ');
+        description.push_str(tag);
+    }
+    description
+}
 
 fn build_search_text(heading_path: &[String], summary: &str, text: &str) -> String {
     let breadcrumb = heading_path.join(" > ");
@@ -47,7 +66,11 @@ fn build_record_search_text(heading_path: &[String], text: &str) -> String {
     format!("{breadcrumb}\n{body}")
 }
 
-fn markdown_structures(content: &str, chunks: &[Chunk]) -> Vec<ChunkStructure> {
+fn markdown_structures(
+    frontmatter_title: Option<String>,
+    content: &str,
+    chunks: &[Chunk],
+) -> Vec<ChunkStructure> {
     let line_starts = build_line_starts(content);
     let lines: Vec<&str> = content.lines().collect();
     let mut heading_lines = vec![false; lines.len() + 1];
@@ -180,6 +203,7 @@ fn markdown_structures(content: &str, chunks: &[Chunk]) -> Vec<ChunkStructure> {
             title: title.clone(),
             headings,
             generated_navigation: generated_only_document || (generated && !authored),
+            frontmatter_title: frontmatter_title.clone(),
         });
     }
     structures
@@ -297,11 +321,13 @@ impl FormatHandler for MarkdownHandler {
             HallouminateError::Indexer(format!("non-utf8 file {}: {e}", path.display()))
         })?;
         // Strip an optional leading frontmatter block before every text pass so
-        // it never pollutes chunks, summary, or keywords. `fm_lines` is added
-        // back to each chunk's line numbers so citations point at on-disk lines.
+        // it never pollutes chunks or keywords. `fm_lines` is added back to
+        // each chunk's line numbers so citations point at on-disk lines.
         let (frontmatter, content, fm_lines) = split_frontmatter(body);
+        let canonical_frontmatter = frontmatter.as_ref().map(Frontmatter::to_canonical_json);
+        let frontmatter = frontmatter.unwrap_or_default();
         let chunks_raw = self.chunker.chunk_text(content);
-        let structures = markdown_structures(content, &chunks_raw);
+        let structures = markdown_structures(frontmatter.title.clone(), content, &chunks_raw);
         // Claim marks are parsed once on the (frontmatter-stripped) body; their
         // lines are body-relative, matching the chunker's body-relative chunk
         // line ranges. Each mark is bucketed into exactly one chunk below.
@@ -326,7 +352,8 @@ impl FormatHandler for MarkdownHandler {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let summary = extract_summary(content, &fallback);
+        let summary = extract_page_summary(&frontmatter, content, &fallback);
+        let description = describe_page(&summary, &frontmatter.tags);
         let keywords = extract_keywords(content);
         let file_ref_str = file_ref_string(ctx.file)?;
         let mut chunks: Vec<PreparedChunk> = Vec::with_capacity(chunks_raw.len());
@@ -345,7 +372,7 @@ impl FormatHandler for MarkdownHandler {
                 })
                 .collect();
             let text = strip_claim_marks(&c.text);
-            let search_text = build_search_text(&c.heading_path, &summary, &text);
+            let search_text = build_search_text(&c.heading_path, &description, &text);
             let structure = Some(structures[c.ord].clone());
             chunks.push(PreparedChunk {
                 ord: c.ord,
@@ -366,7 +393,7 @@ impl FormatHandler for MarkdownHandler {
             content_hash: ctx.content_hash.clone(),
             summary,
             keywords,
-            frontmatter: frontmatter.as_ref().map(Frontmatter::to_canonical_json),
+            frontmatter: canonical_frontmatter,
             indexed_at_ms: ctx.indexed_at_ms,
             chunks,
         })
@@ -1115,7 +1142,7 @@ mod tests {
                 text: String::new(),
             },
         ];
-        let structures = markdown_structures(content, &chunks);
+        let structures = markdown_structures(None, content, &chunks);
         assert_eq!(structures[0].title, None);
         assert_eq!(structures[0].headings, vec![(2, "H2 only".into())]);
         let expected = [false, true, true, false];
@@ -1150,7 +1177,7 @@ mod tests {
                 text: String::new(),
             },
         ];
-        let structures = markdown_structures(content, &chunks);
+        let structures = markdown_structures(None, content, &chunks);
         assert_eq!(structures[0].title.as_deref(), Some("Setext title"));
         assert!(!structures[0].generated_navigation);
         assert!(!structures[1].generated_navigation);
@@ -1241,6 +1268,60 @@ mod tests {
         let search_text = build_search_text(&heading_path, "File summary.", "Display body.");
 
         assert_eq!(search_text, "Guide > Install\nFile summary.\nDisplay body.");
+    }
+
+    fn prepare_page(markdown: &str) -> PreparedFile {
+        let corpus_key = CorpusKey::from_configured_root("docs", "/tmp/docs");
+        let file = FileRef::new(std::path::PathBuf::from("page.md"));
+        let ctx = PrepareCtx {
+            corpus_key: &corpus_key,
+            file: &file,
+            mtime: Mtime(1),
+            bytes: markdown.as_bytes(),
+            content_hash: "hash".into(),
+            indexed_at_ms: 2,
+        };
+        MarkdownHandler::new(Box::new(WholeDocumentChunker))
+            .prepare(&ctx)
+            .expect("prepare page")
+    }
+
+    #[test]
+    fn frontmatter_title_description_and_tags_reach_the_search_text_but_not_the_body() {
+        let prepared = prepare_page(
+            "---\nstatus: draft\ntitle: Falcon rota\ndescription: Who flies when.\ntags: wetland, reedbed\n---\n# Kestrel rotation\n\nWeekly.\n",
+        );
+        let chunk = &prepared.chunks[0];
+        assert_eq!(prepared.summary, "Falcon rota — Who flies when.");
+        assert!(
+            chunk
+                .search_text
+                .starts_with("Topic\nFalcon rota — Who flies when. wetland reedbed\n"),
+            "{}",
+            chunk.search_text
+        );
+        assert_eq!(chunk.text, "# Kestrel rotation\n\nWeekly.\n");
+        assert_eq!(
+            prepared.frontmatter.as_deref(),
+            Some(
+                r#"{"status":"draft","owner":null,"last_verified":null,"confidence":null,"sources":[]}"#
+            )
+        );
+        let structure = chunk.structure.as_ref().expect("Markdown structure");
+        assert_eq!(structure.title.as_deref(), Some("Kestrel rotation"));
+        assert_eq!(structure.frontmatter_title.as_deref(), Some("Falcon rota"));
+    }
+
+    #[test]
+    fn only_whole_tags_within_the_cap_join_the_page_description() {
+        // Two bytes for each character: the cap counts characters.
+        let first = "é".repeat(60);
+        let second = "b".repeat(TAGS_CAP - 62);
+        let tags = vec![first.clone(), second.clone(), "c".into()];
+        assert_eq!(
+            describe_page("Summary", &tags),
+            format!("Summary {first} {second}")
+        );
     }
 
     #[test]

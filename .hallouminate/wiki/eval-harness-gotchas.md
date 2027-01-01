@@ -65,6 +65,22 @@ list without deciding whether the code means a broken signal.
 via `format!` or held in a constant would evade it. Every construction site uses
 a string literal today.
 
+## A query that matches only frontmatter aborts the run
+
+Ripgrep reads the whole file, but no chunk holds the frontmatter lines. When
+every ripgrep hit of a query is a `title`, `description` or `tags` line, no hit
+resolves to a chunk, and ground emits `ripgrep-unresolved`. The gate above then
+rejects the run. The one-word query `chargeback`, which occurs only as a tag in
+`eval/fixtures/wiki/shop-catalog/fct_rfnd.md`, failed this way on 2027-01-01.
+
+Give each query at least one content word that occurs in the text of a page it
+should find. Stop words and one-letter words do not count, because
+`normalized_words` (`crates/hallouminate-domain/src/corpus/keywords.rs:26`) drops
+them before ripgrep runs: `the chargeback` fails like `chargeback`. Do not
+move `ripgrep-unresolved` to the advisory list for this: the code also reports a
+ripgrep signal that is really lost. Outside the harness, `ground` shows the same
+warning for such a query, although the page is found by its frontmatter.
+
 ## `run_arm` runs the sweep twice; only the second one is a measurement
 
 `run_arm` calls `run_sweep` twice — a discarded warmup pass to absorb cold-start
@@ -153,9 +169,10 @@ It now orders equal counts by root-relative path, then `line_start`, then chunk 
 Five diagnostic runs across three absolute roots then produce identical per-signal ranks and fused scores.
 The `hallouminate::search` debug log `pre-fusion signal order` (`crates/hallouminate-domain/src/search.rs`, `signal_order_log`) prints the four pre-fusion lists; capture it at `DEBUG` to re-run this diagnosis against a copied fixture.
 
-Consequence: the committed baseline was measured under the old hash-dependent tie order, so `outside-root-refused` now lands at rank 2 deterministically (expected chunk: fts 2, vector 1, ripgrep absent, contains 6; `corpus-walker.md:19`: fts 8, vector 12, ripgrep 6, contains absent; fused gap 0.0005).
+Consequence: the baseline of PR #439 was measured under the old hash-dependent tie order and has `outside-root-refused` at rank 1. Under the new order the query landed at rank 2 deterministically, and the baseline of PR #497 records that (expected chunk: fts 2, vector 1, ripgrep absent, contains 6; `corpus-walker.md:19`: fts 8, vector 12, ripgrep 6, contains absent; fused gap 0.0005).
 The expected chunk is absent from the ripgrep list because the file's earlier lines consume the per-file `--max-count` cap — the documented per-file-versus-per-chunk limit in `search/ripgrep.rs`.
-Re-measure the baseline on CI (`mode=measure`) after the tie-break change lands. Do not edit the baseline locally.
+The baseline of 2027-01-01 (CI run 53182818060) replaced that one. The expected chunk of `outside-root-refused` ranks first in it, and the ratchet protects the query again.
+Measure each later baseline on CI too (`mode=measure`). Do not edit the baseline locally.
 Do not infer hardware or dependency drift from a baseline mismatch alone.
 The earlier ADR-001 investigation concerns a different baseline divergence; its rejected path hypothesis does not exclude this later observation.
 

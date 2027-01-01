@@ -96,6 +96,27 @@ and `provenance.corpus` names the source corpus of the chunk.
   five candidates with different scores. See [Score](#score).
 - `docs` is a map ordered by path, not by rank. Sort by `score` to rank files.
 
+#### Page title, description, and tags
+
+A Markdown page can hold `title`, `description`, and `tags` in its YAML
+frontmatter, as Open Knowledge Format pages and many documentation sites do.
+
+- The frontmatter `title` and the first H1 both count as the page title. A
+  query of at most eight words that equals either one normally ranks as an
+  exact title match.
+- In the page `summary`, `title` replaces the first H1 and `description`
+  replaces the first paragraph. Ranked search uses the summary, which holds at
+  most 280 characters.
+- `tags` is a list, or one string with commas between the tags. Ranked search
+  uses the leading tags that fit in 120 characters.
+- A value that is not text is ignored. If one of these keys appears twice, or
+  its value cannot be read, all three are ignored. Phrase mode does not search
+  these fields.
+
+A page that is already indexed gets these fields when it changes. To apply
+them to every page, run `hallouminate daemon stop`, delete the ground
+directory, and run `hallouminate index`, which starts the daemon again.
+
 #### Score
 
 The default `score` is a reciprocal-rank-fusion (RRF) score. It derives from

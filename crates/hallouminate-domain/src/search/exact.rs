@@ -115,18 +115,23 @@ impl ExactQuery {
         let Some(topic) = &self.topic else {
             return best;
         };
-        let (title, navigation) = match &hit.structure {
-            Some(structure) => (structure.title.as_deref(), structure.generated_navigation),
-            None => (None, false),
-        };
-        let title_matches = title.is_some_and(|title| same_words(title, topic));
+        let mut title_matches = false;
+        let mut glossary = false;
+        let mut navigation = false;
+        if let Some(structure) = &hit.structure {
+            navigation = structure.generated_navigation;
+            for title in structure.titles() {
+                title_matches |= same_words(title, topic);
+                glossary |= is_glossary(title);
+            }
+        }
         let found = if title_matches && !navigation {
             Some(ExactMatch::Title)
         } else if title_matches {
             Some(ExactMatch::Partial)
         } else if !holds_heading(&hit.text, topic) {
             None
-        } else if title.is_some_and(is_glossary) {
+        } else if glossary {
             Some(ExactMatch::Whole)
         } else {
             Some(ExactMatch::Partial)
@@ -180,12 +185,7 @@ pub(super) async fn retrieve_exact(
     }
     let mut kept = None;
     if let Some(topic) = topic {
-        let mut equal = Vec::new();
-        for hit in headed {
-            if holds_heading(&hit.text, &topic) {
-                equal.push(hit);
-            }
-        }
+        let equal = equal_headings(headed, &topic);
         if equal.len() <= limit {
             kept = Some(topic);
             for hit in equal {
@@ -199,6 +199,43 @@ pub(super) async fn retrieve_exact(
         sole_identifier,
     };
     Ok((query, found.into_values().collect()))
+}
+
+/// Keeps the hits that hold a heading equal to `topic`, and one hit of each
+/// page whose frontmatter title equals it.
+///
+/// The frontmatter title is on every chunk of its page, so the best hit stands
+/// for the page: authored text before generated navigation, then a hit that
+/// holds an equal heading, then the first hit in the file.
+fn equal_headings(headed: Vec<SearchHit>, topic: &str) -> Vec<SearchHit> {
+    let mut equal = Vec::new();
+    let mut titled = HashMap::new();
+    for hit in headed {
+        let heading = holds_heading(&hit.text, topic);
+        let mut page_titled = false;
+        let mut navigation = false;
+        if let Some(structure) = &hit.structure {
+            navigation = structure.generated_navigation;
+            if let Some(title) = &structure.frontmatter_title {
+                page_titled = same_words(title, topic);
+            }
+        }
+        if page_titled {
+            let order = (navigation, !heading, hit.line_start);
+            let best = titled
+                .entry(hit.file_ref.clone())
+                .or_insert_with(|| (order, hit.clone()));
+            if order < best.0 {
+                *best = (order, hit);
+            }
+        } else if heading {
+            equal.push(hit);
+        }
+    }
+    for (_order, hit) in titled.into_values() {
+        equal.push(hit);
+    }
+    equal
 }
 
 /// Whether punctuation joins letters or digits inside `word`, so that word

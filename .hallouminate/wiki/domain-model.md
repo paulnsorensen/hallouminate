@@ -38,6 +38,8 @@ Issue #288's “verbatim `text`” requirement is therefore interpreted as **unc
 heading breadcrumb + "\n" + file summary + "\n" + footnote-stripped display body
 ```
 
+For a Markdown page with frontmatter `tags`, the leading tags that fit in 120 characters follow the file summary on the same line. The frontmatter `title` and `description` replace the first H1 and the first paragraph in the summary.[^page-fields]
+
 It is added to `PreparedChunk` and the Lance chunks table. Embedding, FTS BM25, and FM exact-substring indexes consume it; snippets, rendering, line evidence, and every footnote mode continue to consume display `text`.[^spec]
 
 Source bindings are `PreparedChunk` (`crates/hallouminate-domain/src/indexer/chunk.rs:9-20`), `PreparedFile.summary` (`chunk.rs:27-40`), and footnote exclusion in `crates/hallouminate-domain/src/footnotes.rs:14-22,82-88`.
@@ -57,6 +59,7 @@ LLM-generated context is excluded; #284 may layer it on later while deterministi
 `ChunkStructure` carries parsed Markdown document structure through `PreparedChunk` and `SearchHit`. Lance stores it as optional JSON in a nullable UTF-8 `structure` column.[^structure]
 
 - `title` contains the first nonempty parsed H1, if present. The parser does not invent a title from the filename.
+- `frontmatter_title` contains the frontmatter `title`, if present. The stored JSON omits the key when it is absent, so adding it needed no schema version. Ranking treats it and `title` as equal page titles; see ADR-010 in [ground signal fusion](ground-signal-fusion-adrs.md).[^page-fields]
 - `headings` contains active parsed heading levels and text. Levels remain distinct from the existing display breadcrumb.
 - `generated_navigation` identifies generated-marker content, including heading-only chunks in generated-only documents.
 - Non-Markdown formats use `None`. Authored index prose keeps normal per-chunk treatment; the filename alone does not classify navigation.
@@ -172,5 +175,7 @@ LLM context (#284), full stale-page correction (#285), orphan cleanup (#286), co
 _Source: issue #288 entity bindings, PR #290 (landed), the approved search-reliability-loop spec, and PR #320 (landed) · Updated: 2026-08-09 · Supersedes: the 2026-07-25 draft that framed `search_text` / `CorpusKey` / schema-v4 as unshipped_
 
 [^structure]: [PR #575](https://github.com/paulnsorensen/hallouminate/pull/575); `crates/hallouminate-domain/src/indexer/chunk.rs:7-92`; `crates/hallouminate-domain/src/indexer/format.rs:46-181`; `crates/hallouminate-adapters/src/lance.rs:151-158,943-996`.
+
+[^page-fields]: `crates/hallouminate-domain/src/corpus/summary.rs` (`extract_page_summary`); `crates/hallouminate-domain/src/indexer/format.rs` (`describe_page`); `crates/hallouminate-domain/src/indexer/chunk.rs` (`ChunkStructure`).
 
 _Source: landed PR #575 · Updated: 2026-10-04 · Supersedes: schema 4 as the current store format; existing rebuild and source-of-truth rules remain unchanged._
