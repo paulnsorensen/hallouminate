@@ -1,12 +1,12 @@
 {
   "schema_version": 4,
-  "query_set_digest": "62a269c954400ecec05a6369fe1d0013113109f3b404b8746c20c5382fd8d117",
+  "query_set_digest": "11d1608fa397444c95a8470b6066e5a9ed2a905b120ea3cc6ae3e1e34859e2cb",
   "embedding": {
     "model": "snowflake/snowflake-arctic-embed-s",
     "quantized": false,
     "cache_dir": "~/.cache/hallouminate/fastembed"
   },
-  "ripgrep_version": "ripgrep 14.1.0",
+  "ripgrep_version": "ripgrep 15.1.0",
   "requested_arms": [
     {
       "id": "fusion-without-rerank",
@@ -17,18 +17,18 @@
     {
       "id": "fusion-without-rerank",
       "quality": {
-        "recall_at_5": 0.958904109589041,
-        "mrr": 0.751027397260274
+        "recall_at_5": 0.9647058823529412,
+        "mrr": 0.7801307189542485
       },
       "latency": {
-        "cold_load_ms": 4293,
-        "warm_p50_ms": 73,
-        "warm_p95_ms": 77
+        "cold_load_ms": 2297,
+        "warm_p50_ms": 60,
+        "warm_p95_ms": 117
       },
       "queries": [
         {
           "id": "footnote-inversion",
-          "latency_ms": 73,
+          "latency_ms": 60,
           "rank": 1,
           "expected_top": {
             "file": "architecture.md",
@@ -49,7 +49,7 @@
         },
         {
           "id": "worktree-isolation",
-          "latency_ms": 73,
+          "latency_ms": 61,
           "rank": 1,
           "expected_top": {
             "file": "worktree-corpus-identity.md",
@@ -70,7 +70,7 @@
         },
         {
           "id": "paraphrase-app-boundary",
-          "latency_ms": 69,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "architecture.md",
@@ -91,13 +91,13 @@
         },
         {
           "id": "lexical-distractor",
-          "latency_ms": 70,
+          "latency_ms": 105,
           "rank": 1,
           "expected_top": {
             "file": "architecture.md",
             "heading_path": [
               "Architecture",
-              "crates/hallouminate-adapters/ \u2014 driven external systems"
+              "crates/hallouminate-adapters/ — driven external systems"
             ],
             "line_start": 62
           },
@@ -113,7 +113,7 @@
         },
         {
           "id": "multi-root-union",
-          "latency_ms": 72,
+          "latency_ms": 60,
           "rank": 1,
           "expected_top": {
             "file": "worktree-corpus-identity.md",
@@ -136,7 +136,7 @@
         },
         {
           "id": "daemon-rationale",
-          "latency_ms": 71,
+          "latency_ms": 65,
           "rank": 5,
           "expected_top": {
             "file": "daemon-and-cli.md",
@@ -157,7 +157,7 @@
         },
         {
           "id": "explicit-root-opt-in",
-          "latency_ms": 71,
+          "latency_ms": 121,
           "rank": 2,
           "expected_top": {
             "file": "corpus-walker.md",
@@ -179,7 +179,7 @@
         },
         {
           "id": "relative-config-path",
-          "latency_ms": 69,
+          "latency_ms": 58,
           "rank": 1,
           "expected_top": {
             "file": "config-layering.md",
@@ -203,12 +203,12 @@
         },
         {
           "id": "ort-retention-mechanism",
-          "latency_ms": 71,
+          "latency_ms": 60,
           "rank": 3,
           "expected_top": {
             "file": "ort-arena-retention.md",
             "heading_path": [
-              "ORT BFCArena retention \u2014 why session eviction never reclaimed memory",
+              "ORT BFCArena retention — why session eviction never reclaimed memory",
               "The mechanism"
             ],
             "line_start": 18
@@ -225,7 +225,7 @@
         },
         {
           "id": "one-topic-chunking",
-          "latency_ms": 70,
+          "latency_ms": 59,
           "rank": null,
           "expected_top": {
             "file": "wiki-conventions.md",
@@ -246,7 +246,7 @@
         },
         {
           "id": "claim-single-owner",
-          "latency_ms": 71,
+          "latency_ms": 60,
           "rank": 1,
           "expected_top": {
             "file": "claim-provenance-marks.md",
@@ -269,13 +269,13 @@
         },
         {
           "id": "ocr-separate-engine",
-          "latency_ms": 70,
+          "latency_ms": 88,
           "rank": 2,
           "expected_top": {
             "file": "pdf-ocr-ingestion.md",
             "heading_path": [
               "PDF and OCR ingestion",
-              "Scanned PDFs / OCR \u2014 a separate engine, explicitly out of scope"
+              "Scanned PDFs / OCR — a separate engine, explicitly out of scope"
             ],
             "line_start": 58
           },
@@ -291,7 +291,7 @@
         },
         {
           "id": "arctic-embed-default",
-          "latency_ms": 71,
+          "latency_ms": 61,
           "rank": 1,
           "expected_top": {
             "file": "embedding-model-selection.md",
@@ -312,7 +312,7 @@
         },
         {
           "id": "precision-mismatch-incompatible",
-          "latency_ms": 69,
+          "latency_ms": 61,
           "rank": null,
           "expected_top": {
             "file": "embedding-model-selection.md",
@@ -335,7 +335,7 @@
         },
         {
           "id": "model-is-not-the-product",
-          "latency_ms": 73,
+          "latency_ms": 61,
           "rank": 4,
           "expected_top": {
             "file": "embedding-model-selection.md",
@@ -357,7 +357,7 @@
         },
         {
           "id": "idle-exit-supersedes-eviction",
-          "latency_ms": 71,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "daemon-idle-exit.md",
@@ -378,8 +378,8 @@
         },
         {
           "id": "clean-shutdown-inflight-writes",
-          "latency_ms": 70,
-          "rank": 8,
+          "latency_ms": 58,
+          "rank": 9,
           "expected_top": {
             "file": "daemon-idle-exit.md",
             "heading_path": [
@@ -401,7 +401,7 @@
         },
         {
           "id": "cold-start-price",
-          "latency_ms": 70,
+          "latency_ms": 57,
           "rank": 1,
           "expected_top": {
             "file": "daemon-idle-exit.md",
@@ -424,7 +424,7 @@
         },
         {
           "id": "deprecated-evict-knob",
-          "latency_ms": 68,
+          "latency_ms": 130,
           "rank": 1,
           "expected_top": {
             "file": "daemon-idle-exit.md",
@@ -437,16 +437,17 @@
           "actual_top": {
             "file": "daemon-idle-exit.md",
             "heading_path": [
-              "Daemon idle exit"
+              "Daemon idle exit",
+              "Deprecated config"
             ],
-            "line_start": 10
+            "line_start": 32
           },
-          "top_chunk_pass": false,
+          "top_chunk_pass": true,
           "rerank_completed": false
         },
         {
           "id": "tracing-target-namespacing",
-          "latency_ms": 70,
+          "latency_ms": 57,
           "rank": 2,
           "expected_top": {
             "file": "observability-and-tracing.md",
@@ -459,7 +460,7 @@
             "file": "code-aware-chunking.md",
             "heading_path": [
               "Code-aware ingestion (tree-sitter)",
-              "The code breadcrumb \u2014 the cAST open gap"
+              "The code breadcrumb — the cAST open gap"
             ],
             "line_start": 75
           },
@@ -468,7 +469,7 @@
         },
         {
           "id": "warn-vs-debug",
-          "latency_ms": 73,
+          "latency_ms": 57,
           "rank": 1,
           "expected_top": {
             "file": "observability-and-tracing.md",
@@ -491,7 +492,7 @@
         },
         {
           "id": "where-to-look-first",
-          "latency_ms": 71,
+          "latency_ms": 56,
           "rank": 2,
           "expected_top": {
             "file": "observability-and-tracing.md",
@@ -514,7 +515,7 @@
         },
         {
           "id": "incremental-skip-reembed",
-          "latency_ms": 73,
+          "latency_ms": 96,
           "rank": 1,
           "expected_top": {
             "file": "index-incremental-diff.md",
@@ -535,7 +536,7 @@
         },
         {
           "id": "sibling-worktree-delete-guard",
-          "latency_ms": 73,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "index-incremental-diff.md",
@@ -558,7 +559,7 @@
         },
         {
           "id": "json-lines-framing",
-          "latency_ms": 73,
+          "latency_ms": 56,
           "rank": 2,
           "expected_top": {
             "file": "socket-protocol.md",
@@ -580,7 +581,7 @@
         },
         {
           "id": "request-envelope-shape",
-          "latency_ms": 72,
+          "latency_ms": 85,
           "rank": 1,
           "expected_top": {
             "file": "socket-protocol.md",
@@ -603,7 +604,7 @@
         },
         {
           "id": "client-gives-up",
-          "latency_ms": 74,
+          "latency_ms": 56,
           "rank": 3,
           "expected_top": {
             "file": "socket-protocol.md",
@@ -626,7 +627,7 @@
         },
         {
           "id": "cli-mcp-same-transport",
-          "latency_ms": 75,
+          "latency_ms": 58,
           "rank": 2,
           "expected_top": {
             "file": "socket-protocol.md",
@@ -640,7 +641,7 @@
             "file": "architecture.md",
             "heading_path": [
               "Architecture",
-              "crates/hallouminate-config/ \u2014 configuration layer"
+              "crates/hallouminate-config/ — configuration layer"
             ],
             "line_start": 31
           },
@@ -649,7 +650,7 @@
         },
         {
           "id": "frontmatter-keys",
-          "latency_ms": 74,
+          "latency_ms": 117,
           "rank": 1,
           "expected_top": {
             "file": "frontmatter-conventions.md",
@@ -670,7 +671,7 @@
         },
         {
           "id": "frontmatter-stripped-before-chunking",
-          "latency_ms": 73,
+          "latency_ms": 91,
           "rank": 1,
           "expected_top": {
             "file": "frontmatter-conventions.md",
@@ -693,7 +694,7 @@
         },
         {
           "id": "page-vs-claim-scope",
-          "latency_ms": 73,
+          "latency_ms": 58,
           "rank": 3,
           "expected_top": {
             "file": "frontmatter-conventions.md",
@@ -716,7 +717,7 @@
         },
         {
           "id": "repository-vs-corpus-entry",
-          "latency_ms": 73,
+          "latency_ms": 57,
           "rank": 1,
           "expected_top": {
             "file": "corpus-registration.md",
@@ -737,7 +738,7 @@
         },
         {
           "id": "what-a-repository-derives",
-          "latency_ms": 72,
+          "latency_ms": 56,
           "rank": 1,
           "expected_top": {
             "file": "corpus-registration.md",
@@ -759,7 +760,7 @@
         },
         {
           "id": "deepest-ancestor-default",
-          "latency_ms": 77,
+          "latency_ms": 58,
           "rank": 1,
           "expected_top": {
             "file": "corpus-registration.md",
@@ -782,7 +783,7 @@
         },
         {
           "id": "ambiguous-target-rejected",
-          "latency_ms": 74,
+          "latency_ms": 57,
           "rank": 1,
           "expected_top": {
             "file": "corpus-registration.md",
@@ -805,7 +806,7 @@
         },
         {
           "id": "error-variants",
-          "latency_ms": 74,
+          "latency_ms": 86,
           "rank": 1,
           "expected_top": {
             "file": "error-taxonomy.md",
@@ -827,7 +828,7 @@
         },
         {
           "id": "two-jsonrpc-codes",
-          "latency_ms": 77,
+          "latency_ms": 60,
           "rank": 1,
           "expected_top": {
             "file": "error-taxonomy.md",
@@ -850,7 +851,7 @@
         },
         {
           "id": "degrade-not-fail",
-          "latency_ms": 76,
+          "latency_ms": 85,
           "rank": 2,
           "expected_top": {
             "file": "error-taxonomy.md",
@@ -863,16 +864,17 @@
           "actual_top": {
             "file": "crossencoder-reranking.md",
             "heading_path": [
-              "Crossencoder reranking"
+              "Crossencoder reranking",
+              "The 2000ms budget and fallback"
             ],
-            "line_start": 9
+            "line_start": 41
           },
           "top_chunk_pass": false,
           "rerank_completed": false
         },
         {
           "id": "supervisor-deadline",
-          "latency_ms": 75,
+          "latency_ms": 85,
           "rank": 1,
           "expected_top": {
             "file": "concurrency-and-supervision.md",
@@ -893,7 +895,7 @@
         },
         {
           "id": "lock-held-forever",
-          "latency_ms": 78,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "concurrency-and-supervision.md",
@@ -916,7 +918,7 @@
         },
         {
           "id": "kill-vs-partial",
-          "latency_ms": 75,
+          "latency_ms": 58,
           "rank": 1,
           "expected_top": {
             "file": "concurrency-and-supervision.md",
@@ -939,7 +941,7 @@
         },
         {
           "id": "two-different-deadlines",
-          "latency_ms": 73,
+          "latency_ms": 56,
           "rank": 1,
           "expected_top": {
             "file": "concurrency-and-supervision.md",
@@ -962,7 +964,7 @@
         },
         {
           "id": "footnote-raw-bytes",
-          "latency_ms": 73,
+          "latency_ms": 56,
           "rank": 2,
           "expected_top": {
             "file": "footnote-extraction.md",
@@ -984,7 +986,7 @@
         },
         {
           "id": "footnote-whole-page",
-          "latency_ms": 74,
+          "latency_ms": 60,
           "rank": 1,
           "expected_top": {
             "file": "footnote-extraction.md",
@@ -1007,7 +1009,7 @@
         },
         {
           "id": "footnote-modes",
-          "latency_ms": 72,
+          "latency_ms": 58,
           "rank": 1,
           "expected_top": {
             "file": "footnote-extraction.md",
@@ -1030,7 +1032,7 @@
         },
         {
           "id": "code-span-false-positive",
-          "latency_ms": 74,
+          "latency_ms": 61,
           "rank": 1,
           "expected_top": {
             "file": "footnote-extraction.md",
@@ -1053,7 +1055,7 @@
         },
         {
           "id": "symlink-rejected",
-          "latency_ms": 72,
+          "latency_ms": 59,
           "rank": 2,
           "expected_top": {
             "file": "path-safety.md",
@@ -1074,7 +1076,7 @@
         },
         {
           "id": "atomic-rename-write",
-          "latency_ms": 74,
+          "latency_ms": 95,
           "rank": 1,
           "expected_top": {
             "file": "path-safety.md",
@@ -1097,7 +1099,7 @@
         },
         {
           "id": "traversal-escape-class",
-          "latency_ms": 71,
+          "latency_ms": 57,
           "rank": 1,
           "expected_top": {
             "file": "path-safety.md",
@@ -1120,7 +1122,7 @@
         },
         {
           "id": "workspace-root-discovery",
-          "latency_ms": 73,
+          "latency_ms": 56,
           "rank": 2,
           "expected_top": {
             "file": "sandbox-and-workspace-roots.md",
@@ -1142,8 +1144,8 @@
         },
         {
           "id": "outside-root-refused",
-          "latency_ms": 73,
-          "rank": 2,
+          "latency_ms": 58,
+          "rank": 1,
           "expected_top": {
             "file": "sandbox-and-workspace-roots.md",
             "heading_path": [
@@ -1153,19 +1155,19 @@
             "line_start": 20
           },
           "actual_top": {
-            "file": "corpus-walker.md",
+            "file": "sandbox-and-workspace-roots.md",
             "heading_path": [
-              "Corpus walker",
-              "Explicit-root opt-in"
+              "Sandbox boundaries and workspace root discovery",
+              "A path outside every configured root is refused, not indexed"
             ],
-            "line_start": 19
+            "line_start": 20
           },
-          "top_chunk_pass": false,
+          "top_chunk_pass": true,
           "rerank_completed": false
         },
         {
           "id": "dotdot-rejected",
-          "latency_ms": 75,
+          "latency_ms": 117,
           "rank": 1,
           "expected_top": {
             "file": "sandbox-and-workspace-roots.md",
@@ -1188,7 +1190,7 @@
         },
         {
           "id": "ignored-tests-recipes",
-          "latency_ms": 73,
+          "latency_ms": 144,
           "rank": 1,
           "expected_top": {
             "file": "testing-strategy.md",
@@ -1210,7 +1212,7 @@
         },
         {
           "id": "named-recipes-not-blanket-flag",
-          "latency_ms": 73,
+          "latency_ms": 61,
           "rank": 2,
           "expected_top": {
             "file": "testing-strategy.md",
@@ -1232,7 +1234,7 @@
         },
         {
           "id": "test-must-be-able-to-fail",
-          "latency_ms": 69,
+          "latency_ms": 87,
           "rank": 1,
           "expected_top": {
             "file": "testing-strategy.md",
@@ -1255,7 +1257,7 @@
         },
         {
           "id": "prebuilt-binary-npm",
-          "latency_ms": 71,
+          "latency_ms": 88,
           "rank": 1,
           "expected_top": {
             "file": "release-and-packaging.md",
@@ -1278,7 +1280,7 @@
         },
         {
           "id": "nightly-channel",
-          "latency_ms": 70,
+          "latency_ms": 83,
           "rank": 4,
           "expected_top": {
             "file": "release-and-packaging.md",
@@ -1301,7 +1303,7 @@
         },
         {
           "id": "pre-1-0-no-guarantee",
-          "latency_ms": 77,
+          "latency_ms": 56,
           "rank": 4,
           "expected_top": {
             "file": "release-and-packaging.md",
@@ -1315,7 +1317,7 @@
             "file": "code-aware-chunking.md",
             "heading_path": [
               "Code-aware ingestion (tree-sitter)",
-              "The chunker already exists \u2014 it's behind a feature flag"
+              "The chunker already exists — it's behind a feature flag"
             ],
             "line_start": 34
           },
@@ -1324,7 +1326,7 @@
         },
         {
           "id": "gitignored-root-optin",
-          "latency_ms": 75,
+          "latency_ms": 58,
           "rank": 3,
           "expected_top": {
             "file": "gitignore-and-explicit-roots.md",
@@ -1345,7 +1347,7 @@
         },
         {
           "id": "notes-folder-surprise",
-          "latency_ms": 73,
+          "latency_ms": 59,
           "rank": 2,
           "expected_top": {
             "file": "gitignore-and-explicit-roots.md",
@@ -1368,7 +1370,7 @@
         },
         {
           "id": "ignore-failure-safe-default",
-          "latency_ms": 73,
+          "latency_ms": 60,
           "rank": 2,
           "expected_top": {
             "file": "gitignore-and-explicit-roots.md",
@@ -1391,7 +1393,7 @@
         },
         {
           "id": "schema-rebuild-old-store",
-          "latency_ms": 72,
+          "latency_ms": 56,
           "rank": 3,
           "expected_top": {
             "file": "lance-schema-versioning.md",
@@ -1412,7 +1414,7 @@
         },
         {
           "id": "newer-store-fatal",
-          "latency_ms": 74,
+          "latency_ms": 59,
           "rank": 3,
           "expected_top": {
             "file": "lance-schema-versioning.md",
@@ -1434,7 +1436,7 @@
         },
         {
           "id": "rebuild-cost-in-practice",
-          "latency_ms": 72,
+          "latency_ms": 57,
           "rank": 2,
           "expected_top": {
             "file": "lance-schema-versioning.md",
@@ -1456,7 +1458,7 @@
         },
         {
           "id": "token-budget-choice",
-          "latency_ms": 73,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "chunk-budget-and-tokenizer.md",
@@ -1477,7 +1479,7 @@
         },
         {
           "id": "heading-path-identity",
-          "latency_ms": 72,
+          "latency_ms": 59,
           "rank": 1,
           "expected_top": {
             "file": "chunk-budget-and-tokenizer.md",
@@ -1500,7 +1502,7 @@
         },
         {
           "id": "split-at-boundaries-first",
-          "latency_ms": 74,
+          "latency_ms": 97,
           "rank": 1,
           "expected_top": {
             "file": "chunk-budget-and-tokenizer.md",
@@ -1523,7 +1525,7 @@
         },
         {
           "id": "rerank-off-by-default",
-          "latency_ms": 73,
+          "latency_ms": 65,
           "rank": 1,
           "expected_top": {
             "file": "crossencoder-reranking.md",
@@ -1544,7 +1546,7 @@
         },
         {
           "id": "rerank-timeout-fallback",
-          "latency_ms": 73,
+          "latency_ms": 87,
           "rank": 1,
           "expected_top": {
             "file": "crossencoder-reranking.md",
@@ -1566,7 +1568,7 @@
         },
         {
           "id": "supported-rerank-models",
-          "latency_ms": 72,
+          "latency_ms": 56,
           "rank": 1,
           "expected_top": {
             "file": "crossencoder-reranking.md",
@@ -1588,7 +1590,7 @@
         },
         {
           "id": "wikilink-not-markdown",
-          "latency_ms": 74,
+          "latency_ms": 143,
           "rank": 1,
           "expected_top": {
             "file": "backlinks-and-wikilinks.md",
@@ -1609,7 +1611,7 @@
         },
         {
           "id": "index-refresh-on-write",
-          "latency_ms": 74,
+          "latency_ms": 85,
           "rank": 1,
           "expected_top": {
             "file": "backlinks-and-wikilinks.md",
@@ -1632,7 +1634,7 @@
         },
         {
           "id": "backlinks-vs-semantic",
-          "latency_ms": 73,
+          "latency_ms": 57,
           "rank": 4,
           "expected_top": {
             "file": "backlinks-and-wikilinks.md",
@@ -1648,6 +1650,259 @@
               "Design rationale & non-goals"
             ],
             "line_start": 7
+          },
+          "top_chunk_pass": false,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-title-exact",
+          "latency_ms": 84,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/wab.md",
+            "heading_path": [
+              "Definition"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/wab.md",
+            "heading_path": [
+              "Definition"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-title-table",
+          "latency_ms": 89,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/fct_ord_ln.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/fct_ord_ln.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-title-question",
+          "latency_ms": 78,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-title-task",
+          "latency_ms": 101,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/runbook-07.md",
+            "heading_path": [
+              "Before you start"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/runbook-07.md",
+            "heading_path": [
+              "Before you start"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-description-symptom",
+          "latency_ms": 79,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/runbook-07.md",
+            "heading_path": [
+              "Before you start"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/runbook-07.md",
+            "heading_path": [
+              "Before you start"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-description-content",
+          "latency_ms": 57,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/dim_cust.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/dim_cust.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-description-paraphrase",
+          "latency_ms": 56,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/stk_snap.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/stk_snap.md",
+            "heading_path": [
+              "Gaps"
+            ],
+            "line_start": 25
+          },
+          "top_chunk_pass": false,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-tag-question",
+          "latency_ms": 77,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-tag-phrase",
+          "latency_ms": 76,
+          "rank": 2,
+          "expected_top": {
+            "file": "shop-catalog/dim_cust.md",
+            "heading_path": [
+              "Schema"
+            ],
+            "line_start": 7
+          },
+          "actual_top": {
+            "file": "office-prose-extraction.md",
+            "heading_path": [
+              "Office prose documents (.docx / .pptx / .odt)",
+              "Tabular office data is not on this page"
+            ],
+            "line_start": 54
+          },
+          "top_chunk_pass": false,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-body-delay",
+          "latency_ms": 57,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Known limits"
+            ],
+            "line_start": 25
+          },
+          "actual_top": {
+            "file": "shop-catalog/fct_rfnd.md",
+            "heading_path": [
+              "Known limits"
+            ],
+            "line_start": 25
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-body-gap",
+          "latency_ms": 88,
+          "rank": 1,
+          "expected_top": {
+            "file": "shop-catalog/stk_snap.md",
+            "heading_path": [
+              "Gaps"
+            ],
+            "line_start": 25
+          },
+          "actual_top": {
+            "file": "shop-catalog/stk_snap.md",
+            "heading_path": [
+              "Gaps"
+            ],
+            "line_start": 25
+          },
+          "top_chunk_pass": true,
+          "rerank_completed": false
+        },
+        {
+          "id": "catalog-body-exclusion",
+          "latency_ms": 58,
+          "rank": 2,
+          "expected_top": {
+            "file": "shop-catalog/wab.md",
+            "heading_path": [
+              "Caveats"
+            ],
+            "line_start": 28
+          },
+          "actual_top": {
+            "file": "shop-catalog/dashboard-tour.md",
+            "heading_path": [
+              "Dashboard tour"
+            ],
+            "line_start": 1
           },
           "top_chunk_pass": false,
           "rerank_completed": false
