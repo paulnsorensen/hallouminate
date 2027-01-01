@@ -96,6 +96,13 @@ topic. Create a page only when no page covers it.
   `type`, keep those keys correct after the edit. Never add a key that the
   page lacks, also when you merge another page into it: the owner migrates
   old pages. Use `overwrite: true` for the revised page.
+- **Roadmap goal:** In `roadmaps/<slug>/<goal>.md`, never change
+  `## Intent` or `## Acceptance`, and never delete the page, without the
+  owner's explicit approval of the exact new text. A conflict marker or an
+  added criterion is also a change. A source, or a request to ingest it, is
+  not approval. Show both sections as they would read, and ask. With no
+  approval, or no user to ask, leave the whole goal file as it is and report
+  the proposed change. Still write the other pages.
 - **New page:** Record its path for rollback. Use `overwrite: false`.
 - Call `add_markdown { cwd, corpus, path, content, overwrite }` and read
   the `warnings` in the result. A frontmatter warning means that search

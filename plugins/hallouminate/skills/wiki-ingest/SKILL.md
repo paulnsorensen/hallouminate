@@ -269,6 +269,14 @@ Use the shared **Entry** and **Write** steps for each decision, in the
 backlink that depends on a changed assertion into the same ingest pass.
 Update the provenance footer on every touched page.
 
+**Roadmap goal pages.** Before any step of this phase edits or removes
+`roadmaps/<slug>/<goal>.md`, apply **Roadmap goal** in the shared **Write**
+steps. It overrides the Phase 3a overwrite, conflict marker and page merge.
+Write the other pages first. Then show the proposed change in the Phase 5
+report and end with the question. Until the owner approves, log the claim
+as `conflict-flagged`, name the proposed change in the row, and skip the
+probes that expect the goal page.
+
 **Chunk context:** Every H2/H3 section must open self-contained: give enough subject and purpose
 for the section to remain clear when retrieved without surrounding sections. Name the domain
 concept in the opening sentence; do not make a heading, pronoun, or parent page carry all context.

@@ -19,7 +19,7 @@ was copied to your harness.
 
 ```text
 .hallouminate/wiki/roadmaps/<roadmap-slug>/
-├── index.md          # the roadmap node — title + created
+├── index.md          # the roadmap node — kind, slug, created + title
 ├── <goal-a>.md       # one file per goal; the stem is the goal slug
 └── <goal-b>.md
 ```
@@ -32,9 +32,10 @@ for humans:
 | Element | Rule |
 |---|---|
 | Frontmatter block | Required on every file. Import stamps a missing `created` and errors when there is no `---` block to stamp into. |
+| `kind`, `slug`, `roadmap` | Required, or import fails. `index.md`: `kind: roadmap`, and `slug` equals the directory name. Goal file: `kind: goal`, `slug` equals the file stem, and `roadmap` equals the directory name. `index.md` has no `roadmap` key. |
 | `created: <YYYY-MM-DD>` | Keys the deterministic identity (`wiki_ref = uuid5(roadmap/goal@created)`). Stamp once at authoring; never change it after import — a changed date is a brand-new node to milknado. |
-| First `# H1` | Becomes the milknado node description. |
-| `prereqs: [a, b]` | Goal slugs in the same roadmap that must land first (edges in the graph). Every slug must name a sibling `<slug>.md` or import fails. The wikilink form `down: ["[[a]]"]` also works. |
+| First `# H1` | Required in a goal file, where it becomes the milknado node description. The roadmap node takes the directory name. |
+| `prereqs: [a, b]` | Goal slugs in the same roadmap that must land first (edges in the graph). Every slug must name a sibling `<slug>.md` or import fails. The wikilink form `down: ["[[a]]"]` also works, but only when `a.md` lists this goal in its `up`. |
 | `type`, `title`, `description`, `tags` | Goal files only, for search. milknado ignores them. Follow **Frontmatter** in [Author wiki topics](../references/authoring.md), relative to this SKILL.md. Use `type: Goal`. `description` restates the Intent and adds no commitment. `index.md` does not get them. |
 | `## Intent` / `## Acceptance` | Human-owned prose. milknado preserves them byte-for-byte on every sync. |
 | Outcome + harvest markers | Never pre-add. `milknado roadmap export` appends and owns them, plus the `status:` / `last_synced:` frontmatter keys. |
@@ -58,9 +59,9 @@ for humans:
 3. **Wire `prereqs`.** Check every listed slug names a sibling file.
 4. **Write `index.md`** and the goal files from their templates. Make any needed
    copies and link to them before saving the goal.
-5. **Verify.** Confirm no unfilled `<placeholder>` text survives — an
-   unfilled `created` would key the node's permanent identity to the literal
-   placeholder, and import succeeds silently on it. Prefer `add_markdown` for
+5. **Verify.** Confirm no unfilled `<placeholder>` text survives — import
+   fails on an unfilled `slug`, `roadmap` or `created`, and seeds the graph
+   with any other placeholder text. Prefer `add_markdown` for
    the writes (auto-reindex + ancestor link lists) — pass `cwd` as your own
    active checkout directory; otherwise run
    `hallouminate index`. If milknado is installed,
@@ -71,6 +72,8 @@ for humans:
 
 ```markdown
 ---
+kind: roadmap
+slug: <roadmap-slug>
 created: <YYYY-MM-DD>
 ---
 # <Roadmap Title>
@@ -114,8 +117,8 @@ file, keep these keys correct if it has them, and do not add missing ones.
 
 ## Rules
 
-- `created` and file/directory names are identity — fill the placeholders at
-  authoring, then never churn them.
+- `created` and file/directory names are identity, and `slug` and `roadmap`
+  repeat those names — fill the placeholders at authoring, then never churn them.
 - Every `prereqs` slug must name a sibling goal file in the same roadmap.
 - Never write an Outcome section, harvest markers, `status:`, or
   `last_synced:` — those are milknado's half of the membrane.

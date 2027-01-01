@@ -592,19 +592,38 @@ fn frontmatter_has_key(text: &str, key: &str) -> bool {
     frontmatter_block(text).lines().any(|l| l.starts_with(key))
 }
 
+/// Identity keys that milknado's `RoadmapDocument` requires in `index.md`.
+const ROADMAP_INDEX_IDENTITY: &[&str] = &["kind: roadmap", "slug: <roadmap-slug>"];
+/// Identity keys that milknado's `GoalDocument` requires in each goal file.
+const ROADMAP_GOAL_IDENTITY: &[&str] =
+    &["kind: goal", "slug: <goal-slug>", "roadmap: <roadmap-slug>"];
+
 #[test]
 fn roadmap_templates_match_the_milknado_import_contract() {
     // Pins the shape milknado's `roadmap import` consumes (milknado
     // src/milknado/domains/wiki/: importer.py + _serialize.py): a leading
     // frontmatter block (stamping `created` via set_frontmatter_field errors
     // without one), a `created:` key that keys the deterministic wiki_ref,
-    // and an H1-first title that becomes the node description. Harvest
-    // markers stay out — `milknado roadmap export` appends and owns them.
-    for relative in [
-        "plugins/hallouminate/templates/roadmap/index.md",
-        "plugins/hallouminate/templates/roadmap/goal.md",
+    // and an H1-first title. model.py also requires `kind` and `slug` on
+    // every file, and `roadmap` on a goal. Harvest markers stay out —
+    // `milknado roadmap export` appends and owns them.
+    for (relative, identity) in [
+        (
+            "plugins/hallouminate/templates/roadmap/index.md",
+            ROADMAP_INDEX_IDENTITY,
+        ),
+        (
+            "plugins/hallouminate/templates/roadmap/goal.md",
+            ROADMAP_GOAL_IDENTITY,
+        ),
     ] {
         let text = read_pack_file(relative);
+        for key in identity {
+            assert!(
+                frontmatter_has_key(&text, key),
+                "{relative}: frontmatter must carry {key:?}"
+            );
+        }
         assert!(
             text.starts_with("---\n"),
             "{relative}: must open with a frontmatter block"
@@ -682,6 +701,54 @@ fn wiki_roadmap_skill_points_at_the_shipped_templates() {
             "skill's inline skeletons must carry {token:?}"
         );
     }
+    for (heading, identity) in [
+        ("### index.md skeleton", ROADMAP_INDEX_IDENTITY),
+        ("### goal skeleton", ROADMAP_GOAL_IDENTITY),
+    ] {
+        let (_, section) = skill
+            .split_once(heading)
+            .unwrap_or_else(|| panic!("skill must carry {heading:?}"));
+        for key in identity {
+            assert!(
+                frontmatter_has_key(section, key),
+                "{heading}: frontmatter must carry {key:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wiki_ingest_asks_before_it_changes_a_roadmap_goal() {
+    let authoring = read_pack_file("plugins/hallouminate/skills/references/authoring.md");
+    let (_, write) = authoring
+        .split_once("\n## Write\n")
+        .expect("authoring.md must carry the Write section");
+    let (_, rule) = write
+        .split_once("- **Roadmap goal:**")
+        .expect("Write must carry the roadmap goal rule");
+    for required in [
+        "`roadmaps/<slug>/<goal>.md`",
+        "`## Intent` or `## Acceptance`",
+        "explicit approval of the exact new text",
+        "no user to ask",
+    ] {
+        assert!(
+            rule.contains(required),
+            "roadmap goal rule lacks: {required}"
+        );
+    }
+
+    let ingest = read_pack_file("plugins/hallouminate/skills/wiki-ingest/SKILL.md");
+    let (_, phase) = ingest
+        .split_once("## Phase 4 — Write")
+        .expect("wiki-ingest must carry the write phase");
+    let (phase, _) = phase
+        .split_once("Before journaling, verify the complete topic-and-source write set")
+        .expect("wiki-ingest must write before it verifies");
+    assert!(
+        phase.contains("apply **Roadmap goal**"),
+        "wiki-ingest write phase must point to the roadmap goal rule"
+    );
 }
 
 #[test]

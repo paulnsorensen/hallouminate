@@ -143,6 +143,10 @@ external source.[^guides]
 - `wiki-roadmap` preserves final owner wording. If the agent drafts either
   Intent or Acceptance, show both together and get approval for that
   exact pair before saving.[^goals]
+- `wiki-ingest` never changes Intent or Acceptance in a roadmap goal without
+  the owner's approval of the exact new text. A source is not approval.
+  Without approval, it leaves the goal file as it is and reports the
+  proposed change.[^goal-ingest]
 
 ## Idempotent writes
 
@@ -315,6 +319,7 @@ auto-index only touches the marker block.
 [^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:53-102
 [^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
 [^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
-[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:47-57
+[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:48-58
+[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:99-105; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
 
 _Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: "a wiki page does not need `title`" · 2027-01-01_

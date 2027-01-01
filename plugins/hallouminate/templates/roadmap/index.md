@@ -1,5 +1,7 @@
 ---
-created: <YYYY-MM-DD>   # stamp once at authoring — it keys the roadmap's milknado wiki_ref
+kind: roadmap
+slug: <roadmap-slug>     # must equal this directory's name
+created: <YYYY-MM-DD>    # stamp once at authoring — it keys the roadmap's milknado wiki_ref
 ---
 # <Roadmap Title>
 
