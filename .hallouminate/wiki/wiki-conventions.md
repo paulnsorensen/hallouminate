@@ -87,6 +87,15 @@ Use the complete fresh page as `replace_match` and the proposed page as
 the full read-back with the proposal before reporting success. Never
 retry a stale answer as an unconditional overwrite.[^answer]
 
+## Shared skill instructions
+
+When copying the wiki skills without the full plugin, keep
+`skills/references/` beside the skill directories. Resolve each guide
+relative to the installed `SKILL.md`, not the checkout being documented.
+The guides share procedures, not permissions. For example, `wiki-query`
+checks passages only in the selected wiki, even when a page cites an
+external source.[^guides]
+
 ## Who approves wiki text
 
 - `wiki-init` saves only the exact interview excerpts the owner approves
@@ -264,10 +273,11 @@ auto-index only touches the marker block.
 
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
-[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-53; site/src/content/docs/mcp.md:86-94
-[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:55-104
-[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:108-115,153-159
-[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:247-273
+[^guides]: plugins/hallouminate/README.md:120-122; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
+[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-51; site/src/content/docs/mcp.md:86-94
+[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:53-102
+[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:87-95,130-136
+[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:238-264
 [^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:46-56
 
-_Source: issue #288 contextual-retrieval research and PR #954 · Updated: 2026-12-15 · Supersedes: —_
+_Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: —_

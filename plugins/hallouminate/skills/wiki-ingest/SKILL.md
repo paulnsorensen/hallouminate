@@ -80,9 +80,9 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
   no page for it. A search result cannot prove that no other page owns the URL,
   so never fall back to a search, and never reuse a page on a phrase or title match alone.
 
-The source page opens with the shared **Frontmatter** block: `type: Source`, and `title` equal to
-the exact source title. It then keeps this indexed retrieval spine in normal body text, with
-source-appropriate evidence sections after it:
+The source page keeps this indexed retrieval spine in normal body text, with
+source-appropriate evidence sections after it. Above the H1 goes the shared **Frontmatter**
+block, with `type: Source` and the exact source title as `title`:
 
 ```markdown
 # <Exact source title>

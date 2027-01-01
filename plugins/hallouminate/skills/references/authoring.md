@@ -7,16 +7,21 @@ beyond the calling skill's scope.
 ## Entry
 
 Follow `wiki-conventions.md` where present. Keep one topic per file.
-Open a new page with its frontmatter block (see **Frontmatter** below), then
-`# Title` matching the kebab-case filename (`# Corpus walker` →
-`corpus-walker.md`). Lead with the conclusion. Prefer concrete examples,
-roughly 50–150 lines, and H2/H3 sections for distinct points. Never pad
-sparse facts.
+Open a new page with its frontmatter block (see **Frontmatter** below). For
+a topic page, follow it with `# Title` matching the kebab-case filename
+(`# Corpus walker` → `corpus-walker.md`). Lead with the conclusion. Prefer
+concrete examples, roughly 50–150 lines, and H2/H3 sections for distinct
+points. Never pad sparse facts.
 
 Footnote non-obvious claims. Cite code as `path:line` text, never a link
 or a copy. End with `_Source: <how we know this> · Updated: <date> · Supersedes: <if any>_`.
 The full plugin includes an example in `../../templates/wiki-entry.md`
 relative to the calling SKILL.md. These rules also work without the template.
+
+For an external source page, use the source format in `wiki-ingest`
+instead of the topic title and footer above. Keep the exact source title as
+the H1, even when revising after a missed probe. Two sources titled
+“Pricing” can have distinct slugs and the same H1.
 
 Link only to in-corpus files or web URLs. For a local document outside the
 corpus (including absolute, home and escaping paths), the lead must first
