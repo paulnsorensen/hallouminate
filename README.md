@@ -346,9 +346,12 @@ enabled = false
 
 Changing the embedding mode (or model) for a ground directory that was already
 indexed under a different mode trips the store's mismatch guard on the next
-run. Delete the ground directory and re-run `hallouminate index` to rebuild:
+run. To rebuild, stop the daemon, which keeps the store open while it runs.
+Then delete the ground directory and run `hallouminate index`, which starts the
+daemon again:
 
 ```sh
+hallouminate daemon stop
 rm -rf ~/.local/share/hallouminate/ground
 hallouminate index
 ```

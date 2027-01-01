@@ -108,18 +108,21 @@ Ranked ground accepts either the frontmatter `title` or the first H1 as the page
 
 ### Ripgrep resolution diagnostics
 
-Ground emits `ripgrep-unresolved` only when the candidate pool and ripgrep hits are nonempty, but no hits resolve to chunks after the second pass of ADR-009.
+Ground emits `ripgrep-unresolved` only when the candidate pool and ripgrep hits are nonempty, no hits resolve to chunks after the second pass of ADR-009, and at least one hit is outside page frontmatter.
 This warning reports hits dropped because their path is outside the retrieved candidate pool.
 It separately reports hits whose line falls outside that path's retrieved chunk ranges.
 The warning also states whether ripgrep output is truncated.
 These diagnostics reuse resolver counters; they do not add candidates or change the literal-signal weights.[^diagnostics]
 
+Ripgrep reads the whole file, but no chunk holds the frontmatter lines, because indexing reads them as page fields. A query that matches only a `title`, a `description` or a tag therefore resolves no ripgrep hit. Nothing is lost, because ADR-010 puts these fields in `search_text`, so ground does not warn. Hits on other keys, such as `owner`, do not warn either, because search leaves these keys out on purpose. To decide this, ground reads the header of each file with a hit, and only when it would otherwise warn. It also checks the hits of the root pass, because the second pass does not read files outside the pool. Ground still warns when it cannot read a file, when the format is not Markdown, when a header does not parse or does not end within 64 KiB, and when the check takes longer than one second.[^frontmatter-hits]
+
 [^exact]: `crates/hallouminate-domain/src/search/exact.rs:30,103-202`; `crates/hallouminate-adapters/src/lance.rs:728-779,3141-3178`; `crates/hallouminate-domain/src/search.rs:608-662` (`fuse_together`), `gather_signals` and `named_files`.
 [^diagnostics]: crates/hallouminate-domain/src/search.rs::gather_signals; crates/hallouminate-domain/src/search/ripgrep.rs
+[^frontmatter-hits]: `crates/hallouminate-domain/src/search.rs` (`all_in_frontmatter`; tests `hits_only_in_frontmatter_do_not_warn` and `a_lost_hit_outside_frontmatter_still_warns`).
 [^frontmatter-title]: `crates/hallouminate-domain/src/indexer/chunk.rs` (`ChunkStructure::titles`); `crates/hallouminate-domain/src/search/exact.rs` (`rate`, `equal_headings`); `crates/hallouminate-domain/src/indexer/format.rs` (`describe_page`); `crates/hallouminate-domain/src/indexer/content_key.rs` (`put_structure`).
 [^okf]: [OKF specification v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md); sample run on its four bundles, unchanged, on 2027-01-01, with one store and daemon for each build.
 
-_Source: PR #561 diagnostics · Updated: 2026-12-29 · Supersedes: —_
+_Source: PR #561 diagnostics · Updated: 2027-01-01 · Supersedes: the `ripgrep-unresolved` warning for hits that are only in frontmatter_
 
 _Source: ranking audit session 2026-07-25 · Spec: .cheese/specs/ground-signal-fusion.md · Supersedes: —_
 

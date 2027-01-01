@@ -179,6 +179,53 @@ async fn fixture_corpus_indexes_and_serves_oracle_queries() {
     }
 }
 
+/// A frontmatter tag is in the search text but on no chunk line, so every
+/// ripgrep hit of the query stays unresolved while the page is still found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_only_in_frontmatter_finds_its_page_without_a_warning() {
+    let _guard = LANCE_WRITE_LOCK.lock().await;
+    let store_dir = tempfile::tempdir().expect("tempdir store");
+    let corpus_dir = tempfile::tempdir().expect("tempdir corpus");
+    seed_fixture_corpus(corpus_dir.path());
+    fs::write(
+        corpus_dir.path().join("refunds.md"),
+        "---\ntitle: Refund facts\ntags: [chargeback]\n---\n\n# Grain\n\nOne row per returned order line.\n",
+    )
+    .expect("write tagged page");
+    let corpus = CorpusConfig {
+        name: "docs".into(),
+        paths: vec![corpus_dir.path().to_string_lossy().into_owned()],
+        globs: vec!["**/*.md".into()],
+        exclude: vec![],
+        global: false,
+    };
+    let store = LanceStore::open_or_create(
+        store_dir.path(),
+        MODEL,
+        false,
+        true,
+        Some(Box::new(StubEmbedder)),
+    )
+    .await
+    .expect("open store");
+    index_corpus(&corpus, &store, &HandlerRegistry::new(Characters, 1500))
+        .await
+        .expect("index_corpus");
+
+    let found = search_fused(
+        &store,
+        &corpus.primary_corpus_key().expect("corpus root"),
+        "chargeback",
+        &corpus.globs,
+        5,
+    )
+    .await
+    .expect("search");
+
+    assert!(found.hits[0].file_ref.ends_with("refunds.md"));
+    assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fixture_corpus_reindex_is_idempotent_no_phantom_files() {
     let _guard = LANCE_WRITE_LOCK.lock().await;

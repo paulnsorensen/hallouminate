@@ -36,12 +36,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::common::{CorpusKey, FileRef, Result};
+use crate::corpus::{is_frontmatter_fence, split_frontmatter};
 use crate::ground::{Warning, warning_codes};
-use crate::indexer::{SearchHit, SignalLists};
+use crate::indexer::{Format, SearchHit, SignalLists, format_from_extension};
 use async_trait::async_trait;
 use exact::{ExactMatch, ExactQuery, retrieve_exact, singular};
 use fuse::{RankedList, fuse};
 use terms::split_terms;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 pub use crossencoder::Noop as NoopCrossencoder;
 pub use crossencoder::{
@@ -234,7 +236,8 @@ pub trait ChunkRetrieval: Send + Sync {
 ///
 /// The `ripgrep-unresolved` warning retains the hit count and corpus root.
 /// It also reports `dropped_file_not_in_pool`, `dropped_line_out_of_range`,
-/// and `truncated` from the same ripgrep resolver pass.
+/// and `truncated` from the same ripgrep resolver pass. Hits that are all in
+/// page frontmatter do not raise it.
 #[derive(Default)]
 pub struct FusedSearch {
     pub hits: Vec<SearchHit>,
@@ -376,7 +379,10 @@ pub(crate) async fn gather_signals(
         pool_run = resolve_pool_run(rg_res, corpus_key, &mut warnings);
     }
     let read_pool = pool_run.is_some();
+    let mut root_hits = Vec::new();
     if let Some(run) = pool_run {
+        // The pool pass does not see the hits outside the pool.
+        root_hits = rg_hits;
         (rg_hits, rg_truncated, rg_elapsed_ms, rg_unparseable) = run;
         (rg_chunk_counts, rg_stats) = resolve_rg_hits_to_chunks(&signals.hits, &rg_hits);
     }
@@ -398,7 +404,10 @@ pub(crate) async fn gather_signals(
         elapsed_ms = rg_elapsed_ms,
         "ripgrep signal resolved"
     );
-    if !rg_hits.is_empty() && resolved_chunks == 0 {
+    if !rg_hits.is_empty()
+        && resolved_chunks == 0
+        && !all_in_frontmatter(root_hits.iter().chain(&rg_hits)).await
+    {
         tracing::warn!(
             target: "hallouminate::search",
             corpus = %corpus_key.name,
@@ -705,6 +714,9 @@ fn fuse_together(
 /// caps that worst case instead of letting a rare query stall Ground on
 /// however long the corpus takes to walk exhaustively.
 const RIPGREP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Bytes read from the start of one page to find the end of its frontmatter.
+const MAX_FRONTMATTER_BYTES: u64 = 64 * 1024;
 
 /// Most files one lexical fallback pass hands to ripgrep as explicit paths.
 const FALLBACK_MAX_FILES: usize = 1_000;
@@ -1163,6 +1175,59 @@ fn resolve_rg_hits_to_chunks(
         .map(|(chunk_id, terms)| (chunk_id, terms.len()))
         .collect();
     (counts, stats)
+}
+
+/// Whether every hit is on a frontmatter line of a Markdown page.
+///
+/// Indexing reads the frontmatter as page fields, so no chunk holds its lines
+/// and a hit there loses no evidence. Gives `false` when a page cannot be read
+/// or the check takes longer than [`RIPGREP_TIMEOUT`].
+async fn all_in_frontmatter<'a>(hits: impl Iterator<Item = &'a RipgrepHit>) -> bool {
+    let mut last_hit_lines: HashMap<&str, u64> = HashMap::new();
+    for hit in hits {
+        let last = last_hit_lines.entry(hit.file_ref.as_str()).or_default();
+        *last = hit.line.max(*last);
+    }
+    let check = async {
+        for (file, last_hit_line) in last_hit_lines {
+            let Ok(frontmatter_lines) = count_frontmatter_lines(file).await else {
+                return false;
+            };
+            if last_hit_line > frontmatter_lines as u64 {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(RIPGREP_TIMEOUT, check)
+        .await
+        .unwrap_or(false)
+}
+
+/// Counts the frontmatter lines of a Markdown page without reading its body.
+/// Gives 0 for other formats and when the block does not end within
+/// [`MAX_FRONTMATTER_BYTES`].
+async fn count_frontmatter_lines(file: &str) -> std::io::Result<usize> {
+    if format_from_extension(Path::new(file)) != Some(Some(Format::Markdown)) {
+        return Ok(0);
+    }
+    let page = tokio::fs::File::open(file).await?;
+    let mut reader = BufReader::new(page.take(MAX_FRONTMATTER_BYTES));
+    let mut header = String::new();
+    loop {
+        let line_start = header.len();
+        if reader.read_line(&mut header).await? == 0 {
+            return Ok(0);
+        }
+        let is_fence = is_frontmatter_fence(&header[line_start..]);
+        if line_start == 0 && !is_fence {
+            return Ok(0);
+        }
+        if line_start > 0 && is_fence {
+            let (_, _, lines) = split_frontmatter(&header);
+            return Ok(lines);
+        }
+    }
 }
 
 /// Count, per chunk, how many distinct query `terms` appear in the
@@ -2979,6 +3044,102 @@ mod tests {
             assert_eq!(result.hits[0].chunk_id, "candidate");
             assert_eq!(result.hits[0].score, expected_score);
         }
+    }
+
+    const TAGGED_PAGE: &str = "---\ntitle: Refunds\ntags: [distinctiveterm]\n---\n# Grain\n";
+
+    /// Searches `files` for `distinctiveterm`. The pool holds one chunk, which
+    /// covers only line 5 of the first file.
+    async fn search_with_one_pooled_chunk(files: &[(&str, &str)]) -> FusedSearch {
+        let root = tempfile::tempdir().expect("ripgrep fixture root");
+        let corpus_key = CorpusKey {
+            name: "fixtures".into(),
+            canonical_root: root.path().canonicalize().expect("canonical fixture root"),
+        };
+        for (name, contents) in files {
+            std::fs::write(corpus_key.canonical_root.join(name), contents).expect("write page");
+        }
+        let (pooled, _) = files[0];
+        let path = corpus_key.canonical_root.join(pooled);
+        let store = FakeFusionStore {
+            fts: vec!["pooled".into()],
+            vector: Vec::new(),
+            hits: pool(vec![hit(
+                "pooled",
+                path.to_str().expect("UTF-8 fixture path"),
+                5,
+                5,
+            )]),
+        };
+        search_fused(&store, &corpus_key, "distinctiveterm", &[], 10)
+            .await
+            .expect("search with real ripgrep hits")
+    }
+
+    #[tokio::test]
+    async fn hits_only_in_frontmatter_do_not_warn() {
+        for files in [
+            &[("page.md", TAGGED_PAGE)][..],
+            &[("page.md", TAGGED_PAGE), ("outside-pool.md", TAGGED_PAGE)],
+        ] {
+            let FusedSearch { hits, warnings } = search_with_one_pooled_chunk(files).await;
+
+            assert!(warnings.is_empty(), "{files:?}: {warnings:?}");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits[0].score,
+                2.0 / 60.0 + 0.35 / 60.0,
+                "a frontmatter line adds no ripgrep evidence"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_hit_outside_frontmatter_still_warns() {
+        for (case, files) in [
+            (
+                "a body line that no pooled chunk covers",
+                &[(
+                    "page.md",
+                    "---\ntags: [distinctiveterm]\n---\n\n# Grain\n\ndistinctiveterm\n",
+                )][..],
+            ),
+            (
+                "a body line of a page outside the pool",
+                &[
+                    ("page.md", TAGGED_PAGE),
+                    ("outside-pool.md", "# Other\n\ndistinctiveterm\n"),
+                ],
+            ),
+            (
+                "a fenced header in a format that keeps it as body text",
+                &[("page.txt", TAGGED_PAGE)],
+            ),
+            (
+                "a header that does not parse, so it is body text",
+                &[("page.md", "---\ntags: [distinctiveterm\n---\n\n# Grain\n")],
+            ),
+        ] {
+            let FusedSearch { hits, warnings } = search_with_one_pooled_chunk(files).await;
+
+            assert_eq!(hits.len(), 1, "{case}");
+            assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
+            assert_eq!(warnings[0].code, "ripgrep-unresolved", "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_over_the_read_limit_still_warns() {
+        let limit = usize::try_from(MAX_FRONTMATTER_BYTES).expect("read limit");
+        let padding = "x".repeat(limit);
+        let page = format!("---\ntags: [distinctiveterm]\nnotes: {padding}\n---\n# Grain\n");
+
+        let FusedSearch { hits, warnings } =
+            search_with_one_pooled_chunk(&[("page.md", page.as_str())]).await;
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "ripgrep-unresolved");
     }
 
     #[tokio::test]

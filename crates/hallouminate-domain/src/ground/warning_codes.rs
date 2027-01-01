@@ -19,7 +19,8 @@ pub const LEXICAL_FALLBACK_TIMEOUT: &str = "lexical-fallback-timeout";
 /// The indexable-file scan for the fallback ran out of time.
 pub const LEXICAL_FALLBACK_SCAN_TIMEOUT: &str = "lexical-fallback-scan-timeout";
 
-/// The ripgrep signal found hits that resolved to no indexed chunk.
+/// The ripgrep signal found hits that resolved to no indexed chunk, and at
+/// least one of them is outside page frontmatter.
 pub const RIPGREP_UNRESOLVED: &str = "ripgrep-unresolved";
 
 /// Ripgrep emitted match events that the parser could not read.
