@@ -41,7 +41,7 @@ also when `wiki-conventions.md` does not name them. Search uses `title`,
 type: Decision
 title: "Page leases"
 description: "A page lease expires after 30 seconds, so a crashed writer cannot block a page."
-tags: [mutex, stale lock, concurrency]
+tags: ["mutex", "stale lock", "concurrency"]
 ---
 # Page leases
 ```
@@ -67,9 +67,9 @@ tags: [mutex, stale lock, concurrency]
   | `Goal` | one roadmap goal (`wiki-roadmap` only) |
   | `Reference` | any other facts to look up |
 
-Always put `title` and `description` in double quotes, and escape `"` and
-`\` inside them. Quote a tag that YAML would read as a number, a date or a
-boolean, or that holds a comma, `: ` or ` #`. Write each key once.
+Always put `title`, `description` and each tag in double quotes, and escape
+`"` and `\` inside them. YAML reads an unquoted tag such as `[SAML]` as a
+list, and search drops it without a warning. Write each key once.
 
 Optional lifecycle keys (`status`, `owner`, `last_verified`, `confidence`,
 `sources`) go in the same block and keep their hallouminate values.

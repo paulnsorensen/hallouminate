@@ -49,7 +49,7 @@ format; hallouminate ignores it.[^authoring]
 type: Decision
 title: "Page leases"
 description: "A page lease expires after 30 seconds, so a crashed writer cannot block a page."
-tags: [mutex, stale lock, concurrency]
+tags: ["mutex", "stale lock", "concurrency"]
 ---
 # Page leases
 ```
@@ -63,7 +63,8 @@ tags: [mutex, stale lock, concurrency]
   does not use. Search reads the leading tags that fit in 120 characters.
 - `type` is one of `Architecture`, `Decision`, `Convention`, `Workflow`,
   `Gotcha`, `Source`, `Goal` (roadmap goals only) or `Reference`.
-- Put `title` and `description` in double quotes. Write each key once: if
+- Put `title`, `description` and each tag in double quotes. An unquoted
+  tag such as `[SAML]` is dropped without a warning. Write each key once: if
   one of the three search keys appears twice, indexing ignores all three,
   and `add_markdown` does not warn.[^frontmatter]
 - `index.md` and `log.md` do not get the keys. They are navigation and a

@@ -93,7 +93,7 @@ prereqs: []
 type: Goal
 title: "<Goal title>"
 description: "<One sentence: what is true when this goal is done.>"
-tags: [<search term that the text does not use>, <synonym>]
+tags: ["<search term that the text does not use>", "<synonym>", "<symptom>"]
 ---
 # <Goal title>
 
@@ -105,6 +105,12 @@ tags: [<search term that the text does not use>, <synonym>]
 
 - <verifiable criterion>
 ```
+
+If only this file was copied, `authoring.md` is not available. Then write
+`type`, `title`, `description` and `tags` as the skeleton shows: `title` is
+the same text as the H1, and `tags` holds three to six terms. Keep the
+double quotes, and escape `"` and `\` inside them. When you edit an old goal
+file, keep these keys correct if it has them, and do not add missing ones.
 
 ## Rules
 

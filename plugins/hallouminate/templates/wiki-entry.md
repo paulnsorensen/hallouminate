@@ -3,7 +3,7 @@
 type: <Architecture | Decision | Convention | Workflow | Gotcha | Source | Reference>
 title: "<Topic Name, same as the H1>"
 description: "<One sentence that states the conclusion of this page.>"
-tags: [<search term that the text does not use>, <synonym>, <symptom>]
+tags: ["<search term that the text does not use>", "<synonym>", "<symptom>"]
 # Lifecycle keys are optional — keep the ones you'll maintain, or delete them.
 status: draft                # draft | reviewed | trusted | deprecated
 owner: <team-or-person>
