@@ -75,9 +75,12 @@ just verify cargo kani --manifest-path proofs/Cargo.toml --lib
 ```
 
 The first command runs the backoff unit tests without Kani. The second
-checks capped doubling for all inputs, debt thresholds, monotonicity and
-the reader grace period. The separate workspace imports the production
-functions by path, so normal builds do not need Kani.
+checks capped doubling for all inputs, debt thresholds and monotonicity.
+It also checks that protected versions count only toward the version
+ceiling. The proofs start with separate counts of removable and protected
+versions. They do not check how `table_debt` applies the reader grace
+period to version timestamps. The separate workspace imports the
+production functions by path, so normal builds do not need Kani.
 
 The debt proofs supply only the five configuration fields and three levels
 the classifier uses. They assume the version total fits in `u64`. A separate
