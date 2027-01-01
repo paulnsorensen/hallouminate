@@ -9,6 +9,10 @@ for each release window.
 
 ## [Unreleased](https://github.com/paulnsorensen/hallouminate/compare/v0.15.1...HEAD)
 
+### Added
+
+- Search: a Markdown page is now found by the `title`, `description` and `tags` in its YAML frontmatter, as in Open Knowledge Format pages; the frontmatter title and the first H1 both count as the page title. A page that is already indexed gets this when it changes
+
 ### Changed
 
 - Daemon: when all 64 connections are busy, `daemon stop`, `status` and `restart` now work, and other requests get an immediate retryable error instead of waiting in line

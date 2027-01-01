@@ -1,17 +1,19 @@
-//! Optional page-level YAML frontmatter (lifecycle + provenance).
+//! Optional page-level YAML frontmatter (lifecycle, provenance, description).
 //!
 //! Hallouminate enforces no markdown schema, so frontmatter is *optional*: a
 //! leading `---…---` block is parsed when present and stripped before the body
-//! reaches the chunker, summary, and keyword passes — it must never pollute
-//! retrieval. Absence is the normal case and every recognized field is
-//! optional. Parsing is fail-soft: a malformed, unterminated, or non-mapping
-//! block is treated as plain body content rather than rejecting the file, since
-//! the corpus stores the author's bytes verbatim.
+//! reaches the chunker and keyword passes. Only `title`, `description` and
+//! `tags` feed retrieval; no other field may pollute it. Absence is the normal
+//! case and every recognized field is optional. Parsing is fail-soft: a
+//! malformed, unterminated, or non-mapping block is treated as plain body
+//! content rather than rejecting the file, since the corpus stores the
+//! author's bytes verbatim.
 //!
 //! Only recognized fields are read; unknown YAML keys are ignored (the file on
-//! disk stays the source of truth). The parsed fields are serialized to a
-//! single canonical JSON string that the storage layer denormalizes onto every
-//! chunk row, where the downstream lint pass (E2) can consume them.
+//! disk stays the source of truth). The lifecycle and provenance fields are
+//! serialized to a single canonical JSON string that the storage layer
+//! denormalizes onto every chunk row, where the downstream lint pass (E2) can
+//! consume them.
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -64,14 +66,45 @@ pub struct Frontmatter {
     pub confidence: Option<String>,
     /// Provenance source list; empty when absent.
     pub sources: Vec<String>,
+    /// Page title. The summary uses it in place of the first H1, because a
+    /// format such as OKF keeps the title here and uses H1 for sections. A value
+    /// that is not text, or is blank, reads as absent. Only
+    /// [`split_frontmatter`] sets this field, `description` and `tags`.
+    #[serde(skip)]
+    pub title: Option<String>,
+    /// One-sentence page description. Same value rules as `title`.
+    #[serde(skip)]
+    pub description: Option<String>,
+    /// Page tags: a list, or one text with commas between the tags. Tags that
+    /// are not text, or are blank, are dropped.
+    #[serde(skip)]
+    pub tags: Vec<String>,
+}
+
+/// The fields that describe a page to search.
+///
+/// Other tools own these keys. They are read apart from the other fields, so
+/// that a block with one of them twice, or with a number over 64 bits in one,
+/// loses only these three.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PageFields {
+    #[serde(deserialize_with = "deserialize_text")]
+    title: Option<String>,
+    #[serde(deserialize_with = "deserialize_text")]
+    description: Option<String>,
+    #[serde(deserialize_with = "deserialize_tags")]
+    tags: Vec<String>,
 }
 
 impl Frontmatter {
-    /// Serialize the recognized fields to a canonical JSON string.
+    /// Serialize the lifecycle and provenance fields to a canonical JSON string.
     ///
-    /// The shape is fixed (all five keys, declaration order, `status`
-    /// lowercased, `None` → `null`) so the downstream lint (E2) can rely on a
-    /// stable schema. Serialization of this plain-data struct cannot fail.
+    /// The shape is fixed (five keys, declaration order, `status` lowercased,
+    /// `None` → `null`) so the downstream lint (E2) can rely on a stable
+    /// schema. The title, description, and tags are left out, because the
+    /// summary and search text already carry them. Serialization of this
+    /// plain-data struct cannot fail.
     pub fn to_canonical_json(&self) -> String {
         serde_json::to_string(self).expect("Frontmatter is plain data; serialization cannot fail")
     }
@@ -90,6 +123,43 @@ where
     };
     Ok(Some(label.to_owned()))
 }
+
+fn clean_text(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+/// Reads text and yields `None` for any other value.
+fn deserialize_text<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(clean_text))
+}
+
+fn deserialize_tags<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    let mut tags = Vec::new();
+    if let Some(text) = value.as_str() {
+        for tag in text.split(',') {
+            tags.extend(clean_text(tag));
+        }
+    }
+    if let Some(items) = value.as_sequence() {
+        for item in items {
+            tags.extend(item.as_str().and_then(clean_text));
+        }
+    }
+    Ok(tags)
+}
+
 /// Custom deserializer for `status`: reads an optional raw string and maps it
 /// case-insensitively, yielding `None` for unknown values instead of erroring.
 fn deserialize_status<'de, D>(
@@ -116,7 +186,7 @@ enum Block<'a> {
     /// fence; `lines` is the number of physical lines the block occupied
     /// (opening fence through closing fence inclusive).
     Parsed {
-        fm: Frontmatter,
+        fm: Box<Frontmatter>,
         rest: &'a str,
         lines: usize,
         advisory: Option<&'static str>,
@@ -218,7 +288,7 @@ fn parse_block(body: &str) -> Block<'_> {
         return Block::Malformed;
     }
 
-    let (fm, advisory) = if yaml.trim().is_empty() {
+    let (mut fm, advisory) = if yaml.trim().is_empty() {
         (Frontmatter::default(), None)
     } else {
         match serde_yaml_ng::from_str::<Frontmatter>(yaml) {
@@ -234,8 +304,16 @@ fn parse_block(body: &str) -> Block<'_> {
             }
         }
     };
+    let PageFields {
+        title,
+        description,
+        tags,
+    } = serde_yaml_ng::from_str(yaml).unwrap_or_default();
+    fm.title = title;
+    fm.description = description;
+    fm.tags = tags;
     Block::Parsed {
-        fm,
+        fm: Box::new(fm),
         rest,
         lines,
         advisory,
@@ -259,7 +337,7 @@ pub fn split_frontmatter(body: &str) -> (Option<Frontmatter>, &str, usize) {
             rest,
             lines,
             advisory: _,
-        } => (Some(fm), rest, lines),
+        } => (Some(*fm), rest, lines),
         Block::Absent | Block::Malformed => (None, body, 0),
     }
 }
@@ -511,6 +589,9 @@ mod tests {
             last_verified: None,
             confidence: None,
             sources: vec!["s1".into()],
+            title: Some("left out".into()),
+            description: Some("left out".into()),
+            tags: vec!["left out".into()],
         };
         assert_eq!(
             fm.to_canonical_json(),
@@ -525,6 +606,84 @@ mod tests {
             json,
             r#"{"status":null,"owner":null,"last_verified":null,"confidence":null,"sources":[]}"#
         );
+    }
+
+    fn page_fields(yaml: &str) -> (Option<String>, Option<String>, Vec<String>) {
+        let body = format!("---\n{yaml}\n---\nbody\n");
+        assert!(lint_frontmatter(&body).is_empty(), "{yaml}");
+        let (fm, rest, _lines) = split_frontmatter(&body);
+        assert_eq!(rest, "body\n", "{yaml}");
+        let fm = fm.expect("block parses");
+        (fm.title, fm.description, fm.tags)
+    }
+
+    #[test]
+    fn title_description_and_tags_are_read_with_single_spaces() {
+        let yaml = "title: '  Falcon   rota '\ndescription: >\n  Who flies\n  when.\ntags: [wetland, ' reed   bed ']";
+        assert_eq!(
+            page_fields(yaml),
+            (
+                Some("Falcon rota".into()),
+                Some("Who flies when.".into()),
+                vec!["wetland".into(), "reed bed".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_tags_string_splits_on_commas_and_a_list_item_does_not() {
+        for (yaml, expected) in [
+            ("tags: wetland, reed bed", vec!["wetland", "reed bed"]),
+            ("tags: wetland", vec!["wetland"]),
+            ("tags: ', wetland,, '", vec!["wetland"]),
+            ("tags: ' , '", vec![]),
+            (
+                "tags: ['wetland, reedbed', marsh]",
+                vec!["wetland, reedbed", "marsh"],
+            ),
+        ] {
+            assert_eq!(page_fields(yaml).2, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn title_description_and_tags_of_another_type_read_as_absent() {
+        for yaml in [
+            "title: 2024\ndescription: 3\ntags: 7",
+            "title: [a, b]\ndescription: {a: b}\ntags: {a: b}",
+            "title: ' '\ndescription: ''\ntags: []",
+            "title:\ndescription:\ntags:",
+            "tags: [1, ' ', [a]]",
+        ] {
+            assert_eq!(page_fields(yaml), (None, None, Vec::new()), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn one_unusable_page_field_leaves_the_others() {
+        let yaml = "title: 3\ndescription: About.\ntags: [1, marsh]";
+        assert_eq!(
+            page_fields(yaml),
+            (None, Some("About.".into()), vec!["marsh".into()])
+        );
+    }
+
+    #[test]
+    fn unreadable_page_fields_never_discard_the_block() {
+        for yaml in [
+            "tags: [a]\ntags: [b]",
+            "title: a\ntitle: b",
+            "description: {a: 1, a: 2}",
+            "title: 99999999999999999999",
+            "tags: [99999999999999999999]",
+        ] {
+            let body = format!("---\nstatus: draft\n{yaml}\n---\nbody\n");
+            let (fm, rest, _lines) = split_frontmatter(&body);
+            assert_eq!(rest, "body\n", "{yaml}");
+            let fm = fm.expect("block parses");
+            assert_eq!(fm.status, Some(LifecycleStatus::Draft), "{yaml}");
+            assert!(lint_frontmatter(&body).is_empty(), "{yaml}");
+        }
     }
 
     #[test]

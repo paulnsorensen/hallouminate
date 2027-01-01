@@ -1,5 +1,7 @@
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
+use super::frontmatter::Frontmatter;
+
 const SUMMARY_CAP: usize = 280;
 
 /// Derive a one-line summary for a markdown document.
@@ -10,10 +12,27 @@ const SUMMARY_CAP: usize = 280;
 /// characters (counted by `char`, not byte, so multibyte text is never split
 /// mid-codepoint).
 pub fn extract_summary(text: &str, fallback_filename: &str) -> String {
-    let (title, paragraph) = walk(text);
-    let title = title.unwrap_or_else(|| fallback_filename.to_string());
-    let combined = match paragraph {
-        Some(p) => format!("{title} — {p}"),
+    extract_page_summary(&Frontmatter::default(), text, fallback_filename)
+}
+
+/// Derive the summary of a page whose frontmatter may describe it.
+///
+/// The frontmatter title replaces the first H1, and the frontmatter description
+/// replaces the first paragraph. Each one that is absent falls back to the
+/// source that [`extract_summary`] uses, and the same length limit applies.
+pub fn extract_page_summary(
+    frontmatter: &Frontmatter,
+    text: &str,
+    fallback_filename: &str,
+) -> String {
+    let (heading, paragraph) = walk(text);
+    let title = frontmatter
+        .title
+        .clone()
+        .or(heading)
+        .unwrap_or_else(|| fallback_filename.to_string());
+    let combined = match frontmatter.description.clone().or(paragraph) {
+        Some(description) => format!("{title} — {description}"),
         None => title,
     };
     combined.chars().take(SUMMARY_CAP).collect()
@@ -145,5 +164,33 @@ mod tests {
         let text = "# Title\nintro line\n```\nfn fenced() {}\n```\nafter line.\n";
         let summary = extract_summary(text, "f.md");
         assert_eq!(summary, "Title — intro line");
+    }
+
+    #[test]
+    fn frontmatter_replaces_only_the_summary_parts_it_holds() {
+        let text = "# Heading\nFirst paragraph.\n";
+        for (title, description, expected) in [
+            (Some("Title"), Some("About."), "Title — About."),
+            (Some("Title"), None, "Title — First paragraph."),
+            (None, Some("About."), "Heading — About."),
+            (None, None, "Heading — First paragraph."),
+        ] {
+            let frontmatter = Frontmatter {
+                title: title.map(str::to_string),
+                description: description.map(str::to_string),
+                ..Frontmatter::default()
+            };
+            assert_eq!(extract_page_summary(&frontmatter, text, "f.md"), expected);
+        }
+    }
+
+    #[test]
+    fn a_long_frontmatter_title_keeps_the_summary_cap() {
+        let frontmatter = Frontmatter {
+            title: Some("é".repeat(SUMMARY_CAP * 2)),
+            ..Frontmatter::default()
+        };
+        let summary = extract_page_summary(&frontmatter, "body\n", "f.md");
+        assert_eq!(summary.chars().count(), SUMMARY_CAP);
     }
 }

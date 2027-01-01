@@ -130,14 +130,29 @@ fn put_structure(hasher: &mut blake3::Hasher, structure: Option<&ChunkStructure>
         hasher.update(&[0]);
         return;
     };
-    hasher.update(&[1]);
-    put_optional(hasher, structure.title.as_deref());
-    put_count(hasher, structure.headings.len());
-    for (level, text) in &structure.headings {
+    let ChunkStructure {
+        title,
+        headings,
+        generated_navigation,
+        frontmatter_title,
+    } = structure;
+    // The separate marker keeps the key of every row without this title.
+    match frontmatter_title {
+        Some(frontmatter_title) => {
+            hasher.update(&[2]);
+            put(hasher, frontmatter_title.as_bytes());
+        }
+        None => {
+            hasher.update(&[1]);
+        }
+    }
+    put_optional(hasher, title.as_deref());
+    put_count(hasher, headings.len());
+    for (level, text) in headings {
         hasher.update(&[*level]);
         put(hasher, text.as_bytes());
     }
-    hasher.update(&[u8::from(structure.generated_navigation)]);
+    hasher.update(&[u8::from(*generated_navigation)]);
 }
 
 fn put_optional(hasher: &mut blake3::Hasher, value: Option<&str>) {
@@ -253,6 +268,7 @@ mod tests {
             title: title.map(str::to_string),
             headings: vec![(1, "A".to_string())],
             generated_navigation,
+            frontmatter_title: None,
         };
         let key_for = |structure: Option<ChunkStructure>| {
             let mut file = prepared("/root/a.md", "a.md", "body");
@@ -263,11 +279,21 @@ mod tests {
         let titled = key_for(Some(structure(Some("A"), false)));
         let untitled = key_for(Some(structure(None, false)));
         let navigation = key_for(Some(structure(Some("A"), true)));
+        let named = key_for(Some(ChunkStructure {
+            frontmatter_title: Some("A".to_string()),
+            ..structure(Some("A"), false)
+        }));
         assert_ne!(absent, titled);
         assert_ne!(absent, untitled);
         assert_ne!(titled, untitled);
         assert_ne!(titled, navigation);
+        assert_ne!(titled, named);
         assert_eq!(titled, key_for(Some(structure(Some("A"), false))));
+        // A change of this key makes each store embed its unchanged files again.
+        assert_eq!(
+            titled.as_str(),
+            "a5789221187c08b31c865b9f63eeabf8b5d2db7d0fd209c570bf2f4590d3a9c5"
+        );
     }
 
     #[test]

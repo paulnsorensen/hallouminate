@@ -14,6 +14,20 @@ pub struct ChunkStructure {
     /// Whether this chunk is generated navigation, including heading-only chunks
     /// in generated-only files.
     pub generated_navigation: bool,
+    /// Page title from the frontmatter. The stored JSON leaves it out when it is
+    /// absent, so rows from before this field keep their shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmatter_title: Option<String>,
+}
+
+impl ChunkStructure {
+    /// Every title of the page: the frontmatter title and the first H1.
+    pub fn titles(&self) -> impl Iterator<Item = &str> {
+        self.frontmatter_title
+            .iter()
+            .chain(&self.title)
+            .map(String::as_str)
+    }
 }
 
 /// One chunk of a prepared file, ready to be written as a row in the `chunks`
@@ -100,4 +114,20 @@ pub struct SearchHit {
     /// TRANSIENT: not decoded from or persisted to a Lance column; defaults to
     /// `None` at decode and only the cross-encoder path populates it.
     pub z_score: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_structure_without_a_frontmatter_title_keeps_its_shape() {
+        let stored = r#"{"title":"Hello","headings":[[1,"Hello"]],"generated_navigation":false}"#;
+        let structure: ChunkStructure = serde_json::from_str(stored).expect("older row decodes");
+        assert_eq!(structure.frontmatter_title, None);
+        assert_eq!(
+            serde_json::to_string(&structure).expect("plain data"),
+            stored
+        );
+    }
 }

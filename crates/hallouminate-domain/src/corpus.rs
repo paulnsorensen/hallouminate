@@ -56,7 +56,7 @@ pub use section::{
     replace_unique_match, splice_under_heading,
 };
 pub use snippet::make_snippet;
-pub use summary::extract_summary;
+pub use summary::{extract_page_summary, extract_summary};
 pub use validate::{
     SlugResolution, find_wikilinks, lint_markdown, lint_wikilinks, normalize_slug, resolve_slug,
 };

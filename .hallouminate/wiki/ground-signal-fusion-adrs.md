@@ -11,7 +11,7 @@ sources:
 
 Ranked ground combines four retrieval signals with bounded heading and authored-content signals. Phrase search remains separate, and generated navigation stays searchable.[^structure]
 
-ADR-001 through ADR-007 preserve the earlier fusion decisions. ADR-008 records the structural ranking added in PR #575. ADR-009 adds exact matches to the candidate pool.
+ADR-001 through ADR-007 preserve the earlier fusion decisions. ADR-008 records the structural ranking added in PR #575. ADR-009 adds exact matches to the candidate pool. ADR-010 counts the frontmatter title as a page title.
 
 **This page is the durable record, not a companion to one.** The implementation contract it was written against, `.cheese/specs/ground-signal-fusion.md`, lives under the gitignored `.cheese/` tree and is not in the repository — a future reader has these ADRs and the code, nothing else. Cite the code seams, not the spec.
 
@@ -94,6 +94,18 @@ A chunk that holds the query exactly now enters the candidate pool itself, and r
 - **Alternatives:** Reading the pool files for every query was measured and rejected. It failed the 73-query evaluation, because broad ripgrep coverage in path order moved top chunks. Giving equal counts one shared rank and spreading the pool over more files failed the evaluation too.
 - **Consequences:** The evaluation passes with the committed baseline: two more queries pass on the top chunk, and one expected file moves from rank 8 to 9. The root ripgrep pass still cannot add a candidate, so issue #295 stays open for text that is not an identifier or a heading.
 
+### ADR-010: Count the frontmatter title as a page title beside the H1 [status: accepted]
+
+Ranked ground accepts either the frontmatter `title` or the first H1 as the page title, for the title evidence of ADR-008 and the exact match of ADR-009.[^frontmatter-title]
+
+- **Context:** Open Knowledge Format (OKF) pages and many documentation sites keep the page title in YAML frontmatter and use H1 headings for sections. Indexing dropped that title. A search for a concept of the official OKF sample bundles by its own title ranked it first for 31 of 53 concepts.[^okf]
+- **Decision:** Keep both titles. The one that covers more query terms counts once, with the H1 weight of ADR-008. The frontmatter title and description also build the page summary, and the leading tags that fit in 120 characters join `search_text`. The three keys are read apart from the lifecycle keys, so a block that holds one of them twice loses only these three.
+- **Match limit:** Every chunk of a page carries the frontmatter title, so the exact scan keeps one chunk of a page for it. Otherwise a page with many chunks could use up the limit. The scan itself still reads at most 500 chunks.
+- **Scan limits:** The heading scan of ADR-009 applies unchanged. The title must equal a topic of at most eight words, apart from punctuation at its end. The topic leaves out the function words around the query, so `How to rotate the falcon`, with the topic `rotate the falcon`, does not find its own title in the scan. Neither does a title that starts with punctuation, such as a quote mark. BM25 usually finds these pages, because the title is in `search_text`.
+- **Storage:** The title is an optional `frontmatter_title` key in the `structure` JSON. The store schema version stays 7, and the content key of a row without the title does not change. Pages in an index that already exists get the new fields when they change.
+- **Alternatives:** Replacing the H1 title with the frontmatter title was built and rejected. A page with the title `Kestrel rotation | Acme Docs` and the H1 `Kestrel rotation` then lost its exact match for the H1. Raising the schema version was rejected, because every store would rebuild.
+- **Consequences:** In the same sample, the title ranks 53 of 53 concepts first, the description 32 of 53 (was 16), and a body sentence 41 of 51 (was 40). Four of the sample queries moved down one place.
+
 ### Ripgrep resolution diagnostics
 
 Ground emits `ripgrep-unresolved` only when the candidate pool and ripgrep hits are nonempty, but no hits resolve to chunks after the second pass of ADR-009.
@@ -104,6 +116,8 @@ These diagnostics reuse resolver counters; they do not add candidates or change 
 
 [^exact]: `crates/hallouminate-domain/src/search/exact.rs:30,103-202`; `crates/hallouminate-adapters/src/lance.rs:728-779,3141-3178`; `crates/hallouminate-domain/src/search.rs:608-662` (`fuse_together`), `gather_signals` and `named_files`.
 [^diagnostics]: crates/hallouminate-domain/src/search.rs::gather_signals; crates/hallouminate-domain/src/search/ripgrep.rs
+[^frontmatter-title]: `crates/hallouminate-domain/src/indexer/chunk.rs` (`ChunkStructure::titles`); `crates/hallouminate-domain/src/search/exact.rs` (`rate`, `equal_headings`); `crates/hallouminate-domain/src/indexer/format.rs` (`describe_page`); `crates/hallouminate-domain/src/indexer/content_key.rs` (`put_structure`).
+[^okf]: [OKF specification v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md); sample run on its four bundles, unchanged, on 2027-01-01, with one store and daemon for each build.
 
 _Source: PR #561 diagnostics · Updated: 2026-12-29 · Supersedes: —_
 

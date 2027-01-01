@@ -69,7 +69,9 @@ This snapshot ages quickly; check the source before choosing a dependency.
 
 The facts-layer landscape research did not cover METHONTOLOGY, eXtreme Design, Text2KG, Obsidian Breadcrumbs or Dataview inline fields.
 The 2026-11-01 follow-up found no sources for Cognee, Letta memory blocks, Logseq, or Foam.
-The Open Knowledge Format (OKF) appears only in comments on the Karpathy gist; no spec was found.
+The Open Knowledge Format (OKF) has a published specification, v0.3.[^okf] The 2026-10-05 research missed it. Search reads its `title`, `description` and `tags`; see ADR-010 in [[ground-signal-fusion-adrs]].
 It is not known whether oxigraph, rdflib, or sophia_rs support RDF 1.2 triple terms and reifiers.
 
-_Source: [[llm-wiki-facts-layer-landscape-research]] (agent `/briesearch`, 2026-10-05), [[facts-layer-extraction-supersession-research]] (2026-11-01) · Updated: 2026-11-01_
+[^okf]: [OKF specification v0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md), read 2026-12-27.
+
+_Source: [[llm-wiki-facts-layer-landscape-research]] (agent `/briesearch`, 2026-10-05), [[facts-layer-extraction-supersession-research]] (2026-11-01) · Updated: 2027-01-01_

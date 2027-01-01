@@ -63,6 +63,15 @@ lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
 valid `status`.[^frontmatter]
 
+Three more keys feed search: `title`, `description` and `tags`. They let
+imported pages, such as Open Knowledge Format pages, be found by their
+own metadata. A wiki page does not need `title`, because its H1 is the
+title. If a page has both, each one counts as the page title, and the
+frontmatter `title` and `description` replace the H1 and the first
+paragraph in the page summary. Write `tags` as a list, or as one string
+with commas between the tags. Write each key once; if one of the three
+appears twice, indexing ignores all three.[^frontmatter]
+
 `ground` shows indexed page labels, while `wiki-audit` reads the current
 page. Neither `status` nor `last_verified` proves who checked a claim or
 whether the evidence supports it. See [MCP surface](./mcp-surface.md)
