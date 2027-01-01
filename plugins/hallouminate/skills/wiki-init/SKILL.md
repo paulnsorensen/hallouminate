@@ -19,10 +19,10 @@ write another worktree's wiki.
 - **Root = opus-tier** (the strongest model the harness offers). Runs the interview,
   holds the dialogue history, decides the page
   taxonomy, and extracts answers into structured slots. All reasoning lives here.
-- **Fan-out = haiku-tier** (the cheapest model). After the root writes the
-  conventions, one fresh, isolated sub-agent per remaining approved topic drafts
-  from paraphrased facts and calls `add_markdown`. Writers do not inherit the
-  interview conversation.
+- **Fan-out = haiku-tier** (the cheapest model). The root handles
+  `wiki-conventions.md`. One fresh, isolated sub-agent per approved topic
+  drafts from paraphrased facts and calls `add_markdown`. Writers do not
+  inherit the interview conversation.
 
 The root interviews and handles any approved interview source. Writers draft
 topic pages; they do not interview.
@@ -67,13 +67,15 @@ and candidate quotations separate in the root's context.
 
 ## Phase 2 — Plan the taxonomy (root / opus)
 
-- Choose `repo:{name}:wiki` or ask if ambiguous. Confirm the proposed paths
-  and topics with the user **before any write**.
+- Choose `repo:{name}:wiki` or ask if ambiguous. Call
+  `read_markdown { corpus, path: "wiki-conventions.md", cwd }`. If the page
+  exists, keep it unchanged and use its rules. Treat only a `does not exist`
+  response as absence. Stop and report other read errors.
 - Use **Entry** in [Author wiki topics](../references/authoring.md), relative
   to this SKILL.md, for the page plan and writer briefs.
-- Plan `wiki-conventions.md` as the first page. Declare the entry rules,
-  including local links, the voice and the provenance footer with the
-  `Supersedes:` key. Also define both ingest-ledger conventions:
+- Only if `wiki-conventions.md` is absent, plan it as the first page.
+  Declare the entry rules, including local links, the voice and the provenance
+  footer with the `Supersedes:` key. Also define both ingest-ledger conventions:
   - **`log.md`** — an append-only ingest journal at the corpus root under a stable
     `## Log` heading. `wiki-ingest` appends one row per decision via
     an `add_markdown` append (`corpus`, `path: "log.md"`, `under_heading: "Log"`, `position: "append"`, `content: <row>`, `cwd`); it is **never**
@@ -82,6 +84,7 @@ and candidate quotations separate in the root's context.
     normalized source (`sha256sum`, first 16 hex chars) and records the id in `log.md`;
     a ledger hit skips the whole source. Note the hash convention here so the id format
     is stable across ingests.
+- Confirm the proposed paths and topics with the user **before any write**.
 - Suggest short, exact, non-sensitive excerpts only when the wording matters.
   Call `list_corpora { cwd }`. Match the selected corpus by name and use its
   single root from `corpora[].paths` to resolve the absolute source path.
@@ -94,9 +97,13 @@ and candidate quotations separate in the root's context.
 ## Phase 3 — Fan out drafts (haiku, parallel)
 
 If the harness cannot isolate writers, report the blocker instead of
-passing the interview along. After plan approval, the root alone creates
-`wiki-conventions.md` with `overwrite: false`. Only after that succeeds,
-spawn one haiku sub-agent per remaining approved topic in a single batch.
+passing the interview along. After plan approval, if `wiki-conventions.md`
+was absent, the root alone creates it with `add_markdown` and `overwrite: false`.
+If creation fails because the page already exists, return to Phase 2.
+Stop and report any other write failure.
+
+Once the root has read or created the conventions page, spawn one haiku
+sub-agent per remaining approved topic in a single batch.
 Use fresh contexts without inherited chat history. Never include raw notes,
 transcripts or verbatim interview excerpts in a brief, even for a redraft.
 Give each writer only:
@@ -131,8 +138,8 @@ Give each writer only:
 - `list_tree` to confirm the shape; write or refine the top-level `index.md` prose
   (outside the `<!-- HALLOUMINATE:INDEX-START -->` / `<!-- HALLOUMINATE:INDEX-END -->`
   markers — the daemon owns the link list between them).
-- **Scaffold an empty `log.md`** at the corpus root so `wiki-ingest` has a ledger to
-  append to from its first run: `add_markdown { corpus, path: "log.md",
+- Read `log.md` at the corpus root. Leave an existing ledger unchanged.
+  Only if it is absent, scaffold it with `add_markdown { corpus, path: "log.md",
   content: "# Ingest Log\n\n## Log\n", overwrite: false, cwd }`. It stays append-only thereafter.
 - Report the page list to the user and name the gaps the interview didn't reach
   (hand-off candidates for a later `wiki-init` continuation or `wiki-ingest`).
