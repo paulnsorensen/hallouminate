@@ -938,10 +938,10 @@ fn structural_lists(
             authored.push(chunk_id.clone());
             continue;
         };
-        let title_overlap = match &structure.title {
-            Some(title) => heading_overlap(terms, title),
-            None => 0,
-        };
+        let mut title_overlap = 0;
+        for title in structure.titles() {
+            title_overlap = title_overlap.max(heading_overlap(terms, title));
+        }
         if title_overlap > 0 {
             titles.push((title_overlap, rank, chunk_id.clone()));
         }
@@ -1379,24 +1379,28 @@ mod tests {
             title: Some("Generic guide".into()),
             headings: Vec::new(),
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut section = hit("section", "/repo/wiki/section.md", 1, 1);
         section.structure = Some(ChunkStructure {
             title: None,
             headings: vec![(2, "Lantern cache".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut title = hit("title", "/repo/wiki/title.md", 1, 1);
         title.structure = Some(ChunkStructure {
             title: Some("Lantern cache".into()),
             headings: vec![(1, "Lantern cache".into()), (2, "Lantern cache".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut navigation = hit("navigation", "/repo/wiki/index.md", 1, 1);
         navigation.structure = Some(ChunkStructure {
             title: None,
             headings: Vec::new(),
             generated_navigation: true,
+            frontmatter_title: None,
         });
         let neutral = hit("neutral", "/repo/wiki/record.json", 1, 1);
         let hits = pool(vec![body, section, title, navigation, neutral]);
@@ -1418,6 +1422,32 @@ mod tests {
     }
 
     #[test]
+    fn structural_evidence_counts_either_page_title_once() {
+        use crate::indexer::ChunkStructure;
+        let titles = [
+            ("neither", "Generic guide", "Generic page"),
+            ("frontmatter", "Generic guide", "Lantern cache"),
+            ("both", "Lantern cache", "Lantern cache"),
+        ];
+        let mut hits = Vec::new();
+        let mut baseline = Vec::new();
+        for (chunk_id, heading, frontmatter_title) in titles {
+            let mut hit = hit(chunk_id, &format!("/repo/wiki/{chunk_id}.md"), 1, 1);
+            hit.structure = Some(ChunkStructure {
+                title: Some(heading.into()),
+                headings: Vec::new(),
+                generated_navigation: false,
+                frontmatter_title: Some(frontmatter_title.into()),
+            });
+            hits.push(hit);
+            baseline.push((chunk_id.to_string(), 1.0));
+        }
+        let terms = vec!["lantern".into(), "cache".into()];
+        let lists = structural_lists(&pool(hits), &terms, &baseline);
+        assert_eq!(lists[0].chunk_ids, ["frontmatter", "both"]);
+    }
+
+    #[test]
     fn strong_body_evidence_outweighs_a_heading_only_match() {
         use crate::indexer::ChunkStructure;
         let mut body = hit("body", "/repo/wiki/body.md", 1, 1);
@@ -1425,12 +1455,14 @@ mod tests {
             title: None,
             headings: Vec::new(),
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut title = hit("title", "/repo/wiki/title.md", 1, 1);
         title.structure = Some(ChunkStructure {
             title: Some("Lantern cache".into()),
             headings: vec![(1, "Lantern cache".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let hits = pool(vec![body, title]);
         let mut ids = vec!["body".to_string()];
@@ -1551,24 +1583,28 @@ mod tests {
             title: Some("Lantern cache".into()),
             headings: vec![(1, "Lantern cache".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut h2 = hit("h2", "/repo/wiki/h2.md", 1, 1);
         h2.structure = Some(ChunkStructure {
             title: None,
             headings: vec![(2, "Lantern cache".into())],
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut generic = hit("generic", "/repo/wiki/generic.md", 1, 1);
         generic.structure = Some(ChunkStructure {
             title: Some("Generic guide".into()),
             headings: Vec::new(),
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut body = hit("body", "/repo/wiki/body.md", 1, 1);
         body.structure = Some(ChunkStructure {
             title: None,
             headings: Vec::new(),
             generated_navigation: false,
+            frontmatter_title: None,
         });
         let mut answer = hit("answer", "/repo/wiki/answer.md", 1, 1);
         answer.structure = body.structure.clone();
@@ -1577,6 +1613,7 @@ mod tests {
             title: None,
             headings: Vec::new(),
             generated_navigation: true,
+            frontmatter_title: None,
         });
         let hits = pool(vec![h1, h2, generic, body, answer, navigation]);
         let terms = vec!["lantern".into(), "cache".into()];
@@ -2129,6 +2166,26 @@ mod tests {
             }
             Ok(found)
         }
+
+        /// Reads the stored structure, as the LanceDB scan does.
+        async fn retrieve_heading_in(
+            &self,
+            _corpus_key: &CorpusKey,
+            topic: &str,
+            limit: usize,
+            _handle: Option<&RootHandle>,
+        ) -> Result<Vec<SearchHit>> {
+            let mut found = Vec::new();
+            for hit in &self.indexed {
+                let structure = serde_json::to_string(&hit.structure).expect("plain data");
+                let in_structure = structure.to_lowercase().contains(&format!("\"{topic}"));
+                let in_text = hit.text.to_lowercase().contains(&format!("# {topic}"));
+                if (in_structure || in_text) && found.len() < limit {
+                    found.push(hit.clone());
+                }
+            }
+            Ok(found)
+        }
     }
 
     fn titled_hit(chunk_id: &str, title: &str, text: &str) -> SearchHit {
@@ -2139,6 +2196,7 @@ mod tests {
                 title: Some(title.into()),
                 headings: vec![(1, title.into())],
                 generated_navigation: false,
+                frontmatter_title: None,
             }),
             ..hit(chunk_id, &format!("/repo/wiki/{chunk_id}.md"), 1, 10)
         }
@@ -2217,6 +2275,165 @@ mod tests {
         };
 
         assert_eq!(ranked_ids(&store, "queue drain").await, ["equal", "body"]);
+    }
+
+    /// The hit that indexing makes for a page with one chunk.
+    fn page_hit(chunk_id: &str, markdown: &str) -> SearchHit {
+        use crate::indexer::{Format, HandlerRegistry, PrepareCtx};
+        let file_ref = format!("/repo/wiki/{chunk_id}.md");
+        let prepared = HandlerRegistry::new(text_splitter::Characters, 10_000)
+            .handler(Format::Markdown)
+            .prepare(&PrepareCtx {
+                corpus_key: &corpus_key(),
+                file: &crate::common::FileRef::new(PathBuf::from(&file_ref)),
+                mtime: crate::common::Mtime(1),
+                bytes: markdown.as_bytes(),
+                content_hash: "hash".into(),
+                indexed_at_ms: 1,
+            })
+            .expect("prepare page");
+        assert_eq!(prepared.chunks.len(), 1, "{markdown}");
+        let chunk = prepared.chunks[0].clone();
+        SearchHit {
+            text: chunk.text,
+            search_text: chunk.search_text,
+            structure: chunk.structure,
+            ..hit(chunk_id, &file_ref, 1, 10)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_leads_for_its_frontmatter_title_and_for_its_h1() {
+        let sections = "## Kestrel rotation\n\nSteps.\n\n## Falcon rota\n\nSteps.";
+        let store = FakeIndexedStore {
+            fts: vec!["sections".into(), "page".into()],
+            indexed: vec![
+                titled_hit("sections", "Operations", sections),
+                page_hit(
+                    "page",
+                    "---\ntitle: Falcon rota\n---\n# Kestrel rotation\n\nWeekly.\n",
+                ),
+            ],
+        };
+
+        for query in ["falcon rota", "kestrel rotation"] {
+            assert_eq!(
+                ranked_ids(&store, query).await,
+                ["page", "sections"],
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_titled_in_frontmatter_ranks_first_from_outside_the_pool() {
+        let store = FakeIndexedStore {
+            fts: vec!["body".into()],
+            indexed: vec![
+                titled_hit("body", "Operations", "Read the falcon rota."),
+                page_hit("page", "---\ntitle: Falcon rota\n---\nWeekly.\n"),
+            ],
+        };
+
+        assert_eq!(ranked_ids(&store, "falcon rota").await, ["page", "body"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_titled_in_frontmatter_takes_one_place_of_the_exact_limit() {
+        for body in ["# Falcon rota\n\nWeekly.\n", "Weekly.\n"] {
+            let first = page_hit("page", &format!("---\ntitle: Falcon rota\n---\n{body}"));
+            let mut indexed = Vec::new();
+            for (chunk_id, line_start) in [("later", 11), ("last", 21)] {
+                indexed.push(SearchHit {
+                    chunk_id: chunk_id.into(),
+                    text: "Monthly.".into(),
+                    line_start,
+                    ..first.clone()
+                });
+            }
+            indexed.insert(1, first);
+            let store = FakeIndexedStore {
+                fts: Vec::new(),
+                indexed,
+            };
+
+            let query = ExactQuery::parse("falcon rota");
+            let (query, found) = retrieve_exact(&store, &corpus_key(), query, 1, None)
+                .await
+                .expect("scan over a fake store");
+            assert_eq!(found.len(), 1, "{body}");
+            assert_eq!(found[0].chunk_id, "page", "{body}");
+            assert_eq!(query.rate(&found[0]), Some(ExactMatch::Title), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_best_chunk_of_a_page_titled_in_frontmatter_stands_for_the_page() {
+        let page = page_hit("page", "---\ntitle: Falcon rota\n---\nWeekly.\n");
+        let heading = "## Falcon rota\n\nWeekly.";
+        let links = "# Falcon rota\n\n- [Kestrel](kestrel.md)";
+        let mut wrong = Vec::new();
+        for (case, first, second, expected) in [
+            ("two equal headings", (heading, false), (heading, false), 1),
+            ("a later heading", ("Weekly.", false), (heading, false), 11),
+            (
+                "links, then prose",
+                ("- [A](a.md)", true),
+                ("Weekly.", false),
+                11,
+            ),
+            ("titled links", (links, true), ("Weekly.", false), 11),
+        ] {
+            let mut indexed = Vec::new();
+            for (line_start, (text, generated_navigation)) in [(11, second), (1, first)] {
+                let mut chunk = SearchHit {
+                    chunk_id: format!("page:{line_start}"),
+                    text: text.into(),
+                    line_start,
+                    ..page.clone()
+                };
+                let structure = chunk.structure.as_mut().expect("prepared page");
+                structure.generated_navigation = generated_navigation;
+                indexed.push(chunk);
+            }
+            let store = FakeIndexedStore {
+                fts: Vec::new(),
+                indexed,
+            };
+
+            let query = ExactQuery::parse("falcon rota");
+            let (query, found) = retrieve_exact(&store, &corpus_key(), query, 1, None)
+                .await
+                .expect("scan over a fake store");
+            let mut got = Vec::new();
+            for hit in &found {
+                got.push((hit.line_start, query.rate(hit)));
+            }
+            if got != [(expected, Some(ExactMatch::Title))] {
+                wrong.push((case, got));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn either_page_title_marks_a_glossary_and_a_navigation_page_never_rates_as_titled() {
+        let query = ExactQuery::parse("falcon rota");
+        for (h1, frontmatter_title, generated_navigation, expected) in [
+            ("Index", "Falcon rota", true, ExactMatch::Partial),
+            ("Terms", "Glossary", false, ExactMatch::Whole),
+            ("Glossary", "Terms", false, ExactMatch::Whole),
+        ] {
+            let mut hit = titled_hit("page", h1, "## Falcon rota\n\nWeekly.");
+            let structure = hit.structure.as_mut().expect("titled hit");
+            structure.frontmatter_title = Some(frontmatter_title.into());
+            structure.generated_navigation = generated_navigation;
+            assert_eq!(
+                query.rate(&hit),
+                Some(expected),
+                "{h1} / {frontmatter_title}"
+            );
+        }
     }
 
     #[test]
