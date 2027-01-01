@@ -114,7 +114,8 @@ frontmatter, as Open Knowledge Format pages and many documentation sites do.
   these fields.
 
 A page that is already indexed gets these fields when it changes. To apply
-them to every page, delete the ground directory and run `hallouminate index`.
+them to every page, run `hallouminate daemon stop`, delete the ground
+directory, and run `hallouminate index`, which starts the daemon again.
 
 #### Score
 
