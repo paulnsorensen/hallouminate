@@ -853,5 +853,137 @@
       ],
       "line_start": 47
     }
+  },
+  {
+    "id": "catalog-title-exact",
+    "query": "weekly active buyers",
+    "expected_chunk": {
+      "file": "shop-catalog/wab.md",
+      "heading_path": [
+        "Definition"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-title-table",
+    "query": "Order line facts",
+    "expected_chunk": {
+      "file": "shop-catalog/fct_ord_ln.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-title-question",
+    "query": "what is the refund ledger",
+    "expected_chunk": {
+      "file": "shop-catalog/fct_rfnd.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-title-task",
+    "query": "how do I recover a stalled carrier import",
+    "expected_chunk": {
+      "file": "shop-catalog/runbook-07.md",
+      "heading_path": [
+        "Before you start"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-description-symptom",
+    "query": "parcel tracking stopped updating overnight",
+    "expected_chunk": {
+      "file": "shop-catalog/runbook-07.md",
+      "heading_path": [
+        "Before you start"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-description-content",
+    "query": "which table holds the consent choice of an account holder",
+    "expected_chunk": {
+      "file": "shop-catalog/dim_cust.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-description-paraphrase",
+    "query": "how many items were on the shelves at the end of the day",
+    "expected_chunk": {
+      "file": "shop-catalog/stk_snap.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-tag-question",
+    "query": "where do we record a chargeback",
+    "expected_chunk": {
+      "file": "shop-catalog/fct_rfnd.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-tag-phrase",
+    "query": "gdpr and pii data",
+    "expected_chunk": {
+      "file": "shop-catalog/dim_cust.md",
+      "heading_path": [
+        "Schema"
+      ],
+      "line_start": 7
+    }
+  },
+  {
+    "id": "catalog-body-delay",
+    "query": "why do refund totals trail the payment provider by a day",
+    "expected_chunk": {
+      "file": "shop-catalog/fct_rfnd.md",
+      "heading_path": [
+        "Known limits"
+      ],
+      "line_start": 25
+    }
+  },
+  {
+    "id": "catalog-body-gap",
+    "query": "which warehouse has missing rows after it changed scanners",
+    "expected_chunk": {
+      "file": "shop-catalog/stk_snap.md",
+      "heading_path": [
+        "Gaps"
+      ],
+      "line_start": 25
+    }
+  },
+  {
+    "id": "catalog-body-exclusion",
+    "query": "does a purchase without an account count as an active buyer",
+    "expected_chunk": {
+      "file": "shop-catalog/wab.md",
+      "heading_path": [
+        "Caveats"
+      ],
+      "line_start": 28
+    }
   }
 ]
