@@ -80,7 +80,8 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
   no page for it. A search result cannot prove that no other page owns the URL,
   so never fall back to a search, and never reuse a page on a phrase or title match alone.
 
-The source page keeps this indexed retrieval spine in normal body text, with
+The source page opens with the shared **Frontmatter** block: `type: Source`, and `title` equal to
+the exact source title. It then keeps this indexed retrieval spine in normal body text, with
 source-appropriate evidence sections after it:
 
 ```markdown
@@ -384,7 +385,8 @@ Before journaling, verify the complete topic-and-source write set with the froze
    - When no page in the top 3 duplicates the target, a passing probe is done and a failing
      probe goes to step 3. A rerun after one merge that still fails also goes to step 3.
 3. If any probe still fails, revise only the H1, lead, headings, or section opening once. Do not add
-   keyword lists, and never retitle a page that existed before the run. Rerun the identical
+   keyword lists, and never retitle a page that existed before the run. If the page has `title`
+   and `description`, keep them in step with the revised H1 and lead. Rerun the identical
    frozen probes after that single bounded revision.
 4. A source-title probe miss is a warning, never a rollback, and so is any other probe miss after
    step 3, including an exact topic-identity miss. Preserve every written page and return

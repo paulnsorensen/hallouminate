@@ -35,6 +35,7 @@ for humans:
 | `created: <YYYY-MM-DD>` | Keys the deterministic identity (`wiki_ref = uuid5(roadmap/goal@created)`). Stamp once at authoring; never change it after import — a changed date is a brand-new node to milknado. |
 | First `# H1` | Becomes the milknado node description. |
 | `prereqs: [a, b]` | Goal slugs in the same roadmap that must land first (edges in the graph). Every slug must name a sibling `<slug>.md` or import fails. The wikilink form `down: ["[[a]]"]` also works. |
+| `type`, `title`, `description`, `tags` | Goal files only, for search. milknado ignores them. Follow **Frontmatter** in [Author wiki topics](../references/authoring.md), relative to this SKILL.md. Use `type: Goal`. `description` restates the Intent and adds no commitment. `index.md` does not get them. |
 | `## Intent` / `## Acceptance` | Human-owned prose. milknado preserves them byte-for-byte on every sync. |
 | Outcome + harvest markers | Never pre-add. `milknado roadmap export` appends and owns them, plus the `status:` / `last_synced:` frontmatter keys. |
 
@@ -89,6 +90,10 @@ slug: <goal-slug>
 roadmap: <roadmap-slug>
 created: <YYYY-MM-DD>
 prereqs: []
+type: Goal
+title: "<Goal title>"
+description: "<One sentence: what is true when this goal is done.>"
+tags: [<search term that the text does not use>, <synonym>]
 ---
 # <Goal title>
 

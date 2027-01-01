@@ -79,7 +79,11 @@ source of truth; run `index` after edits made outside hallouminate.
 # Authoring (REQUIRED for `add_markdown`)
 
 The `add_markdown` description holds the full rules. In short: ONE TOPIC PER \
-FILE. FIRST NON-BLANK LINE IS H1 (after optional frontmatter). FILE STEM \
+FILE. FIRST NON-BLANK LINE IS H1 (after optional frontmatter). OPEN EACH NEW \
+TOPIC PAGE WITH FRONTMATTER so that search finds it: `title` (same text as \
+the H1), `description` (one sentence with the conclusion), `tags` (search \
+words that the text does not use), and `type` (such as Decision or Workflow). \
+Do not add these keys to old pages, `index.md` or `log.md`. FILE STEM \
 MATCHES THE SLUG (kebab case). LEAD WITH THE CONCLUSION. Cite non-obvious \
 claims with `[^N]` footnotes. Call `read_markdown` before `overwrite: true`. \
 The daemon keeps the link list of each ancestor `index.md` between \
@@ -1768,6 +1772,7 @@ mod tests {
         let headline_rules = [
             "one topic per file",
             "first non-blank line is h1",
+            "open each new topic page with frontmatter",
             "file stem matches the slug",
             "lead with the conclusion",
             "[^n]",

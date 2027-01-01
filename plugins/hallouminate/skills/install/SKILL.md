@@ -230,8 +230,9 @@ corpus seeded in Phase 6. Resolve its lint warnings.
 
 If MCP has not loaded, use an atomic create-only write to
 `.hallouminate/wiki/<slug>.md`. If the tool cannot guarantee this, stop
-until MCP is available. With either method, leave an occupied path untouched
-and agree on a different path with the user before retrying.
+until MCP is available. A direct write returns no warnings, so check the
+frontmatter block yourself. With either method, leave an occupied path
+untouched and agree on a different path with the user before retrying.
 
 ## Phase 8 — Index & verify
 

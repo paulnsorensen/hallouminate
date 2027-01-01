@@ -7,10 +7,11 @@ beyond the calling skill's scope.
 ## Entry
 
 Follow `wiki-conventions.md` where present. Keep one topic per file.
-After optional lifecycle frontmatter, start with `# Title` matching the
-kebab-case filename (`# Corpus walker` → `corpus-walker.md`). Lead with
-the conclusion. Prefer concrete examples, roughly 50–150 lines, and H2/H3
-sections for distinct points. Never pad sparse facts.
+Open a new page with its frontmatter block (see **Frontmatter** below), then
+`# Title` matching the kebab-case filename (`# Corpus walker` →
+`corpus-walker.md`). Lead with the conclusion. Prefer concrete examples,
+roughly 50–150 lines, and H2/H3 sections for distinct points. Never pad
+sparse facts.
 
 Footnote non-obvious claims. Cite code as `path:line` text, never a link
 or a copy. End with `_Source: <how we know this> · Updated: <date> · Supersedes: <if any>_`.
@@ -23,6 +24,54 @@ have permission to import it. Copy it with `add_markdown` (for example,
 `sources/<slug>.md`) and link the corpus-relative copy. If it belongs in
 another configured corpus, keep it there. Omit unresolved local links.
 Never import private notes or memories.
+
+### Frontmatter
+
+Put these four Open Knowledge Format keys at the top of every new page.
+Search uses `title`, `description` and `tags` to find the page.
+
+```markdown
+---
+type: Decision
+title: "Page leases"
+description: "A page lease expires after 30 seconds, so a crashed writer cannot block a page."
+tags: [mutex, stale lock, concurrency]
+---
+# Page leases
+```
+
+- `title`: the same text as the H1. Keep the H1.
+- `description`: one sentence that states the conclusion of the page, not
+  its subject. The page text must support it. Stay under about 200
+  characters: search keeps 280 for the title and description together.
+- `tags`: three to six terms that a reader would search for and that the
+  page text does not use, such as synonyms or symptoms. Put the best first.
+  Search reads only the leading tags that fit in 120 characters.
+- `type`: one value from this list. Hallouminate ignores it; other readers
+  of the format require it.
+
+  | `type` | The page holds |
+  |---|---|
+  | `Architecture` | how the parts fit and behave |
+  | `Decision` | a choice and its reasons |
+  | `Convention` | a rule that contributors follow |
+  | `Workflow` | steps to do a task |
+  | `Gotcha` | a trap, its cause and the way around it |
+  | `Source` | one external or imported source (`sources/`) |
+  | `Goal` | one roadmap goal (`wiki-roadmap` only) |
+  | `Reference` | any other facts to look up |
+
+Always put `title` and `description` in double quotes, and escape `"` and
+`\` inside them. Quote a tag that YAML would read as a number, a date or a
+boolean, or that holds a comma, `: ` or ` #`. Write each key once.
+
+Optional lifecycle keys (`status`, `owner`, `last_verified`, `confidence`,
+`sources`) go in the same block and keep their hallouminate values.
+
+`wiki-conventions.md` and source pages get the four keys. An imported copy
+gets them in its own block if it has one, never in a second block. Do not
+add them to `index.md` or `log.md`: these are navigation and a journal,
+which the format reserves, and they must not outrank topic pages.
 
 ## Route a claim
 
@@ -37,9 +86,15 @@ topic. Create a page only when no page covers it.
 - **Existing page:** Call `read_markdown`, retain the exact original
   `content` for rollback, then call `backlinks`. Identify pages that rely
   on the assertion. Preserve compatible text and edit only the affected
-  section and provenance. Use `overwrite: true` for the revised page.
+  section and provenance. If the page has `title`, `description`, `tags` or
+  `type`, keep those keys correct after the edit. Never add a key that the
+  page lacks, also when you merge another page into it: the owner migrates
+  old pages. Use `overwrite: true` for the revised page.
 - **New page:** Record its path for rollback. Use `overwrite: false`.
-- Call `add_markdown { cwd, corpus, path, content, overwrite }` and check
-  lint warnings. The daemon reindexes the page and maintains ancestor
+- Call `add_markdown { cwd, corpus, path, content, overwrite }` and read
+  the `warnings` in the result. A frontmatter warning means that search
+  lost the block or a field: fix it and write the page again. A repeated
+  key or a value that is not text gives no warning, so check for both
+  yourself. The daemon reindexes the page and maintains ancestor
   `index.md` link lists. Never edit inside the `HALLOUMINATE:INDEX-START`
   and `HALLOUMINATE:INDEX-END` markers.
