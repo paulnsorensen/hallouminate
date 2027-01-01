@@ -182,26 +182,17 @@ Run `hallouminate config init` to write the XDG baseline config
 confirm it parses. Don't hand-edit the baseline here — the per-repo wiki is
 declared by a repo-layer config in Phase 6.
 
-## Phase 5 — Socratic discovery (where & how)
+## Phase 5 — Plan one useful page
 
-Before writing anything, work out *where* the wiki should live and *what* it
-should first capture. Ask the user a short, focused sequence of questions — one
-decision at a time, Socratic style, each building on the last. Use the
-`AskUserQuestion` tool. Cover at least:
+Use **First page** in [Plan the first entries](../references/bootstrap.md)
+(relative to this SKILL.md). Keep discovery to 3–4 short `AskUserQuestion`
+turns, reflecting each answer in one line:
 
-- **Where**: Which repository/directory gets the wiki? Default to the current
-  working directory if it's a git repo — confirm with
-  `git rev-parse --show-toplevel`.
-- **What first**: The single most valuable thing to capture first — an
-  architecture overview, onboarding/setup, a key domain concept, or a runbook?
-  Resist breadth; one genuinely useful page beats ten stubs.
-- **Audience**: Who reads this — future-you, new contributors, or other agents?
-  That sets the tone and depth.
-- **Git**: Confirm you may create a branch and commit. Ask for a branch name or
-  propose one (e.g. `hallouminate-wiki`).
-
-Keep it to 3–4 crisp questions. Reflect each answer back in one line before
-moving on, so the user can course-correct early.
+1. Unless given a target, ask where the wiki belongs. Offer the current
+   Git repository after checking `git rev-parse --show-toplevel`.
+2. Agree on the first topic and audience using the shared questions.
+3. Confirm permission to branch and commit. Agree on a branch name
+   (for example, `hallouminate-wiki`).
 
 ## Phase 6 — Seed the repo
 
@@ -232,28 +223,15 @@ landing in `~/.local/state/hallouminate/daemon-bootstrap.log`. The README's
 
 ## Phase 7 — Author the first wiki page
 
-Using what you learned in Phase 5, write the first page. Convention: one topic
-per file, first line is `# Title`, and the file stem matches the slug
-(e.g. `architecture.md` → `# Architecture`).
+Write the agreed page yourself from the repository evidence. Follow **Entry**
+and **New page** in [Author wiki topics](../references/authoring.md),
+relative to this SKILL.md. Prefer the `add_markdown` MCP tool with the
+corpus seeded in Phase 6. Resolve its lint warnings.
 
-Prefer the MCP tool `mcp__hallouminate__add_markdown` — pass `cwd` as your
-own active checkout directory. It writes under the
-corpus' first root atomically, auto-reindexes just that file, and returns
-advisory lint `warnings` (empty links, heading-level jumps, empty mermaid
-blocks). If the MCP tools haven't loaded yet this session, write the file
-directly to `.hallouminate/wiki/<slug>.md` instead and rely on Phase 8 to index.
-
-Make the first page genuinely useful and grounded in the *actual* repo — read
-real code and configs to get it right; don't invent. Resolve any lint warnings
-`add_markdown` reports.
-
-If the page links to a local file outside the wiki (an absolute path, `~`, or
-a relative path escaping `.hallouminate/wiki/`), copy that file into the wiki
-first — `add_markdown` it (e.g. under `sources/<slug>.md`) or, if it belongs to
-a different knowledge base, into a corpus declared in config — then link the
-corpus-relative copy. `ground` never indexes targets outside a corpus, and such
-links break when the wiki moves. Web URLs pass through unchanged; cite code as
-`path:line` text, not a link.
+If MCP has not loaded, use an atomic create-only write to
+`.hallouminate/wiki/<slug>.md`. If the tool cannot guarantee this, stop
+until MCP is available. With either method, leave an occupied path untouched
+and agree on a different path with the user before retrying.
 
 ## Phase 8 — Index & verify
 
@@ -269,8 +247,8 @@ wiring all work.
 
 ## Phase 9 — Commit with git
 
-On the branch agreed in Phase 5, stage and commit the scaffolding plus the first
-page:
+Only with Phase 5 approval, create the agreed branch and commit the scaffolding
+and first page:
 
 ```sh
 git checkout -b <branch>
@@ -287,6 +265,5 @@ Show the diff and summarize what landed. Then offer next steps:
 
 ## Done
 
-Recap for the user: binary installed (prebuilt, no toolchain), MCP server
-available for their harness, config initialized, repo seeded with `init-repo`,
-first wiki page authored + indexed + committed, and how to grow it from here.
+Report the binary, MCP and config status, the seeded repo and the verified
+first page. Say whether you committed it and how to grow the wiki.
