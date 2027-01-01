@@ -36,7 +36,8 @@ Format pages do. The `catalog-*` queries ask for these pages by title, by
 description, by tag and by page text. `finance-report.md` and `dashboard-tour.md`
 repeat the same words without owning the topic. Keep the words that a title,
 description or tag query tests out of the body of its page, or the query passes
-without the frontmatter.
+without the frontmatter. Two queries share a word with the body and protect less:
+`catalog-description-paraphrase` (`shelf`) and `catalog-title-task` (`carrier`).
 
 Give each query at least one word that occurs in the text of some page. A query
 whose only ripgrep hits are in frontmatter raises `ripgrep-unresolved`, and the

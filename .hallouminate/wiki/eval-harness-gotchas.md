@@ -166,7 +166,7 @@ It now orders equal counts by root-relative path, then `line_start`, then chunk 
 Five diagnostic runs across three absolute roots then produce identical per-signal ranks and fused scores.
 The `hallouminate::search` debug log `pre-fusion signal order` (`crates/hallouminate-domain/src/search.rs`, `signal_order_log`) prints the four pre-fusion lists; capture it at `DEBUG` to re-run this diagnosis against a copied fixture.
 
-Consequence: the baseline of PR #497 was measured under the old hash-dependent tie order, so `outside-root-refused` then landed at rank 2 deterministically (expected chunk: fts 2, vector 1, ripgrep absent, contains 6; `corpus-walker.md:19`: fts 8, vector 12, ripgrep 6, contains absent; fused gap 0.0005).
+Consequence: the baseline of PR #439 was measured under the old hash-dependent tie order and has `outside-root-refused` at rank 1. Under the new order the query landed at rank 2 deterministically, and the baseline of PR #497 records that (expected chunk: fts 2, vector 1, ripgrep absent, contains 6; `corpus-walker.md:19`: fts 8, vector 12, ripgrep 6, contains absent; fused gap 0.0005).
 The expected chunk is absent from the ripgrep list because the file's earlier lines consume the per-file `--max-count` cap — the documented per-file-versus-per-chunk limit in `search/ripgrep.rs`.
 The baseline of 2027-01-01 (CI run 53182818060) replaced that one. The expected chunk of `outside-root-refused` ranks first in it, and the ratchet protects the query again.
 Measure each later baseline on CI too (`mode=measure`). Do not edit the baseline locally.
