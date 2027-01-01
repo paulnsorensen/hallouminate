@@ -32,8 +32,9 @@ Never import private notes or memories.
 
 ### Frontmatter
 
-Put these four Open Knowledge Format keys at the top of every new page.
-Search uses `title`, `description` and `tags` to find the page.
+Put these four Open Knowledge Format keys at the top of every new page,
+also when `wiki-conventions.md` does not name them. Search uses `title`,
+`description` and `tags` to find the page.
 
 ```markdown
 ---
