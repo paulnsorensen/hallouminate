@@ -39,9 +39,10 @@ description or tag query tests out of the body of its page, or the query passes
 without the frontmatter. Two queries share a word with the body and protect less:
 `catalog-description-paraphrase` (`shelf`) and `catalog-title-task` (`carrier`).
 
-Give each query at least one word that occurs in the text of some page. A query
-whose only ripgrep hits are in frontmatter raises `ripgrep-unresolved`, and the
-harness rejects the run.
+Give each query at least one content word that occurs in the text of a page it
+should find. Search drops stop words such as `the` and one-letter words, so they
+do not count. A query whose only ripgrep hits are in frontmatter raises
+`ripgrep-unresolved`, and the harness rejects the run.
 
 Authoring order matters. The query set and fixture corpus are frozen and
 measured *before* the ranking code they evaluate is changed, so the queries

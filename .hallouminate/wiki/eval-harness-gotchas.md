@@ -73,7 +73,10 @@ resolves to a chunk, and ground emits `ripgrep-unresolved`. The gate above then
 rejects the run. The one-word query `chargeback`, which occurs only as a tag in
 `eval/fixtures/wiki/shop-catalog/fct_rfnd.md`, failed this way on 2027-01-01.
 
-Give each query at least one word that occurs in the text of some page. Do not
+Give each query at least one content word that occurs in the text of a page it
+should find. Stop words and one-letter words do not count, because
+`normalized_words` (`crates/hallouminate-domain/src/corpus/keywords.rs:26`) drops
+them before ripgrep runs: `the chargeback` fails like `chargeback`. Do not
 move `ripgrep-unresolved` to the advisory list for this: the code also reports a
 ripgrep signal that is really lost. Outside the harness, `ground` shows the same
 warning for such a query, although the page is found by its frontmatter.
