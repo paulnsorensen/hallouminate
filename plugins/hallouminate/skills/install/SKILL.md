@@ -228,8 +228,10 @@ and **New page** in [Author wiki topics](../references/authoring.md),
 relative to this SKILL.md. Prefer the `add_markdown` MCP tool with the
 corpus seeded in Phase 6. Resolve its lint warnings.
 
-If MCP has not loaded, write the new page directly to
-`.hallouminate/wiki/<slug>.md` instead. Use Phase 8 to index it.
+If MCP has not loaded, use an atomic create-only write to
+`.hallouminate/wiki/<slug>.md`. If the tool cannot guarantee this, stop
+until MCP is available. With either method, leave an occupied path untouched
+and agree on a different path with the user before retrying.
 
 ## Phase 8 — Index & verify
 

@@ -184,8 +184,14 @@ python3 <this-skill-dir>/scripts/ingest-ledger check <source-file> --ledger <led
 
 ### Layer 2 — Near-duplicate (numeric, primary signal `z_score`)
 
-For each atomic claim that survived Layer 1, use the locate step's top `DocFile` `score` and
-`z_score` (file-level — `z_score` drives the banding) plus the read-back section.
+For `{ match: none }`, check the Phase 2 `ground` candidates and `index.md`
+glosses. Read plausible matches. If you confirm that no page owns the topic,
+send the claim directly to Layer 3 as **novel**. If the check is incomplete,
+report the gap and stop before drafting.
+
+For any match, use the read-back section and that page's file-level
+`DocFile.score` and `DocFile.z_score` when available. A missing `z_score`
+is not a missing match.
 Send conflicts to Phase 3a before skipping or merging, even for near-duplicates:
 
 | Condition | Band | Decision |
@@ -271,12 +277,14 @@ do not generate index-time or per-chunk LLM context.
 **Merge two pages.** A merge folds one page into a survivor and removes the other page. When
 more than two pages are duplicates, merge each one into the same survivor.
 
-1. `read_markdown` both pages. Fold each claim from the removed page into the survivor
-   using the existing-page steps. Send conflicting assertions through Phase 3a.
-   Rebase each relative Markdown link and footnote target in the moved content from the removed
-   page's directory to the survivor's directory, so it still points at the same file.
-   Then `add_markdown { overwrite: true }` the survivor. Record
-   `Supersedes: <removed path> · <date>` in the survivor's provenance footer.
+1. `read_markdown` both pages. Keep the survivor's exact original content for
+   rollback and check its `backlinks`. Merge all claims into the survivor in memory,
+   preserving compatible text and sending conflicts through Phase 3a.
+   Rebase each relative Markdown link and footnote target in the moved content from
+   the removed page's directory to the survivor's directory. Add
+   `Supersedes: <removed path> · <date>` to the draft's provenance footer.
+   Write the complete survivor once with `add_markdown { overwrite: true }`
+   and check lint warnings.
 2. `read_markdown` the survivor again. Confirm that it holds every claim of the removed page,
    as text or as a flagged conflict.
 3. Find every page that links to the removed page: `backlinks` on its path, a `ground` phrase
@@ -295,11 +303,14 @@ more than two pages are duplicates, merge each one into the same survivor.
 5. Delete the removed page with `delete_markdown`.
 6. Append one row: `<date> · <source-hash> · pages-merged · <survivor> · removed <removed path>`.
 
-When step 2 finds a missing claim, the link search returns a `counts-truncated` or
-`phrase-truncated` warning, or a write after step 1 fails, stop the merge. Keep the removed
-page, report the failed step and the action that would unblock it, and return `blocked` for
-the claim. Append no `pages-merged` row. The source then gets no completion row, so the next
-run resumes it as `partial`.
+If step 2 finds a missing claim, the link search returns a `counts-truncated` or
+`phrase-truncated` warning, or a write fails before deletion, stop the merge. Keep the removed
+page. If deletion fails, stop before appending the `pages-merged` row. If the append
+fails, report that deletion succeeded but the journal entry is unconfirmed. Check
+`log.md` before retrying the append. Do not repeat the merge.
+
+In each case, report the failed step and how to unblock it. Return `blocked` for the
+claim and omit the source completion row.
 
 **Resolve a URL clash.** A `source-key` `clash`, before or after a write, never ends a claim by
 itself. Resolve a clash at most once per claim. Read every page that claims the URL:

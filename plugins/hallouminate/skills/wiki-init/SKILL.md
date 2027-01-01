@@ -19,9 +19,10 @@ write another worktree's wiki.
 - **Root = opus-tier** (the strongest model the harness offers). Runs the interview,
   holds the dialogue history, decides the page
   taxonomy, and extracts answers into structured slots. All reasoning lives here.
-- **Fan-out = haiku-tier** (the cheapest model). Once the user approves the page
-  plan, one fresh, isolated sub-agent per topic drafts from paraphrased facts
-  and calls `add_markdown`. Writers do not inherit the interview conversation.
+- **Fan-out = haiku-tier** (the cheapest model). After the root writes the
+  conventions, one fresh, isolated sub-agent per remaining approved topic drafts
+  from paraphrased facts and calls `add_markdown`. Writers do not inherit the
+  interview conversation.
 
 The root interviews and handles any approved interview source. Writers draft
 topic pages; they do not interview.
@@ -93,11 +94,12 @@ and candidate quotations separate in the root's context.
 ## Phase 3 — Fan out drafts (haiku, parallel)
 
 If the harness cannot isolate writers, report the blocker instead of
-passing the interview along. After plan approval, write the conventions
-first. Spawn one haiku sub-agent per topic in a single batch, using fresh
-contexts without inherited chat history. Never include raw notes, transcripts
-or verbatim interview excerpts in a brief, even for a redraft. Give each
-writer only:
+passing the interview along. After plan approval, the root alone creates
+`wiki-conventions.md` with `overwrite: false`. Only after that succeeds,
+spawn one haiku sub-agent per remaining approved topic in a single batch.
+Use fresh contexts without inherited chat history. Never include raw notes,
+transcripts or verbatim interview excerpts in a brief, even for a redraft.
+Give each writer only:
 
 - the selected `corpus` and the absolute path of the intended checkout,
 - the slug, path, H1 title, and paraphrased facts for that topic,
