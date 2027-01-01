@@ -65,6 +65,19 @@ list without deciding whether the code means a broken signal.
 via `format!` or held in a constant would evade it. Every construction site uses
 a string literal today.
 
+## A query that matches only frontmatter aborts the run
+
+Ripgrep reads the whole file, but no chunk holds the frontmatter lines. When
+every ripgrep hit of a query is a `title`, `description` or `tags` line, no hit
+resolves to a chunk, and ground emits `ripgrep-unresolved`. The gate above then
+rejects the run. The one-word query `chargeback`, which occurs only as a tag in
+`eval/fixtures/wiki/shop-catalog/fct_rfnd.md`, failed this way on 2027-01-01.
+
+Give each query at least one word that occurs in the text of some page. Do not
+move `ripgrep-unresolved` to the advisory list for this: the code also reports a
+ripgrep signal that is really lost. Outside the harness, `ground` shows the same
+warning for such a query, although the page is found by its frontmatter.
+
 ## `run_arm` runs the sweep twice; only the second one is a measurement
 
 `run_arm` calls `run_sweep` twice — a discarded warmup pass to absorb cold-start

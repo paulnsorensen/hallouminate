@@ -30,6 +30,18 @@ and some are abstract paraphrases that share no distinctive content word with
 it, which is what keeps the set able to tell the lexical and semantic signals
 apart.
 
+`fixtures/wiki/shop-catalog/` covers pages that keep their title, description and
+tags in YAML frontmatter and use H1 headings for sections, as Open Knowledge
+Format pages do. The `catalog-*` queries ask for these pages by title, by
+description, by tag and by page text. `finance-report.md` and `dashboard-tour.md`
+repeat the same words without owning the topic. Keep the words that a title,
+description or tag query tests out of the body of its page, or the query passes
+without the frontmatter.
+
+Give each query at least one word that occurs in the text of some page. A query
+whose only ripgrep hits are in frontmatter raises `ripgrep-unresolved`, and the
+harness rejects the run.
+
 Authoring order matters. The query set and fixture corpus are frozen and
 measured *before* the ranking code they evaluate is changed, so the queries
 cannot be shaped, even unconsciously, toward whatever the new implementation
