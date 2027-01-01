@@ -117,6 +117,10 @@ plugins/hallouminate/
 └── README.md
 ```
 
+When copying just `skills/`, include `skills/references/`. These shared
+instructions are not extra skills. Resolve their links from the installed
+`SKILL.md`, not the repository being documented.
+
 Marketplace manifests live at the repository root: Claude Code, Copilot CLI,
 and OMP use `.claude-plugin/marketplace.json`; Codex uses
 `.agents/plugins/marketplace.json`; Cursor uses
