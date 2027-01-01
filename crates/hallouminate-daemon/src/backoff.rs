@@ -6,14 +6,13 @@
 /// `floor` doubling per step past the first, saturating at `cap`.
 ///
 /// `steps == 0` ⇒ no backoff (`0`); `steps == 1` ⇒ `floor` (clamped to `cap`).
-/// The exponent is clamped to 63 so the shift never overflows; the following
-/// `saturating_mul` then `.min(cap)` pins any larger step count to `cap`.
+/// When the multiplier no longer fits, every positive floor reaches the cap.
 pub(super) fn exponential_backoff_secs(floor: u64, cap: u64, steps: u32) -> u64 {
     if steps == 0 {
         return 0;
     }
-    let exponent = (steps - 1).min(63);
-    floor.saturating_mul(1u64 << exponent).min(cap)
+    let multiplier = 1u64.checked_shl(steps - 1).unwrap_or(u64::MAX);
+    floor.saturating_mul(multiplier).min(cap)
 }
 
 #[cfg(test)]
@@ -36,6 +35,14 @@ mod tests {
                 "step {steps}"
             );
         }
+    }
+
+    #[test]
+    fn saturates_when_the_multiplier_no_longer_fits() {
+        assert_eq!(exponential_backoff_secs(1, u64::MAX, 64), 1 << 63);
+        assert_eq!(exponential_backoff_secs(1, u64::MAX, 65), u64::MAX);
+        assert_eq!(exponential_backoff_secs(1, u64::MAX, 66), u64::MAX);
+        assert_eq!(exponential_backoff_secs(0, u64::MAX, 65), 0);
     }
 
     #[test]

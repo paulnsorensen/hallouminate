@@ -64,6 +64,27 @@ admission and resource isolation belong to the execution environment. See
 [Development verification](./site/src/content/docs/development-verification.md) for the
 lease, evidence log, compatibility routes, and fix mode.
 
+### Optional daemon proofs
+
+With Kani installed and set up (tested with 0.69.0), run these from the
+repository root:
+
+```sh
+just verify cargo test --manifest-path proofs/Cargo.toml --lib
+just verify cargo kani --manifest-path proofs/Cargo.toml --lib
+```
+
+The first command runs the backoff unit tests without Kani. The second
+checks capped doubling for all inputs, debt thresholds, monotonicity and
+the reader grace period. The separate workspace imports the production
+functions by path, so normal builds do not need Kani.
+
+The debt proofs supply only the five configuration fields and three levels
+the classifier uses. They assume the version total fits in `u64`. A separate
+proof checks that bound for two tables, each partitioning a slice into
+removable and protected versions. Revisit that model if the table count or
+accounting changes. It does not exercise LanceDB or the async write gate.
+
 ### Python behavior tests
 
 Install Python 3.12 or newer and uv 0.13.0 for the BDD suite.
