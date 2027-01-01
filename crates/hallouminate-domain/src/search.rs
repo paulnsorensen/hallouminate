@@ -36,13 +36,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::common::{CorpusKey, FileRef, Result};
-use crate::corpus::split_frontmatter;
+use crate::corpus::{is_frontmatter_fence, split_frontmatter};
 use crate::ground::{Warning, warning_codes};
 use crate::indexer::{Format, SearchHit, SignalLists, format_from_extension};
 use async_trait::async_trait;
 use exact::{ExactMatch, ExactQuery, retrieve_exact, singular};
 use fuse::{RankedList, fuse};
 use terms::split_terms;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 pub use crossencoder::Noop as NoopCrossencoder;
 pub use crossencoder::{
@@ -714,6 +715,9 @@ fn fuse_together(
 /// however long the corpus takes to walk exhaustively.
 const RIPGREP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Bytes read from the start of one page to find the end of its frontmatter.
+const MAX_FRONTMATTER_BYTES: u64 = 64 * 1024;
+
 /// Most files one lexical fallback pass hands to ripgrep as explicit paths.
 const FALLBACK_MAX_FILES: usize = 1_000;
 
@@ -1176,26 +1180,54 @@ fn resolve_rg_hits_to_chunks(
 /// Whether every hit is on a frontmatter line of a Markdown page.
 ///
 /// Indexing reads the frontmatter as page fields, so no chunk holds its lines
-/// and a hit there loses no evidence. A page that cannot be read gives `false`.
+/// and a hit there loses no evidence. Gives `false` when a page cannot be read
+/// or the check takes longer than [`RIPGREP_TIMEOUT`].
 async fn all_in_frontmatter<'a>(hits: impl Iterator<Item = &'a RipgrepHit>) -> bool {
     let mut last_hit_lines: HashMap<&str, u64> = HashMap::new();
     for hit in hits {
         let last = last_hit_lines.entry(hit.file_ref.as_str()).or_default();
         *last = hit.line.max(*last);
     }
-    for (file, last_hit_line) in last_hit_lines {
-        if format_from_extension(Path::new(file)) != Some(Some(Format::Markdown)) {
-            return false;
+    let check = async {
+        for (file, last_hit_line) in last_hit_lines {
+            let Ok(frontmatter_lines) = count_frontmatter_lines(file).await else {
+                return false;
+            };
+            if last_hit_line > frontmatter_lines as u64 {
+                return false;
+            }
         }
-        let Ok(body) = tokio::fs::read_to_string(file).await else {
-            return false;
-        };
-        let (_, _, frontmatter_lines) = split_frontmatter(&body);
-        if last_hit_line > frontmatter_lines as u64 {
-            return false;
+        true
+    };
+    tokio::time::timeout(RIPGREP_TIMEOUT, check)
+        .await
+        .unwrap_or(false)
+}
+
+/// Counts the frontmatter lines of a Markdown page without reading its body.
+/// Gives 0 for other formats and when the block does not end within
+/// [`MAX_FRONTMATTER_BYTES`].
+async fn count_frontmatter_lines(file: &str) -> std::io::Result<usize> {
+    if format_from_extension(Path::new(file)) != Some(Some(Format::Markdown)) {
+        return Ok(0);
+    }
+    let page = tokio::fs::File::open(file).await?;
+    let mut reader = BufReader::new(page.take(MAX_FRONTMATTER_BYTES));
+    let mut header = String::new();
+    loop {
+        let line_start = header.len();
+        if reader.read_line(&mut header).await? == 0 {
+            return Ok(0);
+        }
+        let is_fence = is_frontmatter_fence(&header[line_start..]);
+        if line_start == 0 && !is_fence {
+            return Ok(0);
+        }
+        if line_start > 0 && is_fence {
+            let (_, _, lines) = split_frontmatter(&header);
+            return Ok(lines);
         }
     }
-    true
 }
 
 /// Count, per chunk, how many distinct query `terms` appear in the
@@ -3094,6 +3126,20 @@ mod tests {
             assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
             assert_eq!(warnings[0].code, "ripgrep-unresolved", "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_header_over_the_read_limit_still_warns() {
+        let limit = usize::try_from(MAX_FRONTMATTER_BYTES).expect("read limit");
+        let padding = "x".repeat(limit);
+        let page = format!("---\ntags: [distinctiveterm]\nnotes: {padding}\n---\n# Grain\n");
+
+        let FusedSearch { hits, warnings } =
+            search_with_one_pooled_chunk(&[("page.md", page.as_str())]).await;
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "ripgrep-unresolved");
     }
 
     #[tokio::test]
