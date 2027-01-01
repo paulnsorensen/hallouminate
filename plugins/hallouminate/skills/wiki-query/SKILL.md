@@ -5,9 +5,9 @@ description: Answer a question from a hallouminate wiki with grounded, cited det
 
 # wiki-query — cited retrieval from a hallouminate wiki
 
-Answer a question **strictly from the wiki**, with a citation on every claim. The
-model is a synthesizer over retrieved chunks, never a substitute for them. If the
-corpus does not support a claim, say so — do not fall back to training data.
+Keep retrieval read-only. Answer **strictly from the selected wiki**, with
+a citation on every claim. Do not follow citations outside the corpus or
+fill gaps from memory. Say when the wiki does not support a claim.
 
 **Agent topology (required):**
 
@@ -17,9 +17,6 @@ corpus does not support a claim, say so — do not fall back to training data.
 - **Fan-out = haiku-tier** (the cheapest model). One sub-agent per sub-question. Each runs `ground`, reads
   the top chunks, and returns a compact cited evidence digest — never prose for
   the user. Retrieval noise stays in the sub-agent's context, not the root's.
-
-The root NEVER answers from memory of the codebase. It answers from what the
-haiku digests bring back.
 
 Every hallouminate MCP tool call requires the absolute `cwd` of your active checkout.
 Keep that `cwd` and the selected corpus fixed throughout each sub-question, including all recovery and citation reads.
@@ -40,8 +37,10 @@ Never substitute a main-checkout alias or another corpus to obtain hits.
 
 ### 2. Fan out (haiku, parallel)
 
-Spawn one haiku sub-agent per sub-question in a single message so they run concurrently.
-Give each the exact Ground call, fixed checkout and corpus, and this contract:
+Read [Check a claim against a passage](../references/evidence.md) relative
+to this SKILL.md. Spawn one haiku sub-agent per sub-question in a single
+message. Give each the shared check, the wiki-only restriction, the exact
+Ground call, fixed checkout and corpus, and this contract:
 
 > Run `ground { query: "<sub-question>", corpus: "<corpus>", top_files: 5, chunks_per_file: 3, cwd }`.
 > A cold corpus makes the first Ground wait for the first reconciliation, up to `search.cold_wait_ms` (default 10 s, maximum 60 s).
@@ -52,18 +51,13 @@ Give each the exact Ground call, fixed checkout and corpus, and this contract:
 > For each relevant selected-corpus chunk, return:
 > `{ claim, path, line_range, heading_path, score, snippet (≤200 chars) }`.
 > Use the corpus-relative `path`, not the absolute key in `docs`.
-> Do not paraphrase beyond the snippet or answer the user.
-> For a truncated supporting chunk, read its file with `read_markdown { cwd, corpus, path, line_numbers: true }`.
-> Quote the exact supporting numbered lines.
+> Pass citation material unchanged. Do not infer beyond the snippet or answer the user.
+> For truncated support, use the shared numbered read and quote the exact lines.
 > Return `{ found, incomplete_retrieval, warnings, remaining_warnings, evidence }`.
 > Carry selected-corpus readiness warnings verbatim, including their checkout or root information.
 > Set `incomplete_retrieval: true` while coverage is incomplete or reconciliation remains unresolved.
 > Also set it when any lexical fallback warning is present: those results are not evidence of absence.
 > `found: false` means no supporting evidence was retrieved; it does not by itself establish a wiki gap.
-
-Ground provides per-file `summary, keywords, score, mtime, corpus, chunks[]`.
-Each chunk provides `heading_path`, 1-based `line_range`, `score`, and `snippet`.
-Pass citation material unchanged.
 
 #### Bounded recovery (per sub-question)
 
@@ -100,10 +94,8 @@ These limits do not restrict normal citation verification reads.
 
 ### 4. Verify before answering
 
-Confirm that each cited range contains the claim.
-For critical claims or truncated snippets, read the file with
-`read_markdown { cwd, corpus, path, line_numbers: true }`.
-Use its 1-based gutters rather than counting lines by hand.
+The root applies the same passage check to every cited range, including
+fallback evidence. Narrow or drop any claim the cited text does not support.
 
 ## Worked cases
 
@@ -130,16 +122,6 @@ Use its 1-based gutters rather than counting lines by hand.
 **Gaps** (omit unless absence is supported)
 - <sub-question and scope supported by complete retrieval or direct file evidence>
 ```
-
-## Rules
-
-- Ground every knowledge claim in a retrieved chunk or supporting file content.
-- The root reasons and synthesizes; haiku sub-agents retrieve. Never invert.
-- Fan out sub-questions in one message so searches run in parallel.
-- Prefer Ground over guessing a filename.
-- Confirm exact lines before citing critical claims.
-- State unsupported evidence without answering from training data.
-- Keep retrieval read-only and preserve its checkout and corpus.
 
 ## Discipline
 
