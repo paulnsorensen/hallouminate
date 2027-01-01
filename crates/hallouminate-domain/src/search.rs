@@ -2367,6 +2367,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_best_chunk_of_a_page_titled_in_frontmatter_stands_for_the_page() {
+        let page = page_hit("page", "---\ntitle: Falcon rota\n---\nWeekly.\n");
+        let heading = "## Falcon rota\n\nWeekly.";
+        let links = "# Falcon rota\n\n- [Kestrel](kestrel.md)";
+        let mut wrong = Vec::new();
+        for (case, first, second, expected) in [
+            ("two equal headings", (heading, false), (heading, false), 1),
+            ("a later heading", ("Weekly.", false), (heading, false), 11),
+            (
+                "links, then prose",
+                ("- [A](a.md)", true),
+                ("Weekly.", false),
+                11,
+            ),
+            ("titled links", (links, true), ("Weekly.", false), 11),
+        ] {
+            let mut indexed = Vec::new();
+            for (line_start, (text, generated_navigation)) in [(11, second), (1, first)] {
+                let mut chunk = SearchHit {
+                    chunk_id: format!("page:{line_start}"),
+                    text: text.into(),
+                    line_start,
+                    ..page.clone()
+                };
+                let structure = chunk.structure.as_mut().expect("prepared page");
+                structure.generated_navigation = generated_navigation;
+                indexed.push(chunk);
+            }
+            let store = FakeIndexedStore {
+                fts: Vec::new(),
+                indexed,
+            };
+
+            let query = ExactQuery::parse("falcon rota");
+            let (query, found) = retrieve_exact(&store, &corpus_key(), query, 1, None)
+                .await
+                .expect("scan over a fake store");
+            let mut got = Vec::new();
+            for hit in &found {
+                got.push((hit.line_start, query.rate(hit)));
+            }
+            if got != [(expected, Some(ExactMatch::Title))] {
+                wrong.push((case, got));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     #[test]
     fn either_page_title_marks_a_glossary_and_a_navigation_page_never_rates_as_titled() {
         let query = ExactQuery::parse("falcon rota");

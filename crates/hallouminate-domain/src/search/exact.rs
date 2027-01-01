@@ -201,39 +201,40 @@ pub(super) async fn retrieve_exact(
     Ok((query, found.into_values().collect()))
 }
 
-/// Keeps the hits that hold a heading equal to `topic`, and the first hit of
-/// each other page whose frontmatter title equals it.
+/// Keeps the hits that hold a heading equal to `topic`, and one hit of each
+/// page whose frontmatter title equals it.
 ///
-/// The frontmatter title is on every chunk of its page, so one hit stands for
-/// the page.
+/// The frontmatter title is on every chunk of its page, so the best hit stands
+/// for the page: authored text before generated navigation, then a hit that
+/// holds an equal heading, then the first hit in the file.
 fn equal_headings(headed: Vec<SearchHit>, topic: &str) -> Vec<SearchHit> {
     let mut equal = Vec::new();
     let mut titled = HashMap::new();
     for hit in headed {
-        if holds_heading(&hit.text, topic) {
+        let heading = holds_heading(&hit.text, topic);
+        let mut page_titled = false;
+        let mut navigation = false;
+        if let Some(structure) = &hit.structure {
+            navigation = structure.generated_navigation;
+            if let Some(title) = &structure.frontmatter_title {
+                page_titled = same_words(title, topic);
+            }
+        }
+        if page_titled {
+            let order = (navigation, !heading, hit.line_start);
+            let best = titled
+                .entry(hit.file_ref.clone())
+                .or_insert_with(|| (order, hit.clone()));
+            if order < best.0 {
+                *best = (order, hit);
+            }
+        } else if heading {
             equal.push(hit);
-            continue;
-        }
-        let Some(structure) = &hit.structure else {
-            continue;
-        };
-        let Some(title) = &structure.frontmatter_title else {
-            continue;
-        };
-        if !same_words(title, topic) {
-            continue;
-        }
-        let first = titled
-            .entry(hit.file_ref.clone())
-            .or_insert_with(|| hit.clone());
-        if hit.line_start < first.line_start {
-            *first = hit;
         }
     }
-    for hit in &equal {
-        titled.remove(&hit.file_ref);
+    for (_order, hit) in titled.into_values() {
+        equal.push(hit);
     }
-    equal.extend(titled.into_values());
     equal
 }
 
