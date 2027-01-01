@@ -65,21 +65,18 @@ list without deciding whether the code means a broken signal.
 via `format!` or held in a constant would evade it. Every construction site uses
 a string literal today.
 
-## A query that matches only frontmatter aborts the run
+## A query that matches only frontmatter gets no ripgrep evidence
 
-Ripgrep reads the whole file, but no chunk holds the frontmatter lines. When
-every ripgrep hit of a query is a `title`, `description` or `tags` line, no hit
-resolves to a chunk, and ground emits `ripgrep-unresolved`. The gate above then
-rejects the run. The one-word query `chargeback`, which occurs only as a tag in
-`eval/fixtures/wiki/shop-catalog/fct_rfnd.md`, failed this way on 2027-01-01.
+Ripgrep reads the whole file, but no chunk holds the frontmatter lines. The
+one-word query `chargeback` occurs only as a tag in
+`eval/fixtures/wiki/shop-catalog/fct_rfnd.md`, so its ripgrep hit resolves to no
+chunk. Ground raises no `ripgrep-unresolved` for this, and the gate above accepts
+the run. Such a query measures the ranking without the ripgrep signal.
 
-Give each query at least one content word that occurs in the text of a page it
-should find. Stop words and one-letter words do not count, because
-`normalized_words` (`crates/hallouminate-domain/src/corpus/keywords.rs:26`) drops
-them before ripgrep runs: `the chargeback` fails like `chargeback`. Do not
-move `ripgrep-unresolved` to the advisory list for this: the code also reports a
-ripgrep signal that is really lost. Outside the harness, `ground` shows the same
-warning for such a query, although the page is found by its frontmatter.
+`ripgrep-unresolved` still fails the run when no hit resolves and at least one
+hit is outside frontmatter. Do not move the code to the advisory list: it reports
+a ripgrep signal that is really lost. "Ripgrep resolution diagnostics" in
+[[ground-signal-fusion-adrs]] gives the exact rule.
 
 ## `run_arm` runs the sweep twice; only the second one is a measurement
 

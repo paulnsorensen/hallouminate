@@ -203,7 +203,7 @@ Each warning in a `ground` response carries a `code` and a `message`.
 | `rerank-timeout` | The reranker timed out; ranking fell back to fusion order. |
 | `ripgrep-failed` | The ripgrep pass failed; ranking continued without its signal. |
 | `ripgrep-timeout` | The ripgrep pass timed out; ranking continued without its signal. |
-| `ripgrep-unresolved` | Ripgrep hits resolved to no indexed chunk. |
+| `ripgrep-unresolved` | No ripgrep hit resolved to an indexed chunk, and at least one hit is outside the frontmatter of a Markdown page. |
 | `ripgrep-unparseable` | The parser could not read the ripgrep output. |
 | `phrase-truncated` | Phrase matching hit a scan cap or the result limit. |
 | `counts-truncated` | A counts response lists fewer files than matched. |
