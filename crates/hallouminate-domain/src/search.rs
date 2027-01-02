@@ -1073,11 +1073,8 @@ fn signal_order_log(list: &[SignalEntry], hits: &HashMap<String, SearchHit>) -> 
 
 /// Ceiling on how many query terms reach the two literal signals.
 ///
-/// Each term becomes an `-e` pattern on the rg command line and a pass
-/// over every pooled chunk's `search_text`, so an arbitrarily long query
-/// steers both the argument list and the amount of scanning. 32 content
-/// terms is well past any real question — the evaluation set's longest
-/// query yields 12.
+/// Each term adds a pattern to the ripgrep matcher and a pass over every
+/// pooled chunk's `search_text`. Bound both costs for long queries.
 const MAX_QUERY_TERMS: usize = 32;
 
 /// Truncate to [`MAX_QUERY_TERMS`], keeping the **first** terms.

@@ -376,13 +376,9 @@ mod tests {
     /// Repeated runs over the same tree must return the same hits in the
     /// same order, including when `max_hits` truncates.
     ///
-    /// Ranking downstream is derived from this sequence, so a
-    /// nondeterministic order makes search results irreproducible. rg walks
-    /// in parallel by default and emits matches in whatever order its
-    /// threads finish; truncating that mid-stream keeps a different subset
-    /// each run. This caught a real regression — the evaluation moved by
-    /// four queries between two identical runs before `--sort path` was
-    /// added.
+    /// A parallel walk can return a different subset of hits on each run
+    /// when the scan stops at the hit limit. Before we sorted by path,
+    /// four evaluation queries changed rank between identical runs.
     #[tokio::test]
     async fn repeated_runs_return_identical_hits_even_when_truncated() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -422,10 +418,8 @@ mod tests {
         }
     }
 
-    /// A single common term is the case that motivates the per-file cap:
-    /// under `--sort path` the alphabetically-first file is walked first,
-    /// and without a cap its matches alone exhaust the run-wide budget, so
-    /// every later file is ranked as though it never matched at all.
+    /// A common term in the first file in path order must not exhaust
+    /// the run-wide budget before later files have a chance to match.
     #[tokio::test]
     async fn budget_spreads_across_files_instead_of_exhausting_on_the_first() {
         let dir = tempfile::tempdir().expect("tempdir");

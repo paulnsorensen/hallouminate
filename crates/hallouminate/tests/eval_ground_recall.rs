@@ -2003,6 +2003,13 @@ fn partial_diagnostic_records_timeout_before_validation() {
     assert_eq!(artifact.timeouts[0].query_id.as_deref(), Some("first"));
 }
 
+fn assert_ripgrep_provenance(version: &str) {
+    assert!(
+        version.starts_with("ripgrep ") || version.starts_with("embedded "),
+        "unexpected ripgrep provenance: {version:?}"
+    );
+}
+
 #[test]
 fn committed_baseline_matches_the_current_schema_and_records_provenance() {
     let bytes = fs::read(baseline_path()).expect("read eval/baseline.json");
@@ -2011,11 +2018,7 @@ fn committed_baseline_matches_the_current_schema_and_records_provenance() {
     // than the schema mismatch that actually explains it.
     ensure_baseline_schema_current(&bytes).expect("committed baseline is the current schema");
     let baseline: EvalArtifact = serde_json::from_slice(&bytes).expect("parse eval/baseline.json");
-    assert!(
-        baseline.ripgrep_version.starts_with("ripgrep "),
-        "committed baseline must record real ripgrep provenance: {:?}",
-        baseline.ripgrep_version
-    );
+    assert_ripgrep_provenance(&baseline.ripgrep_version);
     validate_baseline_artifact(&baseline).expect("committed baseline validates");
 }
 
@@ -2036,7 +2039,9 @@ fn compare_against_baseline_ignores_ripgrep_version_mismatch() {
     let mut committed = synthetic_baseline_artifact();
     let mut current = synthetic_baseline_artifact();
     committed.ripgrep_version = "ripgrep 13.0.0 (rev abc)".into();
-    current.ripgrep_version = "ripgrep 14.1.1 (rev def)".into();
+    current.ripgrep_version = ripgrep_version().expect("read locked ripgrep versions");
+    assert_ripgrep_provenance(&committed.ripgrep_version);
+    assert_ripgrep_provenance(&current.ripgrep_version);
     compare_against_baseline(&committed, &current)
         .expect("ripgrep_version mismatch must not affect comparison");
 }
