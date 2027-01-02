@@ -27,6 +27,7 @@ for each release window.
 
 ### Fixed
 
+- Search: `ground` respects the configured default when `--limit` is omitted, and phrase hits and paths now share one limit across all corpus roots
 - Search: `ground` now uses embedded ripgrep libraries for literal matches and no longer runs an external `rg` executable
 - Daemon: a configured corpus folder that does not exist on this machine is optional; `daemon status` lists it instead of counting it as degraded, only a search pinned to its corpus warns about it, and it is watched and indexed once created
 - Daemon: the first search in a checkout no longer waits for storage maintenance to allow index writes; the daemon retries deferred updates automatically

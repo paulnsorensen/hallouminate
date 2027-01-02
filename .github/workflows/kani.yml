@@ -6,6 +6,8 @@ on:
       - "proofs/**"
       - "crates/hallouminate-daemon/src/backoff.rs"
       - "crates/hallouminate-daemon/src/debt.rs"
+      - "crates/hallouminate-domain/src/ground/phrase.rs"
+      - "crates/hallouminate/src/cli/ground/request.rs"
       - ".cargo/config.toml"
       - "rust-toolchain.toml"
       - "justfile"

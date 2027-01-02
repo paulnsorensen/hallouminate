@@ -64,7 +64,7 @@ admission and resource isolation belong to the execution environment. See
 [Development verification](./site/src/content/docs/development-verification.md) for the
 lease, evidence log, compatibility routes, and fix mode.
 
-### Optional daemon proofs
+### Optional Kani proofs
 
 Run `just kani` from the repository root to check all proof harnesses under
 the verification lease. To install the version used in CI:
@@ -76,8 +76,9 @@ cargo kani setup
 
 The separate [Kani workflow](./.github/workflows/kani.yml) runs `just kani`
 on Linux for pull requests and pushes to `main` that change the proofs,
-the imported daemon files (`backoff.rs` and `debt.rs`), or the tools and
-workflow that run them. Normal builds and `just verify` do not need Kani.
+the production files they import, or the tools and workflow that run them.
+When importing another file, add its path to the workflow's `proof-inputs`
+list. Normal builds and `just verify` do not need Kani.
 To run only the backoff unit tests without Kani, use
 `just verify cargo test --manifest-path proofs/Cargo.toml --lib`.
 
@@ -96,6 +97,13 @@ the classifier uses. They assume the version total fits in `u64`. A separate
 proof checks that bound for two tables, each partitioning a slice into
 removable and protected versions. Revisit that model if the table count or
 accounting changes. It does not exercise LanceDB or the async write gate.
+
+The ground proofs check that the CLI preserves an omitted or explicit
+`limit` and that phrase hits and paths share one budget across roots.
+The selection proof models two roots with one hit each, positive 8-bit
+occurrence counts and distinct path keys. It checks the winning hit,
+ties, truncation and the counts exemption. It does not run the daemon,
+scan files or parse CLI arguments.
 
 ### Python behavior tests
 

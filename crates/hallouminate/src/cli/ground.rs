@@ -1,36 +1,14 @@
-use std::path::PathBuf;
+mod request;
 
 use anyhow::Context;
 
 use hallouminate_config::{self, Config};
 use hallouminate_daemon::oplog::{Client, ClientCall, OpLog, Outcome};
-use hallouminate_daemon::{
-    DaemonRequest, DaemonRequestPayload, GroundRequest, GroundResult, client_for,
-};
+use hallouminate_daemon::{DaemonRequest, DaemonRequestPayload, GroundResult, client_for};
 use hallouminate_domain::common::{canonicalize_or_passthrough, expand_tilde};
-use hallouminate_domain::ground::{
-    Format, GroundGroupBy, GroundMatch, GroundOutput, GroundResponse, RenderOpts, render,
-};
+use hallouminate_domain::ground::{GroundResponse, RenderOpts, render};
 
-const DEFAULT_LIMIT: usize = 50;
-
-#[derive(Debug, Default, Clone)]
-pub struct GroundArgs {
-    pub query: String,
-    pub corpus: Option<String>,
-    pub format: Format,
-    pub snippet_chars: Option<usize>,
-    pub top_files: Option<usize>,
-    pub chunks_per_file: Option<usize>,
-    pub limit: Option<usize>,
-    pub match_mode: GroundMatch,
-    pub group_by: GroundGroupBy,
-    pub output: GroundOutput,
-    pub config: Option<PathBuf>,
-    /// Optional daemon socket override. Mirrors `HALLOUMINATE_SOCKET` so
-    /// test fixtures can pin the socket per-test without env mutation.
-    pub socket: Option<PathBuf>,
-}
+pub use request::GroundArgs;
 
 pub async fn cmd_ground(args: GroundArgs, oplog: &OpLog) -> anyhow::Result<()> {
     let mut call = ClientCall::start(
@@ -130,21 +108,7 @@ pub async fn run_ground(args: GroundArgs, call: &mut ClientCall) -> anyhow::Resu
     // was a seed placeholder; replacing it here is what makes the per-
     // request layered-config path effective end-to-end.
     let cwd = std::env::current_dir().context("capture current_dir for daemon request")?;
-    let req = DaemonRequest::new(
-        cwd,
-        DaemonRequestPayload::Ground(GroundRequest {
-            query: args.query,
-            corpus: args.corpus,
-            top_files: args.top_files,
-            chunks_per_file: args.chunks_per_file,
-            limit: args.limit.or(Some(DEFAULT_LIMIT)),
-            snippet_chars: args.snippet_chars,
-            footnote_mode: hallouminate_domain::footnotes::FootnoteMode::Include,
-            match_mode: args.match_mode,
-            group_by: args.group_by,
-            output: args.output,
-        }),
-    );
+    let req = DaemonRequest::new(cwd, DaemonRequestPayload::Ground(args.into_request()));
     let result: GroundResult = client.call_logged(req, call).await?;
     Ok(result.response)
 }
@@ -210,7 +174,7 @@ mod tests {
 
     #[test]
     fn outline_uses_relative_paths_for_a_canonical_root() -> anyhow::Result<()> {
-        use hallouminate_domain::ground::DocFile;
+        use hallouminate_domain::ground::{DocFile, Format};
 
         let directory = tempfile::tempdir()?;
         let document = directory.path().join("INDEX.md");
