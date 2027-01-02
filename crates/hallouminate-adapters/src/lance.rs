@@ -22,6 +22,7 @@ use lancedb::query::{ExecutableQuery, QueryBase};
 use serde::{Deserialize, Serialize};
 
 use crate::embedder::{EMBEDDING_DIM, EmbedBatch, EmbedRole};
+use crate::retention::prune_retention_secs;
 use hallouminate_domain::common::{CorpusKey, HallouminateError, Result, RetiredRoot};
 use hallouminate_domain::corpus::{ClaimMark, LifecycleStatus};
 use hallouminate_domain::embeddings::canonical_model_name;
@@ -128,15 +129,6 @@ pub struct TableDebt {
     pub protected_versions: u64,
 }
 
-/// Rounds a prune-retention `Duration` to whole seconds for LanceDB's
-/// `Duration::seconds` (i64), saturating instead of wrapping on overflow.
-/// A non-zero sub-second remainder rounds up so a sub-second grace window
-/// never truncates to zero-retention pruning.
-fn prune_retention_secs(d: Duration) -> i64 {
-    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
-    i64::try_from(secs).unwrap_or(i64::MAX)
-}
-
 async fn table_debt(table: &lancedb::Table, prune_grace: Duration) -> Result<TableDebt> {
     let stats = table.stats().await.map_err(map_lance_err)?;
     let Some(wrapper) = table.dataset() else {
@@ -153,7 +145,10 @@ async fn table_debt(table: &lancedb::Table, prune_grace: Duration) -> Result<Tab
     };
 
     // Version timestamps rise with the version number, so a binary search
-    // finds the age boundary without reading every manifest.
+    // finds the age boundary without reading every manifest. If the system
+    // clock stepped back, the split can be wrong until the affected versions
+    // outlive the grace. Their total stays exact, and the prune compares each
+    // version's own timestamp.
     let grace = lancedb::table::Duration::seconds(prune_retention_secs(prune_grace));
     let cutoff = chrono::Utc::now() - grace;
     let mut removable = 0;
@@ -3559,15 +3554,6 @@ mod tests {
         drop(lock);
     }
 
-    #[test]
-    fn prune_retention_secs_rounds_up_sub_second_remainder() {
-        assert_eq!(prune_retention_secs(Duration::ZERO), 0);
-        assert_eq!(prune_retention_secs(Duration::from_secs(5)), 5);
-        assert_eq!(prune_retention_secs(Duration::from_millis(500)), 1);
-        assert_eq!(prune_retention_secs(Duration::from_millis(1500)), 2);
-        assert_eq!(prune_retention_secs(Duration::new(u64::MAX, 0)), i64::MAX);
-    }
-
     #[tokio::test]
     async fn supervise_scan_returns_inner_ok_and_err_unchanged() {
         let ok: Result<u32> = supervise_scan("ok_scan", async { Ok(7) }).await;
@@ -4863,6 +4849,44 @@ mod tests {
                 "the prune must keep protected versions: {before:?} -> {after:?}"
             );
         }
+    }
+
+    /// An extreme retention once wrapped to zero or panicked in the date
+    /// arithmetic. It must keep every version instead.
+    #[tokio::test]
+    async fn extreme_retention_keeps_every_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LanceStore::open_or_create(dir.path(), "BAAI/bge-small-en-v1.5", false, false, None)
+                .await
+                .expect("open store");
+        for i in 0..3 {
+            store
+                .apply_batch(vec![synthetic_prepared(&format!("/tmp/f{i}.md"), 1)])
+                .await
+                .expect("apply");
+        }
+        let all = store.debt(Duration::ZERO).await.expect("debt all");
+        for grace in [Duration::from_secs(10_000_000_000_000), Duration::MAX] {
+            let kept = store.debt(grace).await.expect("debt kept");
+            for (all, kept) in [(all.content, kept.content), (all.files, kept.files)] {
+                assert_eq!(kept.removable_versions, 0, "{grace:?}");
+                assert_eq!(kept.protected_versions, all.removable_versions);
+            }
+        }
+
+        let stats = store
+            .maintain(MaintenanceOptions {
+                maintenance_id: 1,
+                prune_older_than: Duration::MAX,
+                max_fragments_per_slice: None,
+            })
+            .await
+            .expect("maintain");
+        assert_eq!(stats.old_versions_pruned, Some(0));
+        let after = store.debt(Duration::MAX).await.expect("debt after");
+        assert!(after.content.protected_versions >= all.content.removable_versions);
+        assert!(after.files.protected_versions >= all.files.removable_versions);
     }
 
     #[tokio::test]
