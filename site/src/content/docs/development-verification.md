@@ -109,7 +109,9 @@ On a GitHub Actions Windows runner the cap is two, because that host runs no
 other work. Measured on 2027-01-02 on a `windows-2025` runner with 4 CPUs and
 16 GiB RAM, in runs with no build cache:
 
-- The Windows job took 33 minutes with two Cargo jobs. A run with one Cargo job
-  took 77 minutes on the same day.
+- The Windows job took 33 minutes with two Cargo jobs. With one Cargo job it took
+  53 minutes on a runner of similar speed.
+- Runner speed varies: 25 such runs with one Cargo job since 2026-12-27 took 46
+  to 81 minutes, with a median of 64. Keep the 90-minute job limit.
 - With two jobs, free memory stayed above 3.8 GiB, also while two linkers ran.
 - The disk was idle for 91% of the time on average.
