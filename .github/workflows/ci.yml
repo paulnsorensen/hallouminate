@@ -86,6 +86,24 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Sample memory (temporary)
+        shell: pwsh
+        run: |
+          Set-Content "$env:RUNNER_TEMP/sample.ps1" @'
+          param($out)
+          while ($true) {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $disk = Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"
+            $row = (Get-Date -Format HH:mm:ss),
+              [int]($os.TotalVisibleMemorySize / 1KB), [int]($os.FreePhysicalMemory / 1KB),
+              [int](($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB), $disk.PercentIdleTime,
+              @(Get-Process rustc, clippy-driver -ErrorAction SilentlyContinue).Count,
+              @(Get-Process link -ErrorAction SilentlyContinue).Count
+            Add-Content $out ($row -join ',')
+            Start-Sleep -Seconds 3
+          }
+          '@
+          Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile', '-File', "$env:RUNNER_TEMP/sample.ps1", "$env:RUNNER_TEMP/memory.csv"
       - name: Warm tokenizer cache
         # Fetch the tokenizer once, serially, with backoff. The test step then
         # runs offline, so its parallel test threads make no huggingface.co
@@ -107,6 +125,19 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: just verify
+      - name: Report memory (temporary)
+        if: always()
+        shell: pwsh
+        run: |
+          $rows = Import-Csv "$env:RUNNER_TEMP/memory.csv" -Header at, totalMB, freeMB, commitMB, diskIdle, rustc, link
+          "processors: $env:NUMBER_OF_PROCESSORS, samples: $($rows.Count)"
+          "lowest free memory:"
+          $rows | Sort-Object { [int]$_.freeMB } | Select-Object -First 8 | Format-Table
+          "highest commit:"
+          $rows | Sort-Object { [int]$_.commitMB } -Descending | Select-Object -First 3 | Format-Table
+          "samples by compiler processes:"
+          $rows | Group-Object { [int]$_.rustc + [int]$_.link } | Sort-Object Name | Select-Object Name, Count | Format-Table
+          "mean disk idle percent: $(($rows | Measure-Object diskIdle -Average).Average)"
 
   verification-lease:
     name: verification lease (${{ matrix.os }})
