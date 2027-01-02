@@ -1,98 +1,42 @@
----
-status: draft
-last_verified: 2026-07-24
-confidence: high
-sources:
-  - https://github.com/paulnsorensen/hallouminate/issues/288
-  - https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067056188
----
 # Ground search evaluation
 
-Ground ranking changes must be decided by a discriminative, model-backed evaluation rather than the current saturated golden set. Issue #288 proposes file-level retrieval metrics, chunk-level ordering assertions, latency measurement, and a scheduled regression gate before any crossencoder default changes.[^1]
+The 85-query wiki evaluation measures the expected file rank and exact passage match, not task completion.[^catalog] It tests a frozen corpus rather than the live wiki. [Research: How can Hallouminate benchmark search, steel threads and domain modeling against grep?](sources/benchmark-search-threads-domain-modeling.md) explains why a correct file need not put the best evidence first.
 
-## Why the current harness cannot decide
+## What the current evaluation measures
 
-The frozen fixture contains 16 wiki pages and 26 queries whose wording was lifted from their target pages. Four variants already score Recall@5 = 1.000, with MRR between 0.981 and 1.000, so the set cannot show whether embeddings or reranking earn their cost.[^2]
+At `f0e8b7e7`, the committed baseline includes 12 shop-catalog queries about frontmatter and page text. The expected file ranked in the first five for 82/85 queries (Recall@5 0.9647, MRR 0.7801). It ranked first for 55, but only 44 had the exact expected passage first. Cold load took 2.297 seconds. Warm p50/p95 were 60/117 ms. These are saved measurements, not a fresh run.[^catalog]
 
-The existing harness still supplies useful machinery:
+## Earlier 73-query baseline
 
-- a reproducible frozen corpus;
-- lexical-only, fusion-only, lexical-plus-rerank, and fusion-plus-rerank variants;
-- file-level Recall@5 and MRR;
-- a 50-chunk candidate pool and top-10 file rollup;
-- model-dependent execution isolated behind an ignored test.[^3]
+The fixture at `df42db89` has 36 Markdown documents (153,932 bytes). Each query names one exact prepared chunk by file, heading path and starting line. Preparation checks the label before inference. Freeze questions and targets before changing retrieval; do not add this page to the fixtures. See `eval/README.md:8-37`.
 
-## Proposed golden-query contract
+The committed results at `80b8764e` (2026-09-10), not a fresh run, give file MRR 0.7510. Joining `eval/baseline.json:1-1662` and `eval/queries.json:1-857` by ID gives:
 
-Each query keeps its file-level expectation and gains an expected top chunk:
+- 70/73 expected files in the top five, 44/73 first, 26 at ranks two through five, three outside the first five.
+- 33/73 exact passages first. The other 11 first-file hits returned a different chunk. A disagreement with a label does not prove the answer was wrong.
 
-```json
-{
-  "id": "footnote-inversion",
-  "query": "why are Hallouminate's daemon and config layers separate from the application crate",
-  "expected": ["architecture.md"],
-  "expected_chunk": {
-    "file": "architecture.md",
-    "heading_prefix": "Architecture"
-  }
-}
-```
+### Earlier cold load and warm query time
 
-The discriminative set must include:
+That 73-query evaluation reports 4.293 seconds for cold model load and 73/77 ms warm p50/p95. The 73 measured query latencies sum to 5.301 seconds. Do not quote their sum with cold load as CI duration: build, daemon startup, indexing and a separate warm-up sweep also take time. See `eval/baseline.json:23-1655` and `crates/hallouminate/tests/eval_ground_recall.rs:822-836`.
 
-- the reproduced footnote inversion, where `architecture.md` prose must rank above its citation-definition chunk;
-- sibling-worktree identity, where only rows belonging to the requesting canonical root may appear;
-- paraphrased natural-language queries that do not copy distinctive target vocabulary;
-- lexical distractors that repeat query terms without owning the requested topic.
+## Does eval-measure compare grep?
 
-A file hit alone is insufficient for the first case: the test must assert the top chunk or heading prefix inside that file.
+`qjust eval` checks production fusion with full-precision Snowflake Arctic-S, no crossencoder, against the committed file and passage baseline. `qjust eval-measure-baseline` records the same arm without enforcing it. `qjust eval-measure` compares that arm with Jina v1 turbo reranking locally. It changes neither the encoder nor the runtime default. None tests an agent using grep.
 
-## Variant and metric matrix
+The weekly Monday 07:17 UTC and manual jobs use a 120-minute timeout. Hosted measure mode skips Jina because it exceeds the evaluation deadline. Fixture checks alone need no models. See `justfile:47-58`, `eval/README.md:52-75` and `.github/workflows/eval.yml:3-18,31-38,74-100`.
 
-`just eval` should report, for every variant:
+## How to extend passage scoring
 
-- file-level Recall@5;
-- file-level MRR;
-- pass/fail for every chunk-level top-result assertion;
-- p50 query latency and added p50 versus the matching no-rerank variant.
+The search experiment should keep the gate unchanged. Save ranked passages, not just the top tuple, for passage Recall@5 and reciprocal rank. Audit disagreements and a sample of matches blind. Count a required fact once even if several passages support it, at a fixed evidence budget.
 
-The matrix keeps the existing four variants and adds at least one small fastembed reranker candidate selected from the models supported by the dependency at implementation time. Candidate names and measurements belong in eval output, not in this design page.
+For example, `eval/queries.json:271-281` labels the deletion guard in `eval/fixtures/wiki/index-incremental-diff.md:41-53`. The frozen `eval/fixtures/wiki/worktree-corpus-identity.md:19-23` also describes the guard. Check current code separately for behavior claims. See [agent grep control](agent-grep-control.md).
 
-## Crossencoder default decision
+## Historical proposal, not the current gate
 
-The default changes only if the cheapest candidate achieves both proposed thresholds on the discriminative set:
+[Issue 288](https://github.com/paulnsorensen/hallouminate/issues/288) responded to a saturated 16-page, 26-query set (four variants with file Recall@5 of 1.000). It called for paraphrases, lexical distractors, worktree isolation and prose above footnotes. Its old automatic qualification rule required +0.05 MRR for at most 500 ms extra median latency. The historical Jina v2 multilingual result improved .8917 to .9583 but added 3,272 ms. No candidate qualified.
 
-1. absolute MRR gain of at least `+0.05` over fusion without reranking; and
-2. added p50 latency no greater than `500 ms`.
+[Search reliability ADR 002](search-reliability-loop-002.md) replaced that selection rule with a production regression gate and a separate diagnostic. The [original design](ground-search-quality.md) and [production-readiness research](https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067056188) give the history, not new release criteria.
 
-The first complete run selected `none-qualified`, so `search.crossencoder` remains opt-in. The strongest fusion quality result, Jina v2 base multilingual, improved MRR from `0.8917` to `0.9583` but added `3,272 ms` p50—well above the `500 ms` ceiling. BGE base added `2,632 ms` while missing the MRR threshold at `+0.0458`; the other candidates also failed at least one threshold.[^measurement] Changing the locked thresholds requires an explicit ADR update, not an implementation-time adjustment.[^4]
+_Source: eval/README.md, baseline at 80b8764e, issue 288 and benchmark survey, saved timing audit · Updated: 2027-01-02 · Supersedes: 2026-07-24 draft describing the 26-query harness and proposed qualification matrix as current_
 
-## Automation
-
-A dedicated `.github/workflows/eval.yml` should run the real-model evaluation on a schedule and by manual dispatch. It is separate from the release-oriented `nightly.yml`. The job fails when a committed quality threshold or chunk-level assertion regresses. The root `justfile` exposes `just eval`, while compiler-heavy validation continues to run through `just verify` and its cross-worktree lease.
-
-## Research boundary
-
-The production-readiness research compiled eight recurring practices; they are evidence, not eight new acceptance requirements for issue #288:[^5]
-
-1. evaluate retrieval components separately from end-to-end answer quality;
-2. make relevance regression a repeatable CI gate;
-3. cover exact identifiers, structural queries, and natural-language queries explicitly;
-4. define an index freshness mechanism and cadence;
-5. measure staleness or embedding drift rather than waiting for complaints;
-6. layer path normalization, exact content hashes, and targeted near-duplicate detection;
-7. treat empty or low-confidence retrieval as a named observable case; and
-8. make ranking changes deployable without rebuilding unrelated source state.
-
-Issue #288 selects the relevance gate, discriminative query coverage, root-aware identity, and safe derived-state rebuild. Broader freshness monitoring, near-duplicate detection, empty-result policy, and ranking-deployment work remain outside its acceptance criteria.
-
-See [ground-search-quality](ground-search-quality.md) for the complete draft, [ground-search-quality-adrs](ground-search-quality-adrs.md) for the decisions, and [mcp-surface](mcp-surface.md) for the current `ground` response contract.
-
-[^1]: https://github.com/paulnsorensen/hallouminate/issues/288
-[^2]: `eval/README.md:24-37,75-85`; `.cheese/research/ground-retrieval-eval/findings.md:10-56`.
-[^3]: `tests/eval_ground_recall.rs:31-76,132-194,223-261`.
-[^4]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055531
-[^5]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067056188
-[^measurement]: `eval/baseline.json` (`fusion-without-rerank` and the four fusion candidate rows).
-
-_Source: GitHub issue #288 and its production-readiness research · Updated: 2026-07-24 · Supersedes: —_
+[^catalog]: `eval/README.md:33-40` and `eval/baseline.json:19-1917` at `f0e8b7e7`. Count `catalog-` IDs, file ranks and exact `expected_top` / `actual_top` matches in `measurements[0].queries`.

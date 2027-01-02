@@ -115,3 +115,19 @@
 - 2026-12-07 · dependency-logjam-prevention · merged · index.md · listed dependency-update-policy.
 
 - 2026-12-28 · scope-windows-verification · merged · windows-support.md · the Windows CI job runs only for Windows-affected code, on pull requests and on pushes to `main`; the daily run is the backstop.
+
+- 2027-01-01 · 0ecb0123671a0268 · new-page · sources/code-embeddings-steel-thread-retrieval.md · Agent studies, candidate recall and scale evidence
+- 2027-01-01 · afe05b8075f5aed8 · new-page · sources/benchmark-search-threads-domain-modeling.md · Public answer keys and their limits
+- 2027-01-01 · fa7c447709c14ff2 · new-page · sources/benchmark-sizes-and-model-calls.md · Workload counts, downloads and inference boundaries
+- 2027-01-01 · afe05b8075f5aed8 · merged · ground-search-evaluation.md · Current 73-query gate and historical 26-query proposal
+- 2027-01-01 · 0ecb0123671a0268 · new-page · code-embedding-selection.md · Local and hosted candidates, training and runtime limits
+- 2027-01-01 · afe05b8075f5aed8 · new-page · agent-grep-control.md · Interactive grep, matched arms and behavior rubrics
+- 2027-01-01 · fa7c447709c14ff2 · new-page · retrieval-benchmark-planning.md · CI tiers, working-set constraints and runtime estimates
+
+- 2027-01-01 · 46e3d65790c4f8e5 · merged · sources/benchmark-sizes-and-model-calls.md · Distinguish raw Godot rows from unique IDs and follow upstream duplicate handling
+- 2027-01-01 · 46e3d65790c4f8e5 · merged · ground-search-evaluation.md · Separate saved evaluation timings from CI duration
+- 2027-01-01 · 46e3d65790c4f8e5 · merged · retrieval-benchmark-planning.md · Local Godot runtime calibration, shortlist bias and CI estimates
+
+- 2027-01-01 · cc0de9fcfd3fc17e · merged · retrieval-benchmark-planning.md · Full Godot CPU indexing time, client deadline and unchanged store reuse
+
+- 2027-01-02 · dfcd129fa7e197b6 · merged · ground-search-evaluation.md · Separate the 85-query catalog baseline from the historical 73-query results.
