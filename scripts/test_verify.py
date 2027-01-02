@@ -48,6 +48,35 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), expected)
 
+    def test_only_windows_ci_builds_with_two_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments in (
+                ["init", "-b", "main"],
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "--allow-empty", "-m", "initial"],
+            ):
+                subprocess.run(["git", "-C", directory, *arguments],
+                               check=True, capture_output=True)
+            child = "import os; print(os.environ['CARGO_BUILD_JOBS'])"
+            code = (
+                "import sys, verify\n"
+                "command = [sys.executable, '-c', sys.argv[1]]\n"
+                "raise SystemExit(verify.run_leased([command], command))\n"
+            )
+            local = {**os.environ, "PYTHONPATH": SCRIPTS, "CARGO_BUILD_JOBS": "8"}
+            local.pop("GITHUB_ACTIONS", None)
+            ci_jobs = "2" if os.name == "nt" else "1"
+            for environment, expected in (
+                (local, "1"),
+                ({**local, "GITHUB_ACTIONS": "true"}, ci_jobs),
+            ):
+                result = subprocess.run(
+                    [sys.executable, "-c", code, child],
+                    cwd=directory, env=environment, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
     def test_lock_waits_and_recovers_after_process_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lease"
