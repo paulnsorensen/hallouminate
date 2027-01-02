@@ -97,10 +97,8 @@ hooks` disables all hooks, not only this one. You can also delete
 `templates/wiki-entry.md` is the formal shape of a wiki entry — search
 frontmatter (`type`, `title`, `description`, `tags`), optional lifecycle
 frontmatter, H1, footnote citations, provenance footer.
-`templates/roadmap/` holds the roadmap `index.md` + goal-file pair in exactly
-the format [milknado](https://github.com/paulnsorensen/milknado) imports:
-author with `/wiki-roadmap`, then `milknado roadmap import <slug>` seeds the
-roadmap into an executable graph with no rework.
+`templates/roadmap/` holds the roadmap `index.md` and goal-file pair that
+`/wiki-roadmap` writes. A goal is an ordinary wiki page with `type: Goal`.
 
 ## Layout
 
