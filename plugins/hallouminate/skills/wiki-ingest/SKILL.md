@@ -82,7 +82,7 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
 
 The source page keeps this indexed retrieval spine in normal body text, with
 source-appropriate evidence sections after it. Above the H1 goes the shared **Frontmatter**
-block, with `type: Source` and the exact source title as `title`:
+block, with `type: Reference` and the exact source title as `title`:
 
 ```markdown
 # <Exact source title>
