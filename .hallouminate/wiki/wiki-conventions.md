@@ -21,9 +21,9 @@ Breadcrumbs and file summaries may supplement this authored context, but do not 
 
 ## First non-blank line is the H1
 
-The first non-blank line of every wiki entry — or, when an optional
-frontmatter block is present, the first non-blank line after its closing
-`---` fence — must be `# Topic Name`.
+The first non-blank line of every wiki entry — or, when the page has a
+frontmatter block, the first non-blank line after its closing `---`
+fence — must be `# Topic Name`.
 The chunker uses the H1 as the breadcrumb root for every chunk in the
 file. Skip the H1 and breadcrumbs degrade to just sub-headings, which
 makes `ground` results less navigable. The auto-index also reads each
@@ -37,18 +37,59 @@ case. No spaces, no capitals, no extensions other than `.md`. The file
 stem is what other wiki pages link to and what shows up in `ground`
 outline paths.
 
+## Search frontmatter on every new page
+
+Every new wiki page opens with four frontmatter keys from the Open
+Knowledge Format: `type`, `title`, `description` and `tags`. Search uses
+the last three to find the page. `type` is for other readers of the
+format; hallouminate ignores it.[^authoring]
+
+```markdown
+---
+type: Decision
+title: "Page leases"
+description: "A page lease expires after 30 seconds, so a crashed writer cannot block a page."
+tags: ["mutex", "stale lock", "concurrency"]
+---
+# Page leases
+```
+
+- `title` is the same text as the H1, and the H1 stays. Each one counts as
+  the page title in search.
+- `description` is one sentence that states the conclusion of the page. In
+  the page summary, which holds 280 characters, `title` and `description`
+  replace the H1 and the first paragraph. A vague description hurts search.
+- `tags` are words that a reader would search for and that the page text
+  does not use. Search reads the leading tags that fit in 120 characters.
+- `type` names the one question that the page answers: `Concept`,
+  `Decision`, `Policy`, `Playbook`, `Gotcha`, `Research`, `Reference` or
+  `Goal`. Use `Concept` if no other value fits.
+- Put `title`, `description` and each tag in double quotes. An unquoted
+  tag such as `[SAML]` is dropped without a warning. Write each key once: if
+  one of the three search keys appears twice, indexing ignores all three,
+  and `add_markdown` does not warn.[^frontmatter]
+- `index.md` and `log.md` do not get the keys. They are navigation and a
+  journal, and must not outrank topic pages.
+- A roadmap goal is an ordinary page with `type: Goal` and no extra keys. Its
+  path gives the slugs, and its prerequisites are links. We dropped the
+  milknado import keys because one format must serve all readers.[^goal-format]
+
+An edit of an old page does not add these keys. If the page has them, keep
+them correct.
+
 ## Optional frontmatter (lifecycle + provenance)
 
-A page **may** open with a YAML frontmatter block: a leading `---`
-fence on line 1, key/value lines, then a closing `---` fence. It
-carries lifecycle and provenance metadata and is entirely optional —
-most pages have none, and every field inside is optional too.
+The frontmatter block of a page is a leading `---` fence on line 1,
+key/value lines, then a closing `---` fence. It **may** also carry
+lifecycle and provenance metadata. These fields are all optional, and
+most pages have none.
 
 ```text
 ---
-status: reviewed        # draft | reviewed | trusted | deprecated
+status: stable          # draft | stable | deprecated
 owner: cheese-team
-last_verified: 2026-01-02
+verified:
+  - { by: "human:ada", at: "2026-01-02" }
 confidence: high
 sources:
   - https://example.com/source
@@ -56,24 +97,21 @@ sources:
 # Topic Name
 ```
 
-The four lifecycle states are `draft`, `reviewed`, `trusted`, and
-`deprecated`, parsed case-insensitively. Indexing removes a parsed
+The lifecycle states are `draft`, `stable` and `deprecated`, parsed
+case-insensitively. They are the Open Knowledge Format values, because a
+reader of that format treats any other value as not current. The older
+`reviewed` and `trusted` read as `stable`. A review goes in `verified`, with
+who did it and when; never invent one. `ground` shows the latest valid entry
+as `last_verified`, or else the older `last_verified` key. An entry without a
+nonblank `by`, or whose `at` is not a date or an RFC 3339 time, does not
+count, even when it is newer. Indexing removes a parsed
 frontmatter block from chunk text and keeps citations on their original
 lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
 valid `status`.[^frontmatter]
 
-Three more keys feed search: `title`, `description` and `tags`. They let
-imported pages, such as Open Knowledge Format pages, be found by their
-own metadata. A wiki page does not need `title`, because its H1 is the
-title. If a page has both, each one counts as the page title, and the
-frontmatter `title` and `description` replace the H1 and the first
-paragraph in the page summary. Write `tags` as a list, or as one string
-with commas between the tags. Write each key once; if one of the three
-appears twice, indexing ignores all three.[^frontmatter]
-
 `ground` shows indexed page labels, while `wiki-audit` reads the current
-page. Neither `status` nor `last_verified` proves who checked a claim or
+page. Neither `status` nor `verified` proves who checked a claim or
 whether the evidence supports it. See [MCP surface](./mcp-surface.md)
 for when search omits labels.[^evidence]
 
@@ -96,6 +134,15 @@ Use the complete fresh page as `replace_match` and the proposed page as
 the full read-back with the proposal before reporting success. Never
 retry a stale answer as an unconditional overwrite.[^answer]
 
+## Shared skill instructions
+
+When copying the wiki skills without the full plugin, keep
+`skills/references/` beside the skill directories. Resolve each guide
+relative to the installed `SKILL.md`, not the checkout being documented.
+The guides share procedures, not permissions. For example, `wiki-query`
+checks passages only in the selected wiki, even when a page cites an
+external source.[^guides]
+
 ## Who approves wiki text
 
 - `wiki-init` saves only the exact interview excerpts the owner approves
@@ -107,6 +154,10 @@ retry a stale answer as an unconditional overwrite.[^answer]
 - `wiki-roadmap` preserves final owner wording. If the agent drafts either
   Intent or Acceptance, show both together and get approval for that
   exact pair before saving.[^goals]
+- `wiki-ingest` never changes Intent or Acceptance in a roadmap goal without
+  the owner's approval of the exact new text. A source is not approval.
+  Without approval, it leaves the goal file as it is and reports the
+  proposed change.[^goal-ingest]
 
 ## Idempotent writes
 
@@ -251,7 +302,7 @@ ancestor `index.md` link lists stay in sync.
 1. list_tree                                 (see the existing shape)
 2. ground "<topic adjacent search>"          (find related entries)
 3. read_markdown index.md                    (confirm naming + style)
-4. draft the new page (H1 first line, kebab-case slug, link siblings)
+4. draft the new page (search frontmatter, H1, kebab-case slug, link siblings)
 5. add_markdown { corpus: "repo:hallouminate:wiki",
                   path: "<slug>.md" or "<dir>/<slug>.md",
                   content: "<markdown>",
@@ -273,10 +324,14 @@ auto-index only touches the marker block.
 
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
-[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-53; site/src/content/docs/mcp.md:86-94
-[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:55-104
-[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:108-115,153-159
-[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:247-273
-[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:46-56
+[^authoring]: `plugins/hallouminate/skills/references/authoring.md` § Frontmatter
+[^guides]: plugins/hallouminate/README.md:119-121; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
+[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-52; site/src/content/docs/mcp.md:86-98
+[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:54-103
+[^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
+[^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
+[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:40-50
+[^goal-format]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:26-33
+[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:108-114; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
 
-_Source: issue #288 contextual-retrieval research and PR #954 · Updated: 2026-12-15 · Supersedes: —_
+_Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: "a wiki page does not need `title`" · 2027-01-01_

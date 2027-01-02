@@ -6050,7 +6050,7 @@ schema_version = 1
                 assert_eq!(hit.last_verified.as_deref(), date);
             }
             let (_score, hit) = &hits[3];
-            assert_eq!(hit.status, Some(LifecycleStatus::Reviewed));
+            assert_eq!(hit.status, Some(LifecycleStatus::Stable));
             assert_eq!(hit.last_verified.as_deref(), Some("2026-02-01"));
         }
     }

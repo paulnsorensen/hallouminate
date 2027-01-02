@@ -1,5 +1,5 @@
 ---
-status: reviewed
+status: stable
 last_verified: 2026-08-02
 confidence: high
 sources:

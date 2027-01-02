@@ -1,5 +1,5 @@
 ---
-status: reviewed
+status: stable
 last_verified: 2026-08-09
 confidence: high
 sources:
@@ -104,7 +104,7 @@ Ranked ground accepts either the frontmatter `title` or the first H1 as the page
 - **Scan limits:** The heading scan of ADR-009 applies unchanged. The title must equal a topic of at most eight words, apart from punctuation at its end. The topic leaves out the function words around the query, so `How to rotate the falcon`, with the topic `rotate the falcon`, does not find its own title in the scan. Neither does a title that starts with punctuation, such as a quote mark. BM25 usually finds these pages, because the title is in `search_text`.
 - **Storage:** The title is an optional `frontmatter_title` key in the `structure` JSON. The store schema version stays 7, and the content key of a row without the title does not change. Pages in an index that already exists get the new fields when they change.
 - **Alternatives:** Replacing the H1 title with the frontmatter title was built and rejected. A page with the title `Kestrel rotation | Acme Docs` and the H1 `Kestrel rotation` then lost its exact match for the H1. Raising the schema version was rejected, because every store would rebuild.
-- **Consequences:** In the same sample, the title ranks 53 of 53 concepts first, the description 32 of 53 (was 16), and a body sentence 41 of 51 (was 40). Four of the sample queries moved down one place.
+- **Consequences:** In the same sample, the title ranks 53 of 53 concepts first, the description 32 of 53 (was 16), and a body sentence 41 of 51 (was 40). Four of the sample queries moved down one place. The `catalog-*` queries of `eval/queries.json` protect the title, description and tag matches in `just eval`.
 
 ### Ripgrep resolution diagnostics
 

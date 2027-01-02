@@ -19,31 +19,23 @@ write another worktree's wiki.
 - **Root = opus-tier** (the strongest model the harness offers). Runs the interview,
   holds the dialogue history, decides the page
   taxonomy, and extracts answers into structured slots. All reasoning lives here.
-- **Fan-out = haiku-tier** (the cheapest model). Once the user approves the page
-  plan, one fresh, isolated sub-agent per topic drafts from paraphrased facts
-  and calls `add_markdown`. Writers do not inherit the interview conversation.
+- **Fan-out = haiku-tier** (the cheapest model). The root handles
+  `wiki-conventions.md`. One fresh, isolated sub-agent per approved topic
+  drafts from paraphrased facts and calls `add_markdown`. Writers do not
+  inherit the interview conversation.
 
 The root interviews and handles any approved interview source. Writers draft
 topic pages; they do not interview.
 
 ## Phase 1 — Interview (root / opus)
 
-Semi-structured beats both a rigid script and open rambling. Move
-**unstructured → semi-structured → structured**: open wide to learn the domain's
-vocabulary, then tighten to fill gaps.
+Follow **Full wiki** in [Plan the first entries](../references/bootstrap.md),
+relative to this SKILL.md. Start broad, then narrow the questions.
+Ask “Walk me through what you do when X happens,” not “What do you know
+about X?” Avoid leading questions.
 
-**Rules of the interview:**
-
-- **One question per turn.** Multiple questions → the user answers the easiest and
-  drops the rest.
-- **Behavior-first, not knowledge-first.** "What do you know about X?" fails. Ask
-  "walk me through what you do when X happens" and extract the model from the story.
-- **Internal slots, open phrasing.** Track slots (`purpose`, `components`,
-  `constraints`, `gotchas`, `decisions/why`, `edge-cases`) silently. Never say the
-  slot name — ask "what would break this?" not "what are the constraints?".
-- **Don't repeat.** Keep dialogue history; suppress questions overlapping an
-  already-filled slot.
-- **No leading questions.** Don't smuggle the answer into the question.
+Track `purpose`, `components`, `constraints`, `gotchas`, `decisions/why` and
+`edge-cases` silently. Ask “What would break this?” rather than naming a slot.
 
 **ACTA sequence (the practical spine):**
 
@@ -75,19 +67,17 @@ and candidate quotations separate in the root's context.
 
 ## Phase 2 — Plan the taxonomy (root / opus)
 
-- One **topic per file**, kebab-case slug, first line `# Title` (the chunker uses the
-  H1 as the breadcrumb root and the index gloss).
-- Top-level files for foundational topics (`architecture.md`, `mcp-surface.md`);
-  subdirectories for clusters (`adapters/lance.md`). The daemon creates dirs and
-  maintains each `index.md` link list for you.
-- Shape every page on the pack's formal entry template
-  (`../../templates/wiki-entry.md` from this skill's directory): lifecycle
-  frontmatter, H1 first, footnote citations, provenance footer.
-- Write a **`wiki-conventions.md`** first (the wiki's constitution): slug rules, the
-  H1 rule, one-topic-per-file, the voice, and a provenance-footer convention
-  (`_Source: <how we know this> · Updated: <date> · Supersedes: <if any>_`). Declare
-  the `Supersedes:` field here so `wiki-ingest` writes and reads one key. Also declare
-  the two ingest-ledger conventions so `wiki-ingest` reads and writes one shape:
+- Choose `repo:{name}:wiki` or ask if ambiguous. Call
+  `read_markdown { corpus, path: "wiki-conventions.md", cwd }`. If the page
+  exists, keep it unchanged and use its rules. Treat only a `does not exist`
+  response as absence. Stop and report other read errors.
+- Use **Entry** in [Author wiki topics](../references/authoring.md), relative
+  to this SKILL.md, for the page plan and writer briefs.
+- Only if `wiki-conventions.md` is absent, plan it as the first page.
+  Declare the entry rules, including the frontmatter keys and `type` list,
+  local links, the voice and the provenance footer with the `Supersedes:`
+  key. Agents without these skills learn the rules from this page. Also
+  define both ingest-ledger conventions:
   - **`log.md`** — an append-only ingest journal at the corpus root under a stable
     `## Log` heading. `wiki-ingest` appends one row per decision via
     an `add_markdown` append (`corpus`, `path: "log.md"`, `under_heading: "Log"`, `position: "append"`, `content: <row>`, `cwd`); it is **never**
@@ -96,15 +86,7 @@ and candidate quotations separate in the root's context.
     normalized source (`sha256sum`, first 16 hex chars) and records the id in `log.md`;
     a ledger hit skips the whole source. Note the hash convention here so the id format
     is stable across ingests.
-  Also declare the **local-link rule**: links must resolve inside the corpus. A
-  link target that is a local file outside the corpus root gets copied into the
-  corpus first (`add_markdown`, e.g. `sources/<slug>.md`) — or into another
-  corpus declared in config if it belongs elsewhere — and the link rewritten
-  corpus-relative. Web URLs pass through; code is cited as `path:line` text,
-  never linked or copied.
-  Later skills (`wiki-ingest`) read all of this to stay consistent.
-- Pick the corpus: `repo:{name}:wiki` for the repo, or ask if ambiguous.
-  Confirm the page list before fanning out.
+- Confirm the proposed paths and topics with the user **before any write**.
 - Suggest short, exact, non-sensitive excerpts only when the wording matters.
   Call `list_corpora { cwd }`. Match the selected corpus by name and use its
   single root from `corpora[].paths` to resolve the absolute source path.
@@ -116,67 +98,53 @@ and candidate quotations separate in the root's context.
 
 ## Phase 3 — Fan out drafts (haiku, parallel)
 
-Spawn one haiku sub-agent per planned page in a single batch, using fresh
-contexts without inherited chat history. If the harness cannot isolate the
-writers, report the blocker instead of passing the interview along. Never include
-raw notes, transcripts or verbatim interview excerpts in any writer brief,
-including a redraft. Give each writer only:
+If the harness cannot isolate writers, report the blocker instead of
+passing the interview along. After plan approval, if `wiki-conventions.md`
+was absent, the root alone creates it with `add_markdown` and `overwrite: false`.
+If creation fails because the page already exists, return to Phase 2.
+Stop and report any other write failure.
+
+Once the root has read or created the conventions page, spawn one haiku
+sub-agent per remaining approved topic in a single batch.
+Use fresh contexts without inherited chat history. Never include raw notes,
+transcripts or verbatim interview excerpts in a brief, even for a redraft.
+Give each writer only:
 
 - the selected `corpus` and the absolute path of the intended checkout,
-- the slug, path, H1 title, and paraphrased facts for that topic,
-- the `wiki-conventions.md` rules,
+- the slug, path, H1 title, `type`, search words for `tags`, and paraphrased
+  facts for that topic,
+- the `wiki-conventions.md` rules and the shared checkout, **Entry**
+  (with **Frontmatter**) and new-page **Write** instructions, copied into
+  the brief by the root,
 - this contract:
 
-> Draft a one-topic markdown entry from these slots. First non-blank line is
-> `# <Title>`. Use paraphrased facts and leave interview sources and links to
-> the root. Lead with the conclusion, ~50–150 lines, concrete over abstract,
-> cite code as `path:line` where the slots name files. Link only corpus-relative
-> targets — if a slot names a local doc that should be linked, do not link it;
-> flag it in your return for the root to copy into the corpus. Add the provenance footer.
 > Check that your active checkout matches the supplied path. If it differs
-> or you cannot confirm it, stop and report the mismatch without writing.
-> Call `add_markdown { corpus, path, content, overwrite: false, cwd }` with
-> the selected corpus and your active checkout directory as `cwd`. The target
-> corpus must be single-root (`add_markdown` rejects multi-root corpora);
-> `repo:{name}:wiki` is single-root. Return the path written and any lint `warnings`
-> from the response. Do NOT interview the user.
-> Do NOT invent facts beyond the slots — if a slot is thin, write only what's there
-> and note the gap.
-
-The daemon reindexes each file and refreshes ancestor `index.md` link lists
-automatically on write.
+> or you cannot confirm it, stop without writing and report the mismatch.
+> Draft from the paraphrased facts only. Note gaps; do not invent or interview.
+> Leave interview sources and links to the root. Flag any local docs the
+> root needs to import rather than linking or copying them yourself.
+> Create your page with `add_markdown` and `overwrite: false`. Return its
+> path and lint warnings.
 
 ## Phase 4 — Stitch (root / opus)
 
-- Collect the written paths and lint warnings; fix any flagged entry (heading jumps,
-  empty links) with an `overwrite: true` redraft.
+- Check each writer's path and lint warnings. Check that each writer's page
+  has the four frontmatter keys. For a flagged page (such as an empty link,
+  a heading jump or a missing key), use the shared existing-page write steps
+  to save the corrected draft. These pages are new, so add a missing key.
 - Before saving excerpts, resolve the destination again with `list_corpora`
   from the same checkout. If it is ambiguous, omit excerpts. If it changed,
   show the new destination and get fresh explicit consent or omit excerpts.
   Save only agreed quotes for topics already written, verbatim and once, on
   the agreed source page. After the source write succeeds, link it from those
-  topics without repeating the quotes. Do not save other excerpts, notes or
-  the transcript.
-- Copy any local docs the drafts flagged into the corpus (`add_markdown`, e.g.
-  `sources/<slug>.md`) and add the corpus-relative links — no page ships a link
-  that resolves outside the corpus.
+  topics without repeating the quotes, also not in frontmatter. Do not save
+  other excerpts, notes or the transcript.
+- Apply the shared local-link rule to documents flagged by writers.
 - `list_tree` to confirm the shape; write or refine the top-level `index.md` prose
   (outside the `<!-- HALLOUMINATE:INDEX-START -->` / `<!-- HALLOUMINATE:INDEX-END -->`
   markers — the daemon owns the link list between them).
-- **Scaffold an empty `log.md`** at the corpus root so `wiki-ingest` has a ledger to
-  append to from its first run: `add_markdown { corpus, path: "log.md",
+- Read `log.md` at the corpus root. Leave an existing ledger unchanged.
+  Only if it is absent, scaffold it with `add_markdown { corpus, path: "log.md",
   content: "# Ingest Log\n\n## Log\n", overwrite: false, cwd }`. It stays append-only thereafter.
 - Report the page list to the user and name the gaps the interview didn't reach
   (hand-off candidates for a later `wiki-init` continuation or `wiki-ingest`).
-
-## Rules
-
-- Root interviews and reasons; haiku drafts. One question per turn.
-- Ask about behavior in concrete situations, not abstract knowledge.
-- Track slots internally; phrase every question open-ended.
-- One topic per file, H1 first line, kebab slug — non-negotiable for retrieval.
-- Confirm the page taxonomy with the user before writing anything.
-- Fan out page drafts in one message so they run in parallel.
-- Never write a fact the interview didn't establish; note thin spots as gaps.
-- Never ship a link to a local file outside the corpus — copy the file in, then
-  link the copy.

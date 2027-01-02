@@ -53,9 +53,10 @@ jobs:
     needs: setup
     if: needs.setup.outputs.windows == 'true'
     runs-on: windows-2025
-    # A run with no build cache takes about 60 minutes: `just verify` builds
-    # with one Cargo job. A job that is cancelled at the limit saves no cache,
-    # so each later run would be cold too.
+    # Runner speed varies. With no build cache, runs took 46 to 81 minutes with
+    # one Cargo job, and the first run with two (`JOBS` in scripts/verify.py)
+    # took 33. A job that is cancelled at the limit saves no cache, so each
+    # later run would be cold too.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -342,7 +343,7 @@ jobs:
           version: v0.21.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install nextest
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           # Pin the exact nextest version for reproducible CI installs; bump
           # deliberately (Dependabot tracks the action SHA, not this string).
@@ -390,7 +391,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.17"
+          version: "0.14.0"
           enable-cache: false
       - name: Install BDD tooling
         run: uv sync --locked

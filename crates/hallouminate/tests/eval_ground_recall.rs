@@ -1174,7 +1174,7 @@ async fn measure_baseline(
 
 /// Identical code and embeddings produce MRR 0.7521689497716896 locally and
 /// 0.7558382257012394 on CI (ubuntu-24.04): a 0.0037 FP/SIMD-order spread.
-/// One near-tie rank 1→2 flip on one query costs (1 − 1/2)/73 ≈ 0.0068.
+/// One near-tie rank 1→2 flip on one query costs (1 − 1/2)/85 ≈ 0.0059.
 /// 0.01 absorbs both without masking a real regression: the separate
 /// per-query top_chunk ratchet still fails the gate when a protected query
 /// loses rank 1, so top-of-ranking regressions stay caught.

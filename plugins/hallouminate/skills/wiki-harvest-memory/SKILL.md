@@ -87,7 +87,8 @@ Extract atomic facts. Each candidate must carry these working fields:
 
 - normalized fact
 - source harness and exact local `path:line` evidence
-- kind: architecture, decision, convention, workflow, or gotcha
+- type: one value from the `type` list in
+  [Author wiki topics](../references/authoring.md)
 - proposed wiki target
 - verification state: verified, contradicted, unverifiable, or duplicate
 
@@ -107,11 +108,12 @@ Reject and count, without copying their values into output, all of the following
 
 Redact before displaying. A regex scan is only a backstop; inspect meaning as well.
 
-For every otherwise eligible fact, verify it against current code, configuration,
-tests, or checked-in documentation when practical. Memory loses to current
-repository evidence. A decision or gotcha that cannot be reconstructed from the
-repository may remain `unverifiable`, but it requires explicit user approval and
-must be recorded with calibrated confidence and a current `last_verified` date.
+Apply [Check a claim against a passage](../references/evidence.md)
+(relative to this SKILL.md) to each remaining fact. Check current repository
+code, configuration, tests or checked-in docs where practical. They outweigh
+memory. Keep private evidence in the working set only. Mark a decision or
+gotcha you cannot reconstruct `unverifiable`. Import it only with explicit
+approval and calibrated confidence, and without a `verified` entry.
 
 When harvesting both stores, merge semantically equivalent facts into one candidate
 and retain both source references for the review report. Do not treat repetition as
@@ -121,7 +123,7 @@ independent confirmation.
 
 Before the first wiki write, present one compact table containing:
 
-| Candidate | Kind | Verification | Proposed target | Source |
+| Candidate | Type | Verification | Proposed target | Source |
 | --- | --- | --- | --- | --- |
 
 Use redacted, repository-relative descriptions. Source cells may name the harness
@@ -136,33 +138,23 @@ versioned wiki is a trust-boundary crossing.
 
 ## Curate approved facts
 
-For each approved candidate:
+Only after review, use [Author wiki topics](../references/authoring.md)
+relative to this SKILL.md. Work from **only the approved, redacted facts**.
+Never send memory files or private paths to delegates or include them in
+wiki writes or logs. Never create a memory dump such as `agent-memory.md`.
 
-1. Use `ground` to find the existing page it extends.
-2. Before changing an existing page, call `read_markdown` and `backlinks`, and retain
-   the exact preimage for rollback. Preserve compatible content and note any dependent
-   pages that assume the old wording.
-3. Merge into the existing page whenever its topic matches. Create a new page only
-   for genuinely novel knowledge, and track its corpus-relative path for rollback.
-4. Follow the wiki's one-topic-per-file, H1-first, kebab-case slug, lifecycle
-   frontmatter, and citation conventions.
-5. Write a concise synthesis, not a quotation or memory transcript. Ground claims
-   in current repository `path:line` evidence when available. For an approved
-   unverifiable decision, state its memory-derived provenance generically without
-   committing a private local path.
-6. Use `add_markdown` with the explicit corpus. Never edit wiki files directly and
-   never hand-edit the daemon-owned block in `index.md`.
-7. Never create a generic memory-dump page such as `agent-memory.md`.
-
-If a source and the wiki disagree, do not blend them. Keep the current verified wiki
-text, report the contradiction, and leave the source memory untouched.
+1. **Route** each fact. On conflict, keep the verified wiki text, report
+   the contradiction and leave the memory untouched. Note dependent pages;
+   approval does not extend to additional edits.
+2. Before writing, freeze two probes per changed topic: one distinctive
+   exact term from the approved fact and one natural question a future
+   agent would ask.
+3. Follow **Entry** and **Write**. Synthesize, never quote. Cite current
+   repository `path:line` evidence when available. For approved unverifiable
+   facts, describe memory provenance generically. Keep the original preimage
+   or new path for each page across all edits. Never edit files directly.
 
 ## Verify retrieval
-
-Freeze two probes per changed topic before writing:
-
-- one exact probe containing a distinctive term from the approved fact
-- one natural-language question a future agent would ask
 
 After all writes, run both probes with `ground`. Confirm that the intended page is
 retrieved and that its text states the approved fact accurately. If retrieval fails,

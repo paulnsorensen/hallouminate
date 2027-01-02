@@ -6,11 +6,8 @@ argument-hint: "[path|topic]"
 
 # wiki-ingest — incremental ingest & update
 
-A wiki is a **compiled knowledge representation, not a retrieval dump.** New material
-doesn't get appended blindly — it routes to the page it belongs on, merges in, and
-only spawns a new page when nothing covers it. The failure mode to avoid: dumping
-raw content that leaves the real pages stale. A smaller, curated wiki beats a larger
-unvetted one.
+Compile claims into the pages that own them. Do not append raw sources to
+the wiki or create a second page for an existing topic.
 
 Every hallouminate MCP tool call takes a required `cwd`: the absolute path of
 your own active checkout. In a git worktree, this can differ from the
@@ -37,10 +34,11 @@ harness's original directory. Pass the same `cwd` to every call in this skill.
    source: write only its `skipped-duplicate-hash` log row (Phase 4), then report (Phase 5). A
    `partial` result does not end the run; continue with step 4.
 4. Split the source into **atomic claims** — one topic each, the same granularity as a wiki
-   page section. Don't ingest a 10-page doc as one blob.
-5. Read `wiki-conventions.md` (the wiki's constitution) for slug/voice/merge rules.
-   If absent, fall back to hallouminate's authoring conventions (one topic per file,
-   H1 first line, kebab slug).
+   page section. Check each against the source using
+   [Check a claim against a passage](../references/evidence.md).
+5. Read `wiki-conventions.md` if present. Use [Author wiki topics](../references/authoring.md)
+   for entry conventions, claim routing and writes. Resolve all reference
+   links from this SKILL.md, not the target checkout.
 
 Done when the source passed Layer 1, every claim is atomic, and the probe query strings for each
 claim are frozen.
@@ -81,10 +79,10 @@ python3 <this-skill-dir>/scripts/ingest-ledger source-key <sources-dir> --slug <
   **Block a source** (Phase 4): return `blocked` for the claims that cite the source and write
   no page for it. A search result cannot prove that no other page owns the URL,
   so never fall back to a search, and never reuse a page on a phrase or title match alone.
-  - Never reuse a page on a phrase or title match alone.
 
 The source page keeps this indexed retrieval spine in normal body text, with
-source-appropriate evidence sections after it:
+source-appropriate evidence sections after it. Above the H1 goes the shared **Frontmatter**
+block, with `type: Reference` and the exact source title as `title`:
 
 ```markdown
 # <Exact source title>
@@ -132,17 +130,11 @@ inline for each claim. Each locator follows this contract:
 > you only locate. If the match looks close, `read_markdown { corpus, path, cwd }` that
 > page (relative path) and return the section that would be updated.
 
-**Read `index.md` glosses to route, never rewrite them.** Before or within locate, read the
-relevant `index.md`'s link list for page **glosses** — each link's gloss is the target page's H1
-only (`ground` returns a richer `DocFile.summary`, H1 + lead). Use `list_tree` only to enumerate
-the bare page inventory; it carries no glosses. Routing is `ground` `score` ordering
-**cross-checked** against the gloss list, not
-gloss-matching alone — vague glosses cause misrouting. The link list between
-`<!-- HALLOUMINATE:INDEX-START -->` / `<!-- HALLOUMINATE:INDEX-END -->` is daemon-maintained;
-the skill must **never edit inside those markers**. A short human-routing prose paragraph may be
-kept *above* the start marker (outside it, so the daemon leaves it alone) and refreshed via a
-normal `add_markdown` of the prose region; it must not duplicate the auto link list. **Exclude
-`log.md` from routing** — it is a journal, never a merge target.
+Cross-check `ground` score order against the relevant `index.md` link glosses
+(the target H1 only). Neither a vague gloss nor `list_tree`'s bare inventory
+suffices. `DocFile.summary` includes the H1 and lead. Apply the shared routing
+exclusions. Never rewrite the daemon's link list; any human routing prose goes
+above the start marker and must not duplicate that list.
 
 Done when every claim has a located page (with its read-back section) or `{ match: none }`.
 
@@ -193,8 +185,15 @@ python3 <this-skill-dir>/scripts/ingest-ledger check <source-file> --ledger <led
 
 ### Layer 2 — Near-duplicate (numeric, primary signal `z_score`)
 
-For each atomic claim that survived Layer 1, use the locate step's top `DocFile` `score` and
-`z_score` (file-level — `z_score` drives the banding) plus the read-back section:
+For `{ match: none }`, check the Phase 2 `ground` candidates and `index.md`
+glosses. Read plausible matches. If you confirm that no page owns the topic,
+send the claim directly to Layer 3 as **novel**. If the check is incomplete,
+report the gap and stop before drafting.
+
+For any match, use the read-back section and that page's file-level
+`DocFile.score` and `DocFile.z_score` when available. A missing `z_score`
+is not a missing match.
+Send conflicts to Phase 3a before skipping or merging, even for near-duplicates:
 
 | Condition | Band | Decision |
 |---|---|---|
@@ -214,23 +213,16 @@ the "don't blend, don't silently lose a fact" guarantee without a normalized num
 
 ### Layer 3 — Route or create (numeric, signal `score` ordering)
 
-Route claims that reach here (novel / merge-band) using `score` ordering cross-checked against the
-`index.md` glosses (Phase 2):
-
-- A **merge-band** claim folds into the matched page's section (Phase 4 merge loop).
-- A **novel** claim with no page owning its topic → **new page** (Phase 4 new-page loop). A new
-  page is the **last resort**.
-- If a merge-band/near-dup claim *conflicts* with the section, hand to the Phase 3a judge — this
-  layer routes; it does not re-implement contradiction detection.
+Apply **Route a claim** to the candidates cross-checked in Phase 2.
+Only the novel band can open a new page.
 
 **Calibration note (tunable, domain-dependent).** `ground` returns an RRF-fused `score` and a
 per-query relative `z_score`. The cutoffs (`2.0`, `1.0`) are a starting point; adjust them when
 sampled decisions look mis-banded.
 
-**Phase 3a — contradiction (LLM-as-judge, root):** When the new claim conflicts with
-an existing page, do NOT average them — blending produces confident wrong answers.
-Judge: is the new source more authoritative or more recent (compare `mtime`, source
-provenance)?
+**Phase 3a — contradiction (root):** Compare the incoming evidence with
+the existing assertion. Check authority and recency against provenance
+and `mtime`:
 
 - **Newer + authoritative** → overwrite the stale assertion, and record what
   superseded what in the provenance footer's `Supersedes:` field (`Supersedes:
@@ -261,48 +253,47 @@ Delegates return their work in their replies and write nothing.
    the drafter's notes or claims from the draft. Have it read the original and
    return independently supported claims, evidence locations or excerpts, and
    limits. A locator result, self-review or lead reread cannot serve as this check.
-3. **Lead:** Read the original and compare both reports with it. Omit unsupported
-   claims from the source and dependent topics. Drop local links supplied only
-   by a delegate. A draft never authorizes a file read or copy. Before the local
-   links step, omit links to files outside the approved inputs unless the user
-   separately authorizes their import.
+3. **Lead:** Read the original and apply the same evidence check to both
+   reports independently of the delegates. Omit unsupported claims from the
+   source and dependent topics. Drop local links supplied only by a delegate.
+   A draft never authorizes a file read or copy. Omit links outside the
+   approved inputs unless the user separately authorizes import.
 
    Only the lead decides and writes, after both reports. If the check fails,
    is missing or is not independent, including when fresh contexts are
    unavailable, report the source and dependent claims as `blocked`. Do not
    publish them or switch to lead-only publication after a failed delegation.
 
-Apply each decision through the safe update loop:
+Use the shared **Entry** and **Write** steps for each decision, in the
+**Source pages first** order below. For a merge or overwrite, queue any
+backlink that depends on a changed assertion into the same ingest pass.
+Update the provenance footer on every touched page.
 
-- **Merge/overwrite:** `read_markdown` the page → `backlinks { corpus, path, cwd }` →
-  edit the section → `add_markdown { overwrite: true, cwd }`. (Read-before-clobber is
-  mandatory; it's your rollback point. `backlinks` returns the pages that
-  `[[wikilink]]` to this one — the pages that assume or build on it. If the edit
-  changes a claim a backlink relies on, queue that page into the same ingest pass
-  instead of leaving it silently stale.)
-- **New page:** draft one-topic entry (H1 first line, kebab slug, lead-first,
-  ~50–150 lines, code cited as `path:line`, shaped on the pack's
-  `../../templates/wiki-entry.md`) → `add_markdown { overwrite: false, cwd }`.
-- **Chunk context:** Every H2/H3 section must open self-contained: give enough subject and purpose for the section to remain clear when retrieved without surrounding sections. Name the domain concept in the opening sentence; do not make a heading, pronoun, or parent page carry all context. Breadcrumbs and file summaries may supplement this authored context, but do not generate index-time or per-chunk LLM context.
-- **Local links:** if merged or new content links a local file outside the corpus
-  (absolute path, `~`, or a relative path escaping the corpus root — the ingest
-  source itself is the common case), copy that file into the corpus first
-  (`add_markdown`, e.g. `sources/<slug>.md` — or a config-declared corpus it
-  belongs to) and link the corpus-relative copy. Web URLs pass through; code
-  stays a `path:line` citation, never a copied file.
-- **Provenance footer on every touched page:**
-  `_Source: <where this came from> · Updated: <date> · Supersedes: <if any>_`
-  Freshness is a first-class signal — stale pages produce confident-wrong answers.
+**Roadmap goal pages.** Before any step of this phase edits or removes
+`roadmaps/<slug>/<goal>.md`, apply **Roadmap goal** in the shared **Write**
+steps. It overrides the Phase 3a overwrite, conflict marker and page merge.
+Write the other pages first. Then show the proposed change in the Phase 5
+report and end with the question. Until the owner approves, log the claim
+as `conflict-flagged`, name the proposed change in the row, and skip the
+probes that expect the goal page.
+
+**Chunk context:** Every H2/H3 section must open self-contained: give enough subject and purpose
+for the section to remain clear when retrieved without surrounding sections. Name the domain
+concept in the opening sentence; do not make a heading, pronoun, or parent page carry all context.
+Breadcrumbs and file summaries may supplement this authored context, but
+do not generate index-time or per-chunk LLM context.
 
 **Merge two pages.** A merge folds one page into a survivor and removes the other page. When
 more than two pages are duplicates, merge each one into the same survivor.
 
-1. `read_markdown` both pages. Fold the removed page's content into the survivor through the
-   merge loop above, and send each assertion that conflicts with the survivor through Phase 3a.
-   Rebase each relative Markdown link and footnote target in the moved content from the removed
-   page's directory to the survivor's directory, so it still points at the same file.
-   Then `add_markdown { overwrite: true }` the survivor. Record
-   `Supersedes: <removed path> · <date>` in the survivor's provenance footer.
+1. `read_markdown` both pages. Keep the survivor's exact original content for
+   rollback and check its `backlinks`. Merge all claims into the survivor in memory,
+   preserving compatible text and sending conflicts through Phase 3a.
+   Rebase each relative Markdown link and footnote target in the moved content from
+   the removed page's directory to the survivor's directory. Add
+   `Supersedes: <removed path> · <date>` to the draft's provenance footer.
+   Write the complete survivor once with `add_markdown { overwrite: true }`
+   and check lint warnings.
 2. `read_markdown` the survivor again. Confirm that it holds every claim of the removed page,
    as text or as a flagged conflict.
 3. Find every page that links to the removed page: `backlinks` on its path, a `ground` phrase
@@ -321,11 +312,14 @@ more than two pages are duplicates, merge each one into the same survivor.
 5. Delete the removed page with `delete_markdown`.
 6. Append one row: `<date> · <source-hash> · pages-merged · <survivor> · removed <removed path>`.
 
-When step 2 finds a missing claim, the link search returns a `counts-truncated` or
-`phrase-truncated` warning, or a write after step 1 fails, stop the merge. Keep the removed
-page, report the failed step and the action that would unblock it, and return `blocked` for
-the claim. Append no `pages-merged` row. The source then gets no completion row, so the next
-run resumes it as `partial`.
+If step 2 finds a missing claim, the link search returns a `counts-truncated` or
+`phrase-truncated` warning, or a write fails before deletion, stop the merge. Keep the removed
+page. If deletion fails, stop before appending the `pages-merged` row. If the append
+fails, report that deletion succeeded but the journal entry is unconfirmed. Check
+`log.md` before retrying the append. Do not repeat the merge.
+
+In each case, report the failed step and how to unblock it. Return `blocked` for the
+claim and omit the source completion row.
 
 **Resolve a URL clash.** A `source-key` `clash`, before or after a write, never ends a claim by
 itself. Resolve a clash at most once per claim. Read every page that claims the URL:
@@ -399,7 +393,8 @@ Before journaling, verify the complete topic-and-source write set with the froze
    - When no page in the top 3 duplicates the target, a passing probe is done and a failing
      probe goes to step 3. A rerun after one merge that still fails also goes to step 3.
 3. If any probe still fails, revise only the H1, lead, headings, or section opening once. Do not add
-   keyword lists, and never retitle a page that existed before the run. Rerun the identical
+   keyword lists, and never retitle a page that existed before the run. If the page has `title`
+   and `description`, keep them in step with the revised H1 and lead. Rerun the identical
    frozen probes after that single bounded revision.
 4. A source-title probe miss is a warning, never a rollback, and so is any other probe miss after
    step 3, including an exact topic-identity miss. Preserve every written page and return
@@ -426,9 +421,7 @@ completion. Do not append it while a claim is
 next run then gets `partial` and resumes the source. A Layer-1 `hit` run appends only its
 `skipped-duplicate-hash` row.
 
-The daemon reindexes each written file and refreshes ancestor `index.md` link lists
-automatically; the marker rule in Phase 2 still applies. For edits made **outside** these tools,
-run `index` to re-embed.
+For edits made **outside** the MCP tools, run `index` to re-embed.
 
 Done when every probe has a final disposition, every decision has one log row (including
 every `pages-merged` row and every `source-url-changed` row) except writes rolled back to

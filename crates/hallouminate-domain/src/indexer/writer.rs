@@ -277,7 +277,7 @@ mod tests {
         // 4 frontmatter lines (1..=4); the heading lands on on-disk line 5.
         fs::write(
             &path,
-            "---\nstatus: reviewed\nowner: cheese-lord\n---\n# Heading\n\nspice melange harvested on Arrakis\n",
+            "---\nstatus: stable\nowner: cheese-lord\n---\n# Heading\n\nspice melange harvested on Arrakis\n",
         )
         .unwrap();
         let pf = prep(&path, &registry(2000), 0, 0);
@@ -316,7 +316,7 @@ mod tests {
 
         // The parsed frontmatter rides along as canonical JSON.
         let fm = pf.frontmatter.expect("frontmatter present");
-        assert!(fm.contains(r#""status":"reviewed""#), "{fm}");
+        assert!(fm.contains(r#""status":"stable""#), "{fm}");
         assert!(fm.contains(r#""owner":"cheese-lord""#), "{fm}");
     }
 

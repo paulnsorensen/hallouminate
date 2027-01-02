@@ -1,5 +1,5 @@
 ---
-status: reviewed
+status: stable
 last_verified: 2026-06-30
 sources:
   - .moshi/uploads/deep-research-report.md (LLM Wikis After the Karpathy Surge)

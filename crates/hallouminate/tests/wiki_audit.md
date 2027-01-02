@@ -15,7 +15,7 @@ Create and track this wiki page with the scoped wiki tools:
 
 ```markdown
 ---
-status: reviewed
+status: stable
 last_verified: 2026-12-14
 ---
 # Operations

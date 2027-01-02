@@ -64,6 +64,39 @@ admission and resource isolation belong to the execution environment. See
 [Development verification](./site/src/content/docs/development-verification.md) for the
 lease, evidence log, compatibility routes, and fix mode.
 
+### Optional daemon proofs
+
+Run `just kani` from the repository root to check all proof harnesses under
+the verification lease. To install the version used in CI:
+
+```sh
+just verify cargo install --locked kani-verifier --version 0.69.0
+cargo kani setup
+```
+
+The separate [Kani workflow](./.github/workflows/kani.yml) runs `just kani`
+on Linux for pull requests and pushes to `main` that change the proofs,
+the imported daemon files (`backoff.rs` and `debt.rs`), or the tools and
+workflow that run them. Normal builds and `just verify` do not need Kani.
+To run only the backoff unit tests without Kani, use
+`just verify cargo test --manifest-path proofs/Cargo.toml --lib`.
+
+The proof workspace imports the production functions by path. Kani checks
+capped doubling for all inputs, debt thresholds and monotonicity.
+It also checks that protected versions count only toward the version
+ceiling. A satisfied `kani::cover!` goal shows that a case is reachable,
+not that an assertion holds for all inputs.
+
+The proofs start with separate counts of removable and protected versions.
+They do not check how `table_debt` applies the reader grace period to
+version timestamps.
+
+The debt proofs supply only the five configuration fields and three levels
+the classifier uses. They assume the version total fits in `u64`. A separate
+proof checks that bound for two tables, each partitioning a slice into
+removable and protected versions. Revisit that model if the table count or
+accounting changes. It does not exercise LanceDB or the async write gate.
+
 ### Python behavior tests
 
 Install Python 3.12 or newer and uv 0.13.0 for the BDD suite.

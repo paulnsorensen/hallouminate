@@ -547,7 +547,7 @@ fn markdown_handler_golden_snapshot_is_byte_stable() {
     assert!(!c.text.contains("status:"), "fm leaked: {:?}", c.text);
     let fm = pf.frontmatter.as_deref().expect("frontmatter present");
     assert!(
-        fm.contains(r#""status":"reviewed""#),
+        fm.contains(r#""status":"stable""#),
         "frontmatter parsed to canonical JSON: {fm}"
     );
     // The claim mark rides on the chunk at its on-disk line (6 = 3 fm + 3 body).

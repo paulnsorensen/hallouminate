@@ -11,6 +11,6 @@
 
 See [[operation-outcome-record-001]] for the log and [[operation-outcome-record-002]] for the two row kinds.
 
-[^1]: `crates/hallouminate/src/mcp/tools.rs:1495-1523` (`finish_call`: success at `tools.rs:1507-1511`, every error kind at `tools.rs:1513-1520`).
+[^1]: `crates/hallouminate/src/mcp/tools.rs::finish_call` (the `Ok` arm handles success, the `Err` arm handles every error kind).
 
-_Source: mold session for issues #454 and #456; PR #755 · Updated: 2026-11-29 · Supersedes: —_
+_Source: mold session for issues #454 and #456; PR #755 · Updated: 2027-01-02 · Supersedes: —_
