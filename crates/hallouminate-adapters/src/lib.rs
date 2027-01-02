@@ -4,6 +4,7 @@
 mod crossencoder;
 mod embedder;
 mod lance;
+mod retention;
 
 pub use crossencoder::FastembedCrossencoder;
 pub use embedder::{EMBEDDING_DIM, EmbedBatch, EmbedRole, Embedder, instruction_prefix};

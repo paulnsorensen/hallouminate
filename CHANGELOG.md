@@ -35,6 +35,7 @@ for each release window.
 - Search: a query that is an identifier (such as `queue-depth`), a page title or a glossary term now finds the page that holds it exactly, even when the full-text and vector searches miss it
 - Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
 - Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
+- Store: an extreme prune retention passed to `LanceStore::debt` or `LanceStore::maintain`, such as `Duration::MAX`, now keeps every version instead of panicking or, in release builds, keeping none. The daemon's fixed 300 seconds was not affected
 
 ### Upgrade notes
 

@@ -1,4 +1,5 @@
-//! Standalone checks for the daemon's arithmetic and write policy.
+//! Standalone checks for the daemon's arithmetic and write policy, and for the
+//! retention that the store adapter passes to LanceDB.
 
 #[cfg(any(test, kani))]
 #[path = "../crates/hallouminate-daemon/src/backoff.rs"]
@@ -26,6 +27,28 @@ fn capped_doubling() {
     kani::cover!(floor == 1 && cap == 60 && steps == u32::MAX);
     kani::cover!(floor == 10 && cap == 300 && steps == 6);
     kani::cover!(floor == u64::MAX && cap == u64::MAX && steps == 32);
+}
+
+#[cfg(any(test, kani))]
+#[path = "../crates/hallouminate-adapters/src/retention.rs"]
+mod retention;
+
+#[cfg(kani)]
+#[kani::proof]
+fn retention_rounds_up_to_its_limit() {
+    let secs: u64 = kani::any();
+    let nanos: u32 = kani::any();
+    kani::assume(nanos < 1_000_000_000);
+    let actual = retention::prune_retention_secs(std::time::Duration::new(secs, nanos));
+
+    let limit = i128::from(retention::MAX_RETENTION_SECS);
+    let expected = (i128::from(secs) + i128::from(nanos > 0)).min(limit);
+    assert!(i128::from(actual) == expected);
+    kani::cover!(secs == 0 && nanos == 0 && actual == 0);
+    kani::cover!(secs == 0 && nanos == 1 && actual == 1);
+    kani::cover!(secs == 300 && nanos == 0 && actual == 300);
+    kani::cover!(i128::from(secs) == limit - 1 && nanos == 1);
+    kani::cover!(secs == u64::MAX && nanos == 999_999_999);
 }
 
 #[cfg(kani)]
