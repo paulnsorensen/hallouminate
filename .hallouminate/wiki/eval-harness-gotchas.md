@@ -4,6 +4,7 @@ last_verified: 2026-07-29
 confidence: high
 sources:
   - https://github.com/paulnsorensen/hallouminate/pull/314
+  - https://github.com/paulnsorensen/hallouminate/pull/1040
 ---
 # Eval harness gotchas
 
@@ -14,27 +15,18 @@ reading the harness alone. This page is about *running* the harness; the
 forward-looking design for the evaluation itself lives in
 [ground-search-evaluation](ground-search-evaluation.md).
 
-## ripgrep is a hard runtime dependency of the eval job
+## Ground runs ripgrep in process
 
-The eval harness measures a fused retrieval signal that includes a ripgrep
-lexical pass, so `rg` must be installed wherever the eval runs. Production
-resolves it with a bare `Command::new("rg")` (`crates/hallouminate-domain/src/search/ripgrep.rs:111`)
-— PATH-resolved and unversioned.
+Ground and the eval harness use the same embedded ripgrep libraries. The root
+scan, candidate scan and lexical fallback run in process. None looks for an
+`rg` executable on `PATH`. Installing or upgrading the command cannot change
+their results. For a failed scan, check the warning and the file or deadline
+instead (`crates/hallouminate-domain/src/search/ripgrep.rs`).
 
-`.github/workflows/eval.yml` never installed it. The `ubuntu-24.04` hosted image
-does not ship `rg`, and unlike `ci.yml` — which has installed it since the
-ripgrep signal landed and documents it as a hard dependency — the eval workflow
-had no install step. Every CI run of the weekly job before PR #314 therefore
-measured with a **silently degraded (empty) ripgrep signal**, while still
-reporting a number.
-
-`<certain>` — the first scratch harvest run failed with `rg --version: No such
-file or directory`, which is how the gap was found at all.
-
-**Consequence:** any eval measurement taken before PR #314 is suspect, including
-the divergence that triggered the whole investigation. When adding a new eval
-runner or workflow, install `rg` explicitly; nothing in the harness fails at
-setup time if you forget.
+Before [#1040](https://github.com/paulnsorensen/hallouminate/pull/1040), a missing executable could drop the literal
+signal, and a shim that returned exit code 1 looked like a successful scan
+with no matches. Weekly runs before #314 are suspect because the runner did
+not install `rg`. Do not apply that setup requirement to new runners.
 
 ## The degraded-signal gate denies by default over a vocabulary three crates own
 
@@ -109,6 +101,9 @@ see ADR-002 in
 [eval-baseline-rg-provenance-adrs](eval-baseline-rg-provenance-adrs.md).
 
 ## Tests that exec a freshly written script hit ETXTBSY under the parallel harness
+
+The old `rg --version` tests needed this workaround. The embedded scanner no
+longer needs an executable stub.
 
 A test that writes a stub executable and immediately runs it fails
 intermittently with `Text file busy (os error 26)`. Rust's test harness runs
@@ -202,4 +197,4 @@ it for `index-refresh-on-write` and `outside-root-refused`. A future
 re-baseline that drops `top_chunk_pass` further without a matching lance
 note is worth a second look.
 
-_Source: PR #314, PR #439 · Updated: 2026-09-01 · Supersedes: —_
+_Source: PR #314, PR #439, PR #1040 · Updated: 2027-01-02 · Supersedes: —_

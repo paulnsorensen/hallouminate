@@ -25,8 +25,11 @@ rustix.workspace = true
 # lancedb) so this direct dep resolves no new version; std-only feature set
 # since we only need future combinators, not the I/O/sink adapters.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-ignore = "0.4"
+ignore = "0.4.34"
 globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.16"
 pulldown-cmark = { version = "0.13", default-features = false }
 # Pin the dataset explicitly. The crate's `default = ["iso"]` selects the
 # 1298-word ISO list, but enabling `nltk` — which `--all-features` does,

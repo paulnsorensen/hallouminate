@@ -221,9 +221,7 @@ pub enum HallouminateError {
     #[error("indexer: {0}")]
     Indexer(String),
 
-    /// A lexical search backend (ripgrep) failed with a real error —
-    /// not "no matches" (rg exit 1), but rg exiting with status >= 2 or
-    /// terminating abnormally (e.g. by signal).
+    /// A lexical search failed, as distinct from finding no matches.
     #[error("search: {0}")]
     Search(String),
 

@@ -337,7 +337,10 @@ pub(crate) async fn gather_signals(
         )
     };
     // `limit` hits are enough for a root whose pool holds most of its files.
-    let rg_fut = tokio::time::timeout(RIPGREP_TIMEOUT, ripgrep::run(&roots, &terms, globs, limit));
+    // Drop the scan at the deadline even if retrieval is still pending.
+    let rg_fut = async {
+        tokio::time::timeout(RIPGREP_TIMEOUT, ripgrep::run(&roots, &terms, globs, limit)).await
+    };
     tokio::pin!(retrieval);
     tokio::pin!(rg_fut);
     let mut rg_done = None;
@@ -425,12 +428,12 @@ pub(crate) async fn gather_signals(
             target: "hallouminate::search",
             corpus = %corpus_key.name,
             rg_unparseable,
-            "ripgrep produced unparseable match events; the rg output schema may have changed"
+            "ripgrep found matches in files with non-UTF-8 paths"
         );
         warnings.push(Warning {
             code: warning_codes::RIPGREP_UNPARSEABLE.to_string(),
             message: format!(
-                "ripgrep produced {} unparseable match events in corpus root {}",
+                "ripgrep could not represent {} matching lines with non-UTF-8 paths in corpus root {}",
                 rg_unparseable,
                 corpus_key.canonical_root.display()
             ),
@@ -699,11 +702,7 @@ fn fuse_together(
     ranked
 }
 
-/// Bound on the rg subprocess. The `max_hits` truncation only fires when
-/// matches are plentiful; a sparse-or-empty match still forces rg to walk
-/// every path under `--sort path`'s single traversal thread. This deadline
-/// caps that worst case instead of letting a rare query stall Ground on
-/// however long the corpus takes to walk exhaustively.
+/// Sparse matches can require a full tree walk before the hit limit fires.
 const RIPGREP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Most files one lexical fallback pass hands to ripgrep as explicit paths.
@@ -1074,11 +1073,8 @@ fn signal_order_log(list: &[SignalEntry], hits: &HashMap<String, SearchHit>) -> 
 
 /// Ceiling on how many query terms reach the two literal signals.
 ///
-/// Each term becomes an `-e` pattern on the rg command line and a pass
-/// over every pooled chunk's `search_text`, so an arbitrarily long query
-/// steers both the argument list and the amount of scanning. 32 content
-/// terms is well past any real question — the evaluation set's longest
-/// query yields 12.
+/// Each term adds a pattern to the ripgrep matcher and a pass over every
+/// pooled chunk's `search_text`. Bound both costs for long queries.
 const MAX_QUERY_TERMS: usize = 32;
 
 /// Truncate to [`MAX_QUERY_TERMS`], keeping the **first** terms.
@@ -2045,8 +2041,7 @@ mod tests {
     // `search_text` on one hit so the FM contains() pass (computed
     // in-domain from `signals.hits`) produces a non-empty list too.
     //
-    // Limitation: the ripgrep list is not driven non-empty here (no real rg
-    // subprocess control from this fake) — the root is an empty tempdir, so
+    // Limitation: the root is an empty tempdir, so
     // `rg_list` stays empty regardless of RIPGREP_WEIGHT's pairing. That
     // means a RIPGREP_WEIGHT<->CONTAINS_WEIGHT swap specifically (both are
     // 0.5) is invisible to this test; every other weight-to-list swap
@@ -2986,7 +2981,7 @@ mod tests {
         // A Ground response that claims four-signal fusion while actually
         // ranked on fewer is the failure this warning exists to prevent: the
         // degradation is already logged, but logs do not reach the caller.
-        // An unclosed glob class makes rg exit 2 on an existing root.
+        // An unclosed glob class fails even on an existing root.
         let root = tempfile::tempdir().expect("tempdir");
         let corpus_key = CorpusKey {
             name: "fixtures".into(),

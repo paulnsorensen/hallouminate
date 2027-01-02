@@ -312,13 +312,10 @@ async fn search_root_ranked(
     })
 }
 
-/// Cap on concurrent per-root searches fanned out by `ground_union`. Each
-/// root spawns a real `rg` subprocess (forced single-threaded by
-/// `--sort path`) plus a LanceDB scan, so an unbounded fan-out over a large
-/// global corpus set launches one `rg` process and one LanceDB scan per
-/// root simultaneously (regression from 96a2f23). 6 keeps several roots'
-/// worth of subprocess + IO-bound work in flight without saturating the
-/// process/file-descriptor budget on a modest host.
+/// Limits concurrent per-root searches in `ground_union`.
+///
+/// Each root can run a blocking literal scan alongside a LanceDB scan.
+/// Bound the fan-out to limit simultaneous file reads across large corpus sets.
 const MAX_CONCURRENT_CORPUS_SEARCHES: usize = 6;
 
 /// Ordering for the rollup truncation: score descending, then — when a
@@ -1731,11 +1728,8 @@ mod tests {
 
     #[tokio::test]
     async fn ground_union_collects_ripgrep_warnings_from_every_root() {
-        // Two roots whose ripgrep pass errors (an unclosed glob class makes
-        // rg exit 2), so both must surface a distinct
-        // "ripgrep-failed" warning in GroundResponse.warnings. If the
-        // fan-out's warnings.extend ever regresses to overwrite-with-last
-        // or keep-only-first, this collapses to one warning and fails.
+        // An unclosed glob class fails in both roots. Each must contribute
+        // its own "ripgrep-failed" warning to the combined response.
         let dir_a = tempfile::tempdir().expect("tempdir");
         let dir_b = tempfile::tempdir().expect("tempdir");
         let root_a = dir_a.path().canonicalize().expect("canonical root a");

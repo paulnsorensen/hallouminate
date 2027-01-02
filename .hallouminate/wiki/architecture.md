@@ -56,8 +56,9 @@ Slice root modules are the intended crusts. Consumers should import from
 are private and their intentional API is re-exported by the crust.[^3]
 
 The crate is the application core rather than a strictly side-effect-free
-domain model: corpus walking/sandboxing and the current ripgrep implementation
-perform filesystem or process I/O here. This is a current boundary exception;
+domain model: corpus walking, sandboxing and literal search perform filesystem
+I/O here. Literal search uses ripgrep’s Rust libraries in process rather than
+launching an `rg` executable. This is a current boundary exception;
 strict Sliced Bread conformance would move those mechanisms behind domain-owned
 ports with driven implementations in the adapters crate.[^4]
 
