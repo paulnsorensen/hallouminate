@@ -176,6 +176,82 @@ async fn cmd_ground_returns_targeted_file_as_top_hit() {
 }
 
 #[tokio::test]
+async fn cli_ground_phrase_limit_defaults_to_config_and_spans_roots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("a.md"), "# A\n\nSolo and split.\n").unwrap();
+    fs::write(first.join("b.md"), "# B\n\nSolo solo.\n").unwrap();
+    fs::write(second.join("c.md"), "# C\n\nSplit split.\n").unwrap();
+    fs::create_dir(dir.path().join(".hallouminate")).unwrap();
+    fs::write(dir.path().join(".hallouminate/config.toml"), "").unwrap();
+    let config = dir.path().join("config.toml");
+    write_config(
+        &config,
+        &first,
+        &dir.path().join("ground"),
+        &dir.path().join("cache"),
+    );
+    let mut cfg = load_config(&config);
+    cfg.corpora[0]
+        .paths
+        .push(second.to_string_lossy().into_owned());
+    cfg.search.limit_default = 1;
+    cfg.embeddings.enabled = false;
+    let harness = DaemonHarness::spawn(cfg).await;
+    let cli = async |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hallouminate"))
+            .args(args)
+            .arg("--socket")
+            .arg(harness.socket())
+            .arg("--config")
+            .arg(&config)
+            .current_dir(dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state-home"))
+            .output()
+            .await
+            .expect("run CLI");
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    cli(&["index"]).await;
+    let search = async |query: &str, extra: &[&str]| {
+        let mut args = vec![
+            "ground", query, "--match", "phrase", "--corpus", "fixtures", "--format", "json",
+        ];
+        args.extend_from_slice(extra);
+        serde_json::from_slice::<hallouminate_domain::ground::GroundResponse>(&cli(&args).await)
+            .expect("ground JSON")
+    };
+    let solo = search("solo", &[]).await;
+    let split = search("split", &["--limit", "1"]).await;
+    assert_eq!((solo.stats.hits, split.stats.hits), (1, 1));
+    for (response, best) in [(solo, "b.md"), (split, "c.md")] {
+        assert_eq!(response.docs.len(), 1);
+        let doc = response.docs.values().next().expect("strongest hit");
+        assert_eq!(doc.path.as_deref(), Some(best));
+        assert_eq!(doc.chunks.len(), 1);
+        assert_eq!(response.warnings[0].code, "phrase-truncated");
+    }
+    let paths = search("split", &["--output", "paths", "--limit", "1"]).await;
+    assert_eq!(paths.files.len(), 1);
+    assert_eq!(paths.files[0].path, "c.md");
+    assert_eq!(paths.warnings[0].code, "phrase-truncated");
+    let empty = search("split", &["--limit", "0"]).await;
+    assert_eq!(empty.stats.hits, 0);
+    assert!(empty.docs.is_empty());
+    let both = search("split", &["--limit", "2"]).await;
+    assert_eq!(both.docs.len(), 2);
+    assert!(both.warnings.is_empty());
+    let counts = search("split", &["--output", "counts", "--limit", "1"]).await;
+    assert_eq!(counts.docs.len(), 2);
+    assert!(counts.warnings.is_empty());
+    harness.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn cli_ground_page_labels_in_json_and_outline_but_not_paths() {
     let dir = tempfile::tempdir().expect("tempdir");
     let corpus_root = dir.path().join("corpus");

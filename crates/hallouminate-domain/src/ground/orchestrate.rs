@@ -461,6 +461,16 @@ pub async fn ground_union_inventoried(
                 hits.extend(fused.hits);
                 warnings.extend(fused.warnings);
             }
+            if let Some(omitted) =
+                super::phrase::limit_hits(&mut hits, opts.output, opts.limit, priority_corpus)
+            {
+                warnings.push(Warning {
+                    code: warning_codes::PHRASE_TRUNCATED.to_string(),
+                    message: format!(
+                        "phrase matches across corpus roots exceeded the limit of {limit} by at least {omitted}"
+                    ),
+                });
+            }
         }
     }
     let stats = Stats {

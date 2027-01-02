@@ -1,4 +1,4 @@
-//! Standalone checks for the daemon's arithmetic and write policy.
+//! Standalone checks for daemon policies and ground requests.
 
 #[cfg(any(test, kani))]
 #[path = "../crates/hallouminate-daemon/src/backoff.rs"]
@@ -38,3 +38,12 @@ mod classification;
 #[allow(dead_code)]
 #[path = "../crates/hallouminate-daemon/src/debt.rs"]
 mod debt;
+
+#[cfg(kani)]
+extern crate self as hallouminate_daemon;
+#[cfg(kani)]
+extern crate self as hallouminate_domain;
+#[cfg(kani)]
+mod ground;
+#[cfg(kani)]
+use ground::{GroundRequest, footnotes, indexer};
