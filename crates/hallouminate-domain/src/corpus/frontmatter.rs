@@ -17,15 +17,19 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Lifecycle state of a wiki page. Parsed case-insensitively; an unrecognized
-/// value leaves [`Frontmatter::status`] `None` (E2 owns the "unknown status"
-/// advisory) rather than failing the whole block.
+/// Lifecycle state of a wiki page, with the values of the Open Knowledge Format
+/// (OKF). Parsed case-insensitively; an unrecognized value leaves
+/// [`Frontmatter::status`] `None` (E2 owns the "unknown status" advisory)
+/// rather than failing the whole block.
+///
+/// The earlier values `reviewed` and `trusted` read as [`Self::Stable`], in a
+/// page and in an index row that was stored before the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleStatus {
     Draft,
-    Reviewed,
-    Trusted,
+    #[serde(alias = "reviewed", alias = "trusted")]
+    Stable,
     Deprecated,
 }
 
@@ -34,8 +38,7 @@ impl LifecycleStatus {
     fn from_str_ci(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "draft" => Some(Self::Draft),
-            "reviewed" => Some(Self::Reviewed),
-            "trusted" => Some(Self::Trusted),
+            "stable" | "reviewed" | "trusted" => Some(Self::Stable),
             "deprecated" => Some(Self::Deprecated),
             _ => None,
         }
@@ -59,7 +62,8 @@ pub struct Frontmatter {
     /// Display text for the last verification.
     ///
     /// Direct deserialization accepts only a string or null. When
-    /// [`split_frontmatter`] recovers a page mapping, it drops other values.
+    /// [`split_frontmatter`] recovers a page mapping, it drops other values. It
+    /// prefers the time of the latest OKF `verified` event to this key.
     #[serde(deserialize_with = "deserialize_label")]
     pub last_verified: Option<String>,
     /// Free-form confidence label for now; E2 may constrain it.
@@ -81,11 +85,11 @@ pub struct Frontmatter {
     pub tags: Vec<String>,
 }
 
-/// The fields that describe a page to search.
+/// The fields that describe a page to search, and the OKF `verified` events.
 ///
 /// Other tools own these keys. They are read apart from the other fields, so
 /// that a block with one of them twice, or with a number over 64 bits in one,
-/// loses only these three.
+/// loses only these four.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct PageFields {
@@ -95,6 +99,8 @@ struct PageFields {
     description: Option<String>,
     #[serde(deserialize_with = "deserialize_tags")]
     tags: Vec<String>,
+    #[serde(deserialize_with = "deserialize_verified")]
+    verified: Option<String>,
 }
 
 impl Frontmatter {
@@ -158,6 +164,33 @@ where
         }
     }
     Ok(tags)
+}
+
+/// Reads the latest `at` of the OKF `verified` events: one `{ by, at }` mapping
+/// or a list of them. An event without both keys does not count. The order is
+/// the text order, which is the time order for dates and UTC times.
+fn deserialize_verified<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    let events = match value.as_sequence() {
+        Some(events) => events.as_slice(),
+        None => std::slice::from_ref(&value),
+    };
+    let mut latest = None;
+    for event in events {
+        let text = |key: &str| {
+            event
+                .get(key)
+                .and_then(serde_yaml_ng::Value::as_str)
+                .and_then(clean_text)
+        };
+        if text("by").is_some() {
+            latest = latest.max(text("at"));
+        }
+    }
+    Ok(latest)
 }
 
 /// Custom deserializer for `status`: reads an optional raw string and maps it
@@ -308,10 +341,14 @@ fn parse_block(body: &str) -> Block<'_> {
         title,
         description,
         tags,
+        verified,
     } = serde_yaml_ng::from_str(yaml).unwrap_or_default();
     fm.title = title;
     fm.description = description;
     fm.tags = tags;
+    if verified.is_some() {
+        fm.last_verified = verified;
+    }
     Block::Parsed {
         fm: Box::new(fm),
         rest,
@@ -393,7 +430,7 @@ mod tests {
         let body = "---\nstatus: reviewed\nowner: cheese-lord\nlast_verified: 2026-01-02\nconfidence: high\nsources:\n  - https://example.com/a\n  - https://example.com/b\n---\n# Heading\n\nbody\n";
         let (fm, rest, lines) = split_frontmatter(body);
         let fm = fm.expect("block parses");
-        assert_eq!(fm.status, Some(LifecycleStatus::Reviewed));
+        assert_eq!(fm.status, Some(LifecycleStatus::Stable));
         assert_eq!(fm.owner.as_deref(), Some("cheese-lord"));
         assert_eq!(fm.last_verified.as_deref(), Some("2026-01-02"));
         assert_eq!(fm.confidence.as_deref(), Some("high"));
@@ -442,7 +479,7 @@ mod tests {
         let body = "---\nstatus: trusted\nlast_verified: [now]\nowner: hidden\n---\n# Title\n";
         let (fm, rest, lines) = split_frontmatter(body);
         let fm = fm.expect("a mistyped label is not malformed YAML");
-        assert_eq!(fm.status, Some(LifecycleStatus::Trusted));
+        assert_eq!(fm.status, Some(LifecycleStatus::Stable));
         assert_eq!(fm.last_verified, None);
         assert_eq!(rest, "# Title\n");
         assert_eq!(lines, 5);
@@ -497,7 +534,7 @@ mod tests {
                 format!("---\nstatus: reviewed\nlast_verified: yesterday\n{field}\n---\n# Page\n");
             let (fm, rest, lines) = split_frontmatter(&body);
             let fm = fm.expect("valid mapping");
-            assert_eq!(fm.status, Some(LifecycleStatus::Reviewed));
+            assert_eq!(fm.status, Some(LifecycleStatus::Stable));
             assert_eq!(fm.last_verified.as_deref(), Some("yesterday"));
             assert_eq!((rest, lines), ("# Page\n", 5));
             let warnings = lint_frontmatter(&body);
@@ -559,7 +596,7 @@ mod tests {
     fn body_that_is_only_frontmatter_yields_empty_rest() {
         let body = "---\nstatus: trusted\n---\n";
         let (fm, rest, lines) = split_frontmatter(body);
-        assert_eq!(fm.expect("parses").status, Some(LifecycleStatus::Trusted));
+        assert_eq!(fm.expect("parses").status, Some(LifecycleStatus::Stable));
         assert_eq!(rest, "");
         assert_eq!(lines, 3);
     }
@@ -682,6 +719,49 @@ mod tests {
             assert_eq!(rest, "body\n", "{yaml}");
             let fm = fm.expect("block parses");
             assert_eq!(fm.status, Some(LifecycleStatus::Draft), "{yaml}");
+            assert!(lint_frontmatter(&body).is_empty(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn old_review_status_values_read_as_stable() {
+        for raw in ["stable", "Stable", "reviewed", "Trusted"] {
+            let (fm, _, _) = split_frontmatter(&format!("---\nstatus: {raw}\n---\nbody\n"));
+            let fm = fm.expect("parses");
+            assert_eq!(fm.status, Some(LifecycleStatus::Stable), "{raw}");
+            assert!(fm.to_canonical_json().contains(r#""status":"stable""#));
+        }
+        for stored in [r#""stable""#, r#""reviewed""#, r#""trusted""#] {
+            let status: LifecycleStatus = serde_json::from_str(stored).expect("old index row");
+            assert_eq!(status, LifecycleStatus::Stable, "{stored}");
+        }
+    }
+
+    #[test]
+    fn latest_complete_verified_event_sets_last_verified() {
+        for (yaml, expected) in [
+            (
+                "verified: { by: 'human:ada', at: 2026-06-25 }",
+                Some("2026-06-25"),
+            ),
+            (
+                "verified:\n  - { by: 'human:ada', at: '2026-06-26T02:00:00Z' }\n  - { by: 'process:nightly', at: '2026-06-25' }",
+                Some("2026-06-26T02:00:00Z"),
+            ),
+            (
+                "last_verified: 2026-01-02\nverified: { by: 'human:ada', at: '2026-06-25' }",
+                Some("2026-06-25"),
+            ),
+            (
+                "last_verified: 2026-01-02\nverified: [{ at: '2026-06-25' }, { by: ' ', at: '2026-06-25' }, { by: 'human:ada' }, 3]",
+                Some("2026-01-02"),
+            ),
+            ("verified: yes", None),
+        ] {
+            let body = format!("---\n{yaml}\n---\nbody\n");
+            let (fm, _, _) = split_frontmatter(&body);
+            let fm = fm.expect("block parses");
+            assert_eq!(fm.last_verified.as_deref(), expected, "{yaml}");
             assert!(lint_frontmatter(&body).is_empty(), "{yaml}");
         }
     }

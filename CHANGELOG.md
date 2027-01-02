@@ -21,6 +21,7 @@ for each release window.
 - Search: a page whose file name holds only words of the query ranks higher
 - Search: `ground` scans corpus folders with several threads, so searches in a large repository take less time
 - Skills: each new wiki topic page that a skill writes opens with `type`, `title`, `description` and `tags` frontmatter, so search finds the page by its description and by words that its text does not use; an edit of an existing page does not add missing keys
+- Wiki: page `status` uses the Open Knowledge Format values `draft`, `stable` and `deprecated`, and `ground` shows the latest date in the format's `verified` key as `last_verified`
 
 ### Fixed
 
@@ -32,6 +33,9 @@ for each release window.
 - Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
 - Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
 
+### Upgrade notes
+
+- Ground: a page with `status: reviewed` or `status: trusted` now shows `stable`, so a script that compares the label must change. The pages need no edit, but other Open Knowledge Format readers treat the old values as not current
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 
 ### Changed

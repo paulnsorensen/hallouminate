@@ -83,9 +83,10 @@ most pages have none.
 
 ```text
 ---
-status: reviewed        # draft | reviewed | trusted | deprecated
+status: stable          # draft | stable | deprecated
 owner: cheese-team
-last_verified: 2026-01-02
+verified:
+  - { by: "human:ada", at: "2026-01-02" }
 confidence: high
 sources:
   - https://example.com/source
@@ -93,15 +94,19 @@ sources:
 # Topic Name
 ```
 
-The four lifecycle states are `draft`, `reviewed`, `trusted`, and
-`deprecated`, parsed case-insensitively. Indexing removes a parsed
+The lifecycle states are `draft`, `stable` and `deprecated`, parsed
+case-insensitively. They are the Open Knowledge Format values, because a
+reader of that format treats any other value as not current. The older
+`reviewed` and `trusted` read as `stable`. A review goes in `verified`, with
+who did it and when; never invent one. `ground` shows its latest date as
+`last_verified`, or else the older `last_verified` key. Indexing removes a parsed
 frontmatter block from chunk text and keeps citations on their original
 lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
 valid `status`.[^frontmatter]
 
 `ground` shows indexed page labels, while `wiki-audit` reads the current
-page. Neither `status` nor `last_verified` proves who checked a claim or
+page. Neither `status` nor `verified` proves who checked a claim or
 whether the evidence supports it. See [MCP surface](./mcp-surface.md)
 for when search omits labels.[^evidence]
 

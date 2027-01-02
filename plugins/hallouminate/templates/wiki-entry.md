@@ -5,9 +5,11 @@ title: "<Topic Name, same as the H1>"
 description: "<One sentence that states the conclusion of this page.>"
 tags: ["<search term that the text does not use>", "<synonym>", "<symptom>"]
 # Lifecycle keys are optional — keep the ones you'll maintain, or delete them.
-status: draft                # draft | reviewed | trusted | deprecated
+status: draft                # draft | stable | deprecated
 owner: <team-or-person>
-last_verified: <YYYY-MM-DD>
+verified:                    # only for a check that took place
+  - by: "<human:id | process:name>"
+    at: "<YYYY-MM-DD>"
 confidence: <high | medium | low>
 sources:
   - <url-or-path>
