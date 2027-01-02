@@ -91,8 +91,11 @@ are throwaway files under `/tmp/hm-bench/` (config with an isolated
 - `PASSAGE_SLICE = 4` (`lance.rs`) bounds the passages in one indexing call,
   so it bounds the embed peak. `EMBED_BATCH_SIZE = 32` is only fastembed's
   internal cap and no longer limits indexing. `RERANK_BATCH_SIZE = 32` bounds
-  the rerank peak. `EMBED_MAX_LENGTH = 416` (chunk budget 384 + 32 headroom)
-  bounds the seq² term. The table above was measured at batch 32.
+  the rerank peak. `EMBED_WINDOW_TOKENS = 512`
+  (`crates/hallouminate-domain/src/embeddings/index.rs`) bounds the seq² term.
+  It was 416 until the chunk prefix turned out not to fit; see the size limit
+  of `search_text` in [[domain-model]]. The table above was measured at
+  batch 32 and 416 tokens.
 - `embeddings.idle_evict_secs` is a deprecated no-op.
 - Prior diagnosis: `.cheese/research/fastembed-ort-arena-leak/`. This
   round: `.cheese/research/ort-kleidiai-gemm-retention/`,

@@ -12,20 +12,60 @@ const MAX_HEADING_LEVEL: usize = 3;
 pub use text_splitter::ChunkSizer;
 pub use tokenizers::Tokenizer;
 
+/// Renders the text that a format handler puts before a chunk under the given
+/// heading path. The embedder reads that text and the chunk as one input.
+pub type ChunkPrefix<'a> = &'a dyn Fn(&[String]) -> String;
+
 /// Object-safe chunker abstraction used by the indexer.  Hides the generic
 /// `ChunkSizer` parameter so `apply`/`writer` can take `&dyn CorpusChunker`
 /// without propagating the type parameter into every layer.
 pub trait CorpusChunker: Send + Sync {
-    /// Split `text` into budget-bounded [`Chunk`]s in document order.
+    /// Split `text` into budget-bounded [`Chunk`]s in document order, with
+    /// room for the `prefix` that the caller adds to each one.
     ///
     /// Infallible: malformed markdown still chunks (the splitter degrades to
     /// byte windows), and empty input yields an empty `Vec`.
-    fn chunk_text(&self, text: &str) -> Vec<Chunk>;
+    fn chunk_text(&self, text: &str, prefix: ChunkPrefix<'_>) -> Vec<Chunk>;
 }
 
 impl<S: ChunkSizer + Send + Sync> CorpusChunker for MarkdownChunker<S> {
-    fn chunk_text(&self, text: &str) -> Vec<Chunk> {
-        self.chunk(text)
+    fn chunk_text(&self, text: &str, prefix: ChunkPrefix<'_>) -> Vec<Chunk> {
+        self.split(text, prefix)
+    }
+}
+
+/// Smallest share of [`ChunkLimits::body`] that a long prefix leaves for the
+/// document text, as a divisor.
+const MIN_BODY_DIVISOR: usize = 4;
+
+/// Size limits for the chunks of one document, in the units of the sizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkLimits {
+    /// Most document text in one chunk.
+    pub body: usize,
+    /// Most text in one embedder input: the prefix and the document text.
+    pub input: usize,
+}
+
+impl ChunkLimits {
+    /// Limits the document text only, for a caller that adds no prefix or
+    /// embeds nothing.
+    pub const fn body_only(body: usize) -> Self {
+        Self {
+            body,
+            input: usize::MAX,
+        }
+    }
+
+    /// The document text that fits in one chunk behind a prefix of this size.
+    ///
+    /// A prefix that fills almost the whole input still leaves a quarter of
+    /// [`Self::body`], so that the document does not fall apart into tiny
+    /// chunks. Only such an input can be longer than [`Self::input`].
+    pub fn body_after(self, prefix: usize) -> usize {
+        let Self { body, input } = self;
+        let room = input.saturating_sub(prefix);
+        body.min(room.max(body / MIN_BODY_DIVISOR))
     }
 }
 
@@ -47,32 +87,43 @@ pub struct Chunk {
 
 /// Token-budgeted markdown chunker.
 ///
-/// Owns a `text_splitter::MarkdownSplitter` configured with a tokenizer-backed
-/// sizer so chunks respect the embedding model's context window.  A parallel
-/// pulldown-cmark pass enriches each chunk with its active heading path and
-/// line range for citation in the ground orchestrator.
+/// Sizes chunks with a tokenizer-backed sizer so they respect the embedding
+/// model's context window.  A parallel pulldown-cmark pass enriches each chunk
+/// with its active heading path and line range for citation in the ground
+/// orchestrator.
 pub struct MarkdownChunker<S: ChunkSizer> {
-    splitter: MarkdownSplitter<S>,
+    sizer: S,
+    limits: ChunkLimits,
 }
 
 impl<S: ChunkSizer> MarkdownChunker<S> {
     pub fn new(sizer: S, budget_tokens: usize) -> Self {
-        let config: ChunkConfig<S> = ChunkConfig::new(budget_tokens).with_sizer(sizer);
-        Self {
-            splitter: MarkdownSplitter::new(config),
-        }
+        Self::with_limits(sizer, ChunkLimits::body_only(budget_tokens))
+    }
+
+    /// Chunks with room for the prefix that the caller adds to each chunk.
+    pub fn with_limits(sizer: S, limits: ChunkLimits) -> Self {
+        Self { sizer, limits }
     }
 
     /// Split `text` into budget-bounded chunks, each annotated with its
     /// heading path and line range.
     pub fn chunk(&self, text: &str) -> Vec<Chunk> {
+        self.split(text, &|_| String::new())
+    }
+
+    fn split(&self, text: &str, prefix: ChunkPrefix<'_>) -> Vec<Chunk> {
         if text.is_empty() {
             return Vec::new();
         }
         let line_starts = build_line_starts(text);
         let breadcrumbs = build_breadcrumbs(text);
+        let budget = self
+            .limits
+            .body_after(longest_prefix(&self.sizer, &breadcrumbs, prefix));
+        let splitter = MarkdownSplitter::new(ChunkConfig::new(budget).with_sizer(&self.sizer));
         let mut out: Vec<Chunk> = Vec::new();
-        for (byte_off, slice) in self.splitter.chunk_indices(text) {
+        for (byte_off, slice) in splitter.chunk_indices(text) {
             if slice.is_empty() {
                 continue;
             }
@@ -112,27 +163,38 @@ pub fn chunk_markdown<S: ChunkSizer>(text: &str, sizer: S) -> Vec<Chunk> {
 /// parallel side-pass recognises RST section adornments to attach heading
 /// breadcrumbs, mirroring [`MarkdownChunker`]'s citation enrichment.
 pub struct RstChunker<S: ChunkSizer> {
-    splitter: TextSplitter<S>,
+    sizer: S,
+    limits: ChunkLimits,
 }
 
 impl<S: ChunkSizer> RstChunker<S> {
     pub fn new(sizer: S, budget_tokens: usize) -> Self {
-        let config: ChunkConfig<S> = ChunkConfig::new(budget_tokens).with_sizer(sizer);
-        Self {
-            splitter: TextSplitter::new(config),
-        }
+        Self::with_limits(sizer, ChunkLimits::body_only(budget_tokens))
+    }
+
+    /// Chunks with room for the prefix that the caller adds to each chunk.
+    pub fn with_limits(sizer: S, limits: ChunkLimits) -> Self {
+        Self { sizer, limits }
     }
 
     /// Split `text` into budget-bounded chunks, each annotated with its RST
     /// section breadcrumb and line range.
     pub fn chunk(&self, text: &str) -> Vec<Chunk> {
+        self.split(text, &|_| String::new())
+    }
+
+    fn split(&self, text: &str, prefix: ChunkPrefix<'_>) -> Vec<Chunk> {
         if text.is_empty() {
             return Vec::new();
         }
         let line_starts = build_line_starts(text);
         let breadcrumbs = build_rst_breadcrumbs(text);
+        let budget = self
+            .limits
+            .body_after(longest_prefix(&self.sizer, &breadcrumbs, prefix));
+        let splitter = TextSplitter::new(ChunkConfig::new(budget).with_sizer(&self.sizer));
         let mut out: Vec<Chunk> = Vec::new();
-        for (byte_off, slice) in self.splitter.chunk_indices(text) {
+        for (byte_off, slice) in splitter.chunk_indices(text) {
             if slice.is_empty() {
                 continue;
             }
@@ -157,9 +219,26 @@ impl<S: ChunkSizer> RstChunker<S> {
 }
 
 impl<S: ChunkSizer + Send + Sync> CorpusChunker for RstChunker<S> {
-    fn chunk_text(&self, text: &str) -> Vec<Chunk> {
-        self.chunk(text)
+    fn chunk_text(&self, text: &str, prefix: ChunkPrefix<'_>) -> Vec<Chunk> {
+        self.split(text, prefix)
     }
+}
+
+/// Size of the longest prefix that a chunk of this document can get.
+fn longest_prefix<S: ChunkSizer>(
+    sizer: &S,
+    breadcrumbs: &[Breadcrumb],
+    prefix: ChunkPrefix<'_>,
+) -> usize {
+    let mut longest = 0;
+    for Breadcrumb {
+        byte_offset: _,
+        path,
+    } in breadcrumbs
+    {
+        longest = longest.max(sizer.size(&prefix(path)));
+    }
+    longest
 }
 
 // ── RST section breadcrumbs ─────────────────────────────────────
@@ -351,6 +430,23 @@ mod tests {
     fn tiny_chunker() -> MarkdownChunker<Characters> {
         // small budget to force splitting
         MarkdownChunker::new(Characters, 40)
+    }
+
+    #[test]
+    fn body_after_shrinks_only_when_the_prefix_leaves_too_little_room() {
+        let limits = ChunkLimits {
+            body: 400,
+            input: 500,
+        };
+        assert_eq!(limits.body_after(0), 400);
+        assert_eq!(limits.body_after(99), 400);
+        assert_eq!(limits.body_after(100), 400);
+        assert_eq!(limits.body_after(101), 399);
+        assert_eq!(limits.body_after(399), 101);
+        assert_eq!(limits.body_after(400), 100);
+        assert_eq!(limits.body_after(401), 100);
+        assert_eq!(limits.body_after(9_000), 100);
+        assert_eq!(ChunkLimits::body_only(400).body_after(9_000), 400);
     }
 
     #[test]

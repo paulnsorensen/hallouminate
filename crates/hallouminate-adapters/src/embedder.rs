@@ -4,7 +4,7 @@ use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions
 
 use hallouminate_domain::common::{HallouminateError, Result};
 use hallouminate_domain::embeddings::{
-    ARCTIC_S_MODEL, BGE_SMALL_MODEL, E5_SMALL_MODEL, canonical_model_name,
+    ARCTIC_S_MODEL, BGE_SMALL_MODEL, E5_SMALL_MODEL, EMBED_WINDOW_TOKENS, canonical_model_name,
 };
 
 /// Output dimensionality shared by every supported model. All three embed to
@@ -15,14 +15,6 @@ pub const EMBEDDING_DIM: usize = 384;
 /// The primary arena-growth mitigation is the disabled ORT CPU arena (see
 /// [`cpu_no_arena`] and `.hallouminate/wiki/ort-arena-retention.md`).
 const EMBED_BATCH_SIZE: usize = 32;
-
-/// Tokenizer max sequence length for embed sessions. ORT allocates
-/// attention-score scratch proportional to `seq_len²`, so an unbounded
-/// max_length inflates the arena high-water mark. 384 is
-/// `CHUNK_BUDGET_TOKENS` (`crates/hallouminate-daemon/src/state.rs`); 32 is
-/// headroom for `[CLS]`/`[SEP]` and the e5 `query: `/`passage: ` prefix.
-/// See `.hallouminate/wiki/ort-arena-retention.md`.
-pub const EMBED_MAX_LENGTH: usize = 416;
 
 /// Build the CPU execution provider with the memory arena disabled. ORT's
 /// BFCArena grows in ~128MB extents to the inference high-water mark and
@@ -111,7 +103,7 @@ impl Embedder {
             .with_cache_dir(PathBuf::from(cache_dir))
             .with_show_download_progress(false)
             .with_execution_providers(cpu_no_arena())
-            .with_max_length(EMBED_MAX_LENGTH)
+            .with_max_length(EMBED_WINDOW_TOKENS)
             .with_session_config(DISABLE_KLEIDIAI.0, DISABLE_KLEIDIAI.1)
             .with_auto_device(CPU_DEVICE_POLICY);
         let inner = TextEmbedding::try_new(opts).map_err(|e| {

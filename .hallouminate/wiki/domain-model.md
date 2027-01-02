@@ -54,6 +54,14 @@ Source bindings are `PreparedChunk` (`crates/hallouminate-domain/src/indexer/chu
 
 LLM-generated context is excluded; #284 may layer it on later while deterministic context remains the credential-free floor.[^f001]
 
+### Size limit
+
+The whole `search_text` must fit the 512-token window of the embedding model, because the tokenizer cuts a longer input and reports nothing. Two limits hold this: at most 384 tokens of body, and at most 504 tokens of breadcrumb, summary, tags and body together. The chunker measures the longest prefix of a page first. When that prefix leaves less than 384 tokens, the page gets a smaller body limit, but never a limit below 96 tokens.[^chunk-limits] The limit applies to the whole page, so one very long heading makes every chunk of that page smaller.
+
+Do not size the window from the body limit alone. From #505 until this rule, the window was 416 tokens, which is the body limit plus 32. In one live store of 41,420 chunks, 25% were longer than that, and the end of each one was missing from its vector. Full-text search was not affected.
+
+Spreadsheet rows are never split, so a very long row can still be cut. A breadcrumb and summary of more than 408 tokens can also exceed the window.
+
 ## Parsed chunk structure
 
 `ChunkStructure` carries parsed Markdown document structure through `PreparedChunk` and `SearchHit`. Lance stores it as optional JSON in a nullable UTF-8 `structure` column.[^structure]
@@ -177,5 +185,7 @@ _Source: issue #288 entity bindings, PR #290 (landed), the approved search-relia
 [^structure]: [PR #575](https://github.com/paulnsorensen/hallouminate/pull/575); `crates/hallouminate-domain/src/indexer/chunk.rs:7-92`; `crates/hallouminate-domain/src/indexer/format.rs:46-181`; `crates/hallouminate-adapters/src/lance.rs:151-158,943-996`.
 
 [^page-fields]: `crates/hallouminate-domain/src/corpus/summary.rs` (`extract_page_summary`); `crates/hallouminate-domain/src/indexer/format.rs` (`describe_page`); `crates/hallouminate-domain/src/indexer/chunk.rs` (`ChunkStructure`).
+
+[^chunk-limits]: `crates/hallouminate-domain/src/corpus/chunker.rs` (`ChunkLimits::body_after`); `crates/hallouminate-domain/src/indexer/format.rs` (`EMBED_CHUNK_LIMITS`, `HandlerRegistry::for_embedding`); store measured on 2027-01-02.
 
 _Source: landed PR #575 · Updated: 2026-10-04 · Supersedes: schema 4 as the current store format; existing rebuild and source-of-truth rules remain unchanged._
