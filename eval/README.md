@@ -2,6 +2,8 @@
 
 This model-backed integration target measures the production Ground path without
 changing the runtime crossencoder default.
+For an independent lexical comparison outside this gate, see the
+[whole-file BM25 experiment](whole-file.md).
 
 ## Corpus and queries
 
