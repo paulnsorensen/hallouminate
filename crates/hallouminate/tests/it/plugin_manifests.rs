@@ -641,12 +641,20 @@ fn roadmap_templates_match_the_milknado_import_contract() {
 
 #[test]
 fn wiki_entry_template_follows_the_authoring_conventions() {
-    // The conventions SERVER_INSTRUCTIONS pins (src/adapters/mcp/tools.rs):
-    // optional frontmatter with the recognized lifecycle keys, H1 as the
-    // first body line, footnote citations.
+    // The conventions SERVER_INSTRUCTIONS pins (src/mcp/tools.rs): the search
+    // keys, optional recognized lifecycle keys, H1 as the first body line,
+    // footnote citations.
     let text = read_pack_file("plugins/hallouminate/templates/wiki-entry.md");
     assert!(text.starts_with("---\n"), "must demo the frontmatter block");
-    for key in ["status:", "last_verified:", "sources:"] {
+    for key in [
+        "type:",
+        "title:",
+        "description:",
+        "tags:",
+        "status:",
+        "last_verified:",
+        "sources:",
+    ] {
         assert!(
             frontmatter_has_key(&text, key),
             "frontmatter must demo {key}"

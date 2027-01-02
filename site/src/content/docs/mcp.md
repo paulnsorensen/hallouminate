@@ -315,8 +315,13 @@ Markdown is stored verbatim — hallouminate imposes no schema. The convention
 the indexer counts on:
 
 - **One topic per file.** The chunker splits on H1/H2/H3 headings.
-- **First non-blank line is `# Title`.** The H1 is the breadcrumb root for
-  every chunk and the gloss in the parent `index.md` link list.
+- **Search frontmatter on each new topic page.** Write `title` (same text as
+  the H1), `description`, and `tags`, which
+  [search reads](#page-title-description-and-tags), and `type`, which
+  hallouminate ignores. Do not add them to `index.md` or `log.md`.
+- **First non-blank line after the frontmatter is `# Title`.** The H1 is the
+  breadcrumb root for every chunk and the gloss in the parent `index.md` link
+  list.
 - **File stem matches the slug** — lowercase, kebab-case, `.md`.
 - **Idempotent writes** — `add_markdown` rejects existing files unless
   `overwrite: true`; `read_markdown` first so you don't clobber blind.
