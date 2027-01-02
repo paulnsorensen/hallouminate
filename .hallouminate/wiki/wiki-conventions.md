@@ -70,6 +70,9 @@ tags: ["mutex", "stale lock", "concurrency"]
   and `add_markdown` does not warn.[^frontmatter]
 - `index.md` and `log.md` do not get the keys. They are navigation and a
   journal, and must not outrank topic pages.
+- A roadmap goal is an ordinary page with `type: Goal` and no extra keys. Its
+  path gives the slugs, and its prerequisites are links. We dropped the
+  milknado import keys because one format must serve all readers.[^goal-format]
 
 An edit of an old page does not add these keys. If the page has them, keep
 them correct.
@@ -315,12 +318,13 @@ auto-index only touches the marker block.
 [^chunk-context]: https://github.com/paulnsorensen/hallouminate/issues/288#issuecomment-5067055988
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
 [^authoring]: `plugins/hallouminate/skills/references/authoring.md` § Frontmatter
-[^guides]: plugins/hallouminate/README.md:121-123; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
+[^guides]: plugins/hallouminate/README.md:119-121; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
 [^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-51; site/src/content/docs/mcp.md:86-94
 [^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:53-102
 [^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
 [^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
-[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:48-58
-[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:99-105; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
+[^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:40-50
+[^goal-format]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:26-33
+[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:100-106; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
 
 _Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: "a wiki page does not need `title`" · 2027-01-01_

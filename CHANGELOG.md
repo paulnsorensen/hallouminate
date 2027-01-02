@@ -22,6 +22,7 @@ for each release window.
 - Search: `ground` scans corpus folders with several threads, so searches in a large repository take less time
 - Skills: each new wiki topic page that a skill writes opens with `type`, `title`, `description` and `tags` frontmatter, so search finds the page by its description and by words that its text does not use; an edit of an existing page does not add missing keys
 - Skills: `wiki-ingest` no longer changes the Intent or Acceptance of a roadmap goal without the owner's approval of the exact new text; it reports the proposed change and asks
+- Skills: `wiki-roadmap` writes each goal as an ordinary wiki page with `type: Goal`, and a roadmap `index.md` has no frontmatter; prerequisites are links in the page. The `kind`, `slug`, `roadmap`, `created` and `prereqs` keys are gone
 
 ### Fixed
 
@@ -32,7 +33,10 @@ for each release window.
 - Search: a query that is an identifier (such as `queue-depth`), a page title or a glossary term now finds the page that holds it exactly, even when the full-text and vector searches miss it
 - Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
 - Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
-- Skills: a roadmap written with `wiki-roadmap` now imports into milknado; its `index.md` template lacked `kind: roadmap` and `slug`, so add both to an `index.md` from the old template
+
+### Upgrade notes
+
+- Skills: milknado cannot import a roadmap that the new `wiki-roadmap` writes, or an old roadmap after you add a new goal to it. Existing roadmaps do not change
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

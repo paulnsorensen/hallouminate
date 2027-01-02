@@ -571,7 +571,7 @@ fn read_pack_file(relative: &str) -> String {
 }
 
 /// First non-blank line after the closing `---` fence — the H1-first rule's
-/// subject for both hallouminate's chunker and milknado's `extract_title`.
+/// subject for hallouminate's chunker.
 fn first_body_line(text: &str) -> &str {
     let body = text
         .splitn(3, "---\n")
@@ -592,70 +592,56 @@ fn frontmatter_has_key(text: &str, key: &str) -> bool {
     frontmatter_block(text).lines().any(|l| l.starts_with(key))
 }
 
-/// Identity keys that milknado's `RoadmapDocument` requires in `index.md`.
-const ROADMAP_INDEX_IDENTITY: &[&str] = &["kind: roadmap", "slug: <roadmap-slug>"];
-/// Identity keys that milknado's `GoalDocument` requires in each goal file.
-const ROADMAP_GOAL_IDENTITY: &[&str] =
-    &["kind: goal", "slug: <goal-slug>", "roadmap: <roadmap-slug>"];
+/// The body of the first `markdown` code block after `heading`.
+fn fenced_skeleton<'a>(skill: &'a str, heading: &str) -> &'a str {
+    let (_, section) = skill
+        .split_once(heading)
+        .unwrap_or_else(|| panic!("skill must carry {heading:?}"));
+    let (_, block) = section
+        .split_once("```markdown\n")
+        .unwrap_or_else(|| panic!("{heading:?} must open a markdown block"));
+    let (block, _) = block
+        .split_once("```")
+        .unwrap_or_else(|| panic!("{heading:?} must close its markdown block"));
+    block
+}
+
+/// Open Knowledge Format allows no frontmatter in an `index.md` below the root.
+fn assert_roadmap_index_format(name: &str, text: &str) {
+    assert!(text.starts_with("# "), "{name}: must open with the H1");
+}
+
+/// A goal carries the four search keys and no other, and its path names it.
+fn assert_roadmap_goal_format(name: &str, text: &str) {
+    let frontmatter: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(frontmatter_block(text))
+        .unwrap_or_else(|e| panic!("{name}: parse frontmatter: {e}"));
+    let mut keys = Vec::new();
+    for key in frontmatter.keys() {
+        keys.push(key.as_str().expect("string key"));
+    }
+    assert_eq!(keys, ["type", "title", "description", "tags"], "{name}");
+    assert_eq!(
+        frontmatter
+            .get("type")
+            .and_then(serde_yaml_ng::Value::as_str),
+        Some("Goal"),
+        "{name}"
+    );
+    assert!(
+        first_body_line(text).starts_with("# "),
+        "{name}: first body line must be the H1 title"
+    );
+    for required in ["\n## Intent\n", "\n## Acceptance\n", "\n## Depends on\n"] {
+        assert!(text.contains(required), "{name}: must carry {required:?}");
+    }
+}
 
 #[test]
-fn roadmap_templates_match_the_milknado_import_contract() {
-    // Pins the shape milknado's `roadmap import` consumes (milknado
-    // src/milknado/domains/wiki/: importer.py + _serialize.py): a leading
-    // frontmatter block (stamping `created` via set_frontmatter_field errors
-    // without one), a `created:` key that keys the deterministic wiki_ref,
-    // and an H1-first title. model.py also requires `kind` and `slug` on
-    // every file, and `roadmap` on a goal. Harvest markers stay out —
-    // `milknado roadmap export` appends and owns them.
-    for (relative, identity) in [
-        (
-            "plugins/hallouminate/templates/roadmap/index.md",
-            ROADMAP_INDEX_IDENTITY,
-        ),
-        (
-            "plugins/hallouminate/templates/roadmap/goal.md",
-            ROADMAP_GOAL_IDENTITY,
-        ),
-    ] {
-        let text = read_pack_file(relative);
-        for key in identity {
-            assert!(
-                frontmatter_has_key(&text, key),
-                "{relative}: frontmatter must carry {key:?}"
-            );
-        }
-        assert!(
-            text.starts_with("---\n"),
-            "{relative}: must open with a frontmatter block"
-        );
-        assert!(
-            frontmatter_has_key(&text, "created:"),
-            "{relative}: frontmatter must carry created:"
-        );
-        assert!(
-            first_body_line(&text).starts_with("# "),
-            "{relative}: first body line must be the H1 title"
-        );
-        assert!(
-            !text.contains("milknado:harvest"),
-            "{relative}: harvest markers are milknado-owned"
-        );
-    }
-    let goal = read_pack_file("plugins/hallouminate/templates/roadmap/goal.md");
-    assert!(
-        frontmatter_has_key(&goal, "prereqs:"),
-        "goal template frontmatter must carry prereqs:"
-    );
-    for required in ["\n## Intent", "\n## Acceptance"] {
-        assert!(
-            goal.contains(required),
-            "goal template must carry {required:?}"
-        );
-    }
-    assert!(
-        !goal.contains("## Outcome"),
-        "goal template must not pre-add the milknado-owned Outcome section"
-    );
+fn roadmap_templates_follow_the_open_knowledge_format() {
+    let index = "plugins/hallouminate/templates/roadmap/index.md";
+    assert_roadmap_index_format(index, &read_pack_file(index));
+    let goal = "plugins/hallouminate/templates/roadmap/goal.md";
+    assert_roadmap_goal_format(goal, &read_pack_file(goal));
 }
 
 #[test]
@@ -688,33 +674,15 @@ fn wiki_roadmap_skill_points_at_the_shipped_templates() {
         skill.contains("templates/roadmap/"),
         "skill must reference the roadmap templates"
     );
-    assert!(
-        skill.contains("milknado roadmap import"),
-        "skill must name the import command the format serves"
+    // The skill inlines the skeletons for harnesses that copy only SKILL.md.
+    assert_roadmap_index_format(
+        "index.md skeleton",
+        fenced_skeleton(&skill, "### index.md skeleton"),
     );
-    // The skill inlines index/goal skeletons for harnesses that copy only
-    // SKILL.md; pin the same contract tokens the template files carry so
-    // skeleton drift fails this gate too.
-    for token in ["created:", "prereqs:", "## Intent", "## Acceptance"] {
-        assert!(
-            skill.contains(token),
-            "skill's inline skeletons must carry {token:?}"
-        );
-    }
-    for (heading, identity) in [
-        ("### index.md skeleton", ROADMAP_INDEX_IDENTITY),
-        ("### goal skeleton", ROADMAP_GOAL_IDENTITY),
-    ] {
-        let (_, section) = skill
-            .split_once(heading)
-            .unwrap_or_else(|| panic!("skill must carry {heading:?}"));
-        for key in identity {
-            assert!(
-                frontmatter_has_key(section, key),
-                "{heading}: frontmatter must carry {key:?}"
-            );
-        }
-    }
+    assert_roadmap_goal_format(
+        "goal skeleton",
+        fenced_skeleton(&skill, "### goal skeleton"),
+    );
 }
 
 #[test]
@@ -755,12 +723,9 @@ fn wiki_ingest_asks_before_it_changes_a_roadmap_goal() {
 fn template_frontmatter_parses_with_the_crates_own_parser() {
     // The placeholders (`<YYYY-MM-DD>`, inline `#` comments) must still form a
     // valid YAML mapping: split_frontmatter is fail-soft, and a malformed
-    // block stays in the body — polluting chunks at index time and defeating
-    // milknado's `created` stamping (set_frontmatter_field needs a parseable
-    // leading block).
+    // block stays in the body and pollutes chunks at index time.
     for relative in [
         "plugins/hallouminate/templates/wiki-entry.md",
-        "plugins/hallouminate/templates/roadmap/index.md",
         "plugins/hallouminate/templates/roadmap/goal.md",
     ] {
         let text = read_pack_file(relative);
