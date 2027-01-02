@@ -15,6 +15,7 @@
 //! denormalizes onto every chunk row, where the downstream lint pass (E2) can
 //! consume them.
 
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Lifecycle state of a wiki page, with the values of the Open Knowledge Format
@@ -167,8 +168,8 @@ where
 }
 
 /// Reads the latest `at` of the OKF `verified` events: one `{ by, at }` mapping
-/// or a list of them. An event without both keys does not count. The order is
-/// the text order, which is the time order for dates and UTC times.
+/// or a list of them. An event without `by` or without a valid `at` does not
+/// count.
 fn deserialize_verified<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -178,7 +179,7 @@ where
         Some(events) => events.as_slice(),
         None => std::slice::from_ref(&value),
     };
-    let mut latest = None;
+    let mut latest: Option<(DateTime<Utc>, String)> = None;
     for event in events {
         let text = |key: &str| {
             event
@@ -186,11 +187,27 @@ where
                 .and_then(serde_yaml_ng::Value::as_str)
                 .and_then(clean_text)
         };
-        if text("by").is_some() {
-            latest = latest.max(text("at"));
+        let (Some(_by), Some(at)) = (text("by"), text("at")) else {
+            continue;
+        };
+        let Some(instant) = parse_okf_time(&at) else {
+            continue;
+        };
+        if latest.as_ref().is_none_or(|(newest, _)| instant > *newest) {
+            latest = Some((instant, at));
         }
     }
-    Ok(latest)
+    Ok(latest.map(|(_, at)| at))
+}
+
+/// Parses the two time forms that OKF allows: an RFC 3339 date-time, or a date,
+/// which means the start of that day in UTC.
+fn parse_okf_time(text: &str) -> Option<DateTime<Utc>> {
+    if let Ok(instant) = DateTime::parse_from_rfc3339(text) {
+        return Some(instant.to_utc());
+    }
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    Some(date.and_time(NaiveTime::MIN).and_utc())
 }
 
 /// Custom deserializer for `status`: reads an optional raw string and maps it
@@ -763,6 +780,29 @@ mod tests {
             let fm = fm.expect("block parses");
             assert_eq!(fm.last_verified.as_deref(), expected, "{yaml}");
             assert!(lint_frontmatter(&body).is_empty(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn verified_events_sort_by_time_and_need_a_valid_one() {
+        for (events, expected) in [
+            (
+                ["2026-06-25T12:00:00Z", "2026-06-25T12:00:00.500Z"],
+                Some("2026-06-25T12:00:00.500Z"),
+            ),
+            (
+                ["2026-06-25T09:00:00+02:00", "2026-06-25T08:00:00Z"],
+                Some("2026-06-25T08:00:00Z"),
+            ),
+            (["yesterday", "2026-06-25"], Some("2026-06-25")),
+            (["yesterday", "2026-13-01"], None),
+        ] {
+            let [first, second] = events;
+            let (fm, _, _) = split_frontmatter(&format!(
+                "---\nverified: [{{ by: 'human:ada', at: '{first}' }}, {{ by: 'human:ada', at: '{second}' }}]\n---\nbody\n"
+            ));
+            let fm = fm.expect("block parses");
+            assert_eq!(fm.last_verified.as_deref(), expected, "{events:?}");
         }
     }
 
