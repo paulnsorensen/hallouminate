@@ -72,8 +72,16 @@ Always put `title`, `description` and each tag in double quotes, and escape
 `"` and `\` inside them. YAML reads an unquoted tag such as `[SAML]` as a
 list, and search drops it without a warning. Write each key once.
 
-Optional lifecycle keys (`status`, `owner`, `last_verified`, `confidence`,
-`sources`) go in the same block and keep their hallouminate values.
+Optional lifecycle keys go in the same block:
+
+- `status`: `draft`, `stable` or `deprecated`. An absent key means `stable`.
+  Old pages can hold `reviewed` or `trusted`: search reads both as `stable`.
+- `verified`: a list of checks of the page against its sources, each with
+  `by` and `at`, such as `{ by: "human:ada", at: "2027-01-02" }`. `at` is a
+  date or an RFC 3339 time; search ignores a check with any other value. Use
+  `human:<id>` only if that person did the check, and `process:<name>` for
+  an agent. Never invent a check. Old pages can hold `last_verified` instead.
+- `owner`, `confidence` and `sources` keep their hallouminate values.
 
 `wiki-conventions.md` and source pages get the four keys. An imported copy
 gets them in its own block if it has one, never in a second block. Do not

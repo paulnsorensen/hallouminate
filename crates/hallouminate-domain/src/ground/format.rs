@@ -164,8 +164,7 @@ fn write_page_labels(
     if let Some(status) = status {
         let status = match status {
             LifecycleStatus::Draft => "draft",
-            LifecycleStatus::Reviewed => "reviewed",
-            LifecycleStatus::Trusted => "trusted",
+            LifecycleStatus::Stable => "stable",
             LifecycleStatus::Deprecated => "deprecated",
         };
         writeln!(buf, "  status: {status}").expect("page status");

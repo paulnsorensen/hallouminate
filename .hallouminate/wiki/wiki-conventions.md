@@ -86,9 +86,10 @@ most pages have none.
 
 ```text
 ---
-status: reviewed        # draft | reviewed | trusted | deprecated
+status: stable          # draft | stable | deprecated
 owner: cheese-team
-last_verified: 2026-01-02
+verified:
+  - { by: "human:ada", at: "2026-01-02" }
 confidence: high
 sources:
   - https://example.com/source
@@ -96,15 +97,21 @@ sources:
 # Topic Name
 ```
 
-The four lifecycle states are `draft`, `reviewed`, `trusted`, and
-`deprecated`, parsed case-insensitively. Indexing removes a parsed
+The lifecycle states are `draft`, `stable` and `deprecated`, parsed
+case-insensitively. They are the Open Knowledge Format values, because a
+reader of that format treats any other value as not current. The older
+`reviewed` and `trusted` read as `stable`. A review goes in `verified`, with
+who did it and when; never invent one. `ground` shows the latest valid entry
+as `last_verified`, or else the older `last_verified` key. An entry without a
+nonblank `by`, or whose `at` is not a date or an RFC 3339 time, does not
+count, even when it is newer. Indexing removes a parsed
 frontmatter block from chunk text and keeps citations on their original
 lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
 valid `status`.[^frontmatter]
 
 `ground` shows indexed page labels, while `wiki-audit` reads the current
-page. Neither `status` nor `last_verified` proves who checked a claim or
+page. Neither `status` nor `verified` proves who checked a claim or
 whether the evidence supports it. See [MCP surface](./mcp-surface.md)
 for when search omits labels.[^evidence]
 
@@ -319,12 +326,12 @@ auto-index only touches the marker block.
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
 [^authoring]: `plugins/hallouminate/skills/references/authoring.md` § Frontmatter
 [^guides]: plugins/hallouminate/README.md:119-121; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
-[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-51; site/src/content/docs/mcp.md:86-94
-[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:53-102
+[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-52; site/src/content/docs/mcp.md:86-98
+[^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:54-103
 [^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
 [^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
 [^goals]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:40-50
 [^goal-format]: plugins/hallouminate/skills/wiki-roadmap/SKILL.md:26-33
-[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:100-106; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
+[^goal-ingest]: plugins/hallouminate/skills/references/authoring.md:108-114; plugins/hallouminate/skills/wiki-ingest/SKILL.md:272-278
 
 _Source: issue #288 contextual-retrieval research and PR #954 and the Hallouminate skill pack · Updated: 2027-01-01 · Supersedes: "a wiki page does not need `title`" · 2027-01-01_

@@ -23,9 +23,10 @@ identified claim. Never rewrite the original prose or record that someone read i
 2. Identify each subject by corpus-relative page, section and exact statement. A
    line number helps find it but is not its identity. Name the pages and claims
    checked, the sample limits and what you left unchecked. From each current
-   page's frontmatter, report usable `status` and `last_verified` independently,
-   once per page, as metadata only. Omit missing or malformed values; do not infer
-   a date, identity or endorsement from either field.
+   page's frontmatter, report usable `status` and `verified` (or the older
+   `last_verified`) independently, once per page, as metadata only. Omit missing
+   or malformed values; do not infer a date, identity or endorsement from either
+   field.
 3. Open the original source, subject to the containment rules below. Apply
    [Check a claim against a passage](../references/evidence.md) relative to
    this SKILL.md. Only direct support from the original earns **Agent-verified**

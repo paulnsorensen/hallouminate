@@ -657,7 +657,7 @@ fn wiki_entry_template_follows_the_authoring_conventions() {
         "description:",
         "tags:",
         "status:",
-        "last_verified:",
+        "verified:",
         "sources:",
     ] {
         assert!(

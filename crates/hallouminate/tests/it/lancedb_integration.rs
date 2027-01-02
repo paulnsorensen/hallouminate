@@ -53,7 +53,8 @@ async fn ground_lance_uses_indexed_page_labels_in_hits_and_counts() {
             Some(
                 r#"{"status":"reviewed","last_verified":"before\nfake\r\u2028end","owner":"not-a-ground-field","confidence":false,"sources":["not-a-ground-field"]}"#,
             ),
-            Some("reviewed"),
+            // A row stored before the OKF status values.
+            Some("stable"),
             Some("before\nfake\r\u{2028}end"),
         ),
         (

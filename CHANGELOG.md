@@ -23,6 +23,7 @@ for each release window.
 - Skills: each new wiki topic page that a skill writes opens with `type`, `title`, `description` and `tags` frontmatter, so search finds the page by its description and by words that its text does not use; an edit of an existing page does not add missing keys
 - Skills: `wiki-ingest` no longer changes the Intent or Acceptance of a roadmap goal without the owner's approval of the exact new text; it reports the proposed change and asks
 - Skills: `wiki-roadmap` writes each goal as an ordinary wiki page with `type: Goal`, and a roadmap `index.md` has no frontmatter; prerequisites are links in the page. The `kind`, `slug`, `roadmap`, `created` and `prereqs` keys are gone
+- Wiki: page `status` uses the Open Knowledge Format values `draft`, `stable` and `deprecated`, and `ground` shows the latest date in the format's `verified` key as `last_verified`
 
 ### Fixed
 
@@ -37,6 +38,9 @@ for each release window.
 ### Upgrade notes
 
 - Skills: milknado cannot import a roadmap that the new `wiki-roadmap` writes, or an old roadmap after you add a new goal to it. Existing roadmaps do not change
+- Ground: a page with `status: reviewed` or `status: trusted` now shows `stable`, so a script that compares the label must change. The pages need no edit, but other Open Knowledge Format readers treat the old values as not current
+- Ground: a page that already had `status: stable` or a `verified` key when it was indexed gets its new label when the page changes. To update all pages now, run `hallouminate daemon stop`, delete the ground directory, then run `hallouminate index` in each repository; all repositories share that directory
+- Ground: restart each open agent session or MCP server after the upgrade. An older one cannot read the `stable` label, so its `ground` calls fail with `daemon returned unexpected payload` when a result has it
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

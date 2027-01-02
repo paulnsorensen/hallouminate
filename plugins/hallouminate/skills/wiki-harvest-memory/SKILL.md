@@ -113,7 +113,7 @@ Apply [Check a claim against a passage](../references/evidence.md)
 code, configuration, tests or checked-in docs where practical. They outweigh
 memory. Keep private evidence in the working set only. Mark a decision or
 gotcha you cannot reconstruct `unverifiable`. Import it only with explicit
-approval, calibrated confidence and a current `last_verified` date.
+approval and calibrated confidence, and without a `verified` entry.
 
 When harvesting both stores, merge semantically equivalent facts into one candidate
 and retain both source references for the review report. Do not treat repetition as

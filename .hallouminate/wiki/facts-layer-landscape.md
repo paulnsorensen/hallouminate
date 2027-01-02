@@ -50,7 +50,7 @@ A Neo4j blog lists error persistence, fidelity loss, staleness, and drift as ris
 ## Facts layer constructs hallouminate already has
 
 Hallouminate already covers part of the facts-layer landscape without a graph.
-Page-level lifecycle frontmatter (`draft | reviewed | trusted | deprecated`) is described in [[wiki-conventions]].
+Page-level lifecycle frontmatter (`draft | stable | deprecated`) is described in [[wiki-conventions]].
 Claim-level marks (`confirmed | qualified | superseded | contradicted`) are described in [[claim-provenance-marks]].
 The markdown files are the source of truth and LanceDB is derived, as [[design-rationale]] records.
 The research found no existing standard that matches these claim marks exactly.

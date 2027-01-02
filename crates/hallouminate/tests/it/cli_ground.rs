@@ -236,7 +236,7 @@ async fn cli_ground_page_labels_in_json_and_outline_but_not_paths() {
                 let docs = result["docs"].as_object().expect("docs");
                 assert_eq!(docs.len(), 1);
                 let doc = docs.values().next().expect("one page");
-                assert_eq!(doc["status"], "reviewed");
+                assert_eq!(doc["status"], "stable");
                 assert_eq!(doc["last_verified"], "not a timestamp");
                 assert_eq!(doc["stale"], false);
                 let chunks = doc["chunks"].as_array().expect("chunks");
@@ -249,7 +249,7 @@ async fn cli_ground_page_labels_in_json_and_outline_but_not_paths() {
             ("counts", "outline") => {
                 assert!(stdout.contains("page.md") && stdout.contains("2 matched chunks"));
                 assert_eq!(
-                    stdout.matches("\n  status: reviewed\n").count(),
+                    stdout.matches("\n  status: stable\n").count(),
                     1,
                     "{stdout}",
                 );

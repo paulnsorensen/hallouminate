@@ -25,11 +25,11 @@ pointer (page path, footnote label, or URL); `note=` an optional quoted rational
 
 ## Two provenance vocabularies, two columns
 
-Page-level lifecycle (`draft/reviewed/trusted/deprecated`, from frontmatter) and
+Page-level lifecycle (`draft/stable/deprecated`, from frontmatter) and
 claim-level marks (`confirmed/qualified/superseded/contradicted`) are lexically
 disjoint and stored in **separate** nullable Lance columns — `frontmatter` vs
 `claim_marks`. No collision in storage or namespace. Any rollup ("many
-`contradicted` claims should demote a `trusted` page") is deliberately *not*
+`contradicted` claims should demote a `stable` page") is deliberately *not*
 built: claim marks are descriptive metadata, not a page-status driver.
 
 ## Per-chunk (positional), not per-file

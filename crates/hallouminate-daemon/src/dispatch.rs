@@ -2953,7 +2953,7 @@ mod tests {
                 DocFile {
                     summary: None,
                     keywords: Vec::new(),
-                    status: Some(LifecycleStatus::Reviewed),
+                    status: Some(LifecycleStatus::Stable),
                     last_verified: date.map(str::to_owned),
                     score: 1.0 / (files + 1 - rank) as f64,
                     z_score: None,
@@ -3005,7 +3005,7 @@ mod tests {
             assert_eq!(coverage.pages, Some(2));
             assert_eq!(
                 doc.status,
-                Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed)
+                Some(hallouminate_domain::corpus::LifecycleStatus::Stable)
             );
             assert!(doc.last_verified.is_none());
         }
@@ -3013,7 +3013,7 @@ mod tests {
             outline.matches("3 matched chunks on 2 pages").count(),
             2_000
         );
-        assert_eq!(outline.matches("status: reviewed").count(), 2_000);
+        assert_eq!(outline.matches("status: stable").count(), 2_000);
         assert!(!outline.contains("last_verified:"));
         assert!(outline.find("page-2000.md").unwrap() < outline.find("page-0001.md").unwrap());
     }
@@ -3026,14 +3026,14 @@ mod tests {
         };
         assert_eq!(
             result["response"]["docs"]["/wiki/page-0001.md"]["status"],
-            "reviewed"
+            "stable"
         );
         assert_eq!(
             result["response"]["docs"]["/wiki/page-0001.md"]["last_verified"],
             "2026-01-01"
         );
         let outline = result["outline"].as_str().expect("outline");
-        assert!(outline.contains("status: reviewed"));
+        assert!(outline.contains("status: stable"));
         assert!(outline.contains("last_verified: 2026-01-01"));
     }
 
@@ -3830,7 +3830,7 @@ mod tests {
             hallouminate_domain::ground::DocFile {
                 summary: None,
                 keywords: vec![],
-                status: Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed),
+                status: Some(hallouminate_domain::corpus::LifecycleStatus::Stable),
                 last_verified: Some("indexed label".into()),
                 score: 0.5,
                 z_score: None,
@@ -3860,7 +3860,7 @@ mod tests {
         );
         assert_eq!(
             response.docs[&abs_str].status,
-            Some(hallouminate_domain::corpus::LifecycleStatus::Reviewed),
+            Some(hallouminate_domain::corpus::LifecycleStatus::Stable),
         );
         assert_eq!(
             response.docs[&abs_str].last_verified.as_deref(),

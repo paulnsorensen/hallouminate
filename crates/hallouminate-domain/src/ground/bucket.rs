@@ -370,7 +370,7 @@ mod tests {
         ];
         let mut labeled = control.clone();
         labeled[1].last_verified = Some("prior release".into());
-        labeled[2].status = Some(LifecycleStatus::Reviewed);
+        labeled[2].status = Some(LifecycleStatus::Stable);
         for output in [
             GroundOutput::Hits,
             GroundOutput::Counts,
@@ -390,7 +390,7 @@ mod tests {
             let plain = serde_json::to_value(plain).expect("serialize unlabeled results");
             match output {
                 GroundOutput::Hits | GroundOutput::Counts => {
-                    assert_eq!(doc.status, Some(LifecycleStatus::Reviewed));
+                    assert_eq!(doc.status, Some(LifecycleStatus::Stable));
                     assert_eq!(doc.last_verified.as_deref(), Some("prior release"));
                     let fields = got["/a.md"].as_object_mut().expect("page");
                     assert!(fields.remove("status").is_some());
