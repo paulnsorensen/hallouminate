@@ -50,7 +50,8 @@ The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just ver
 - The daily schedule (05:23 UTC) and `workflow_dispatch` always run Windows. A Rust change with no platform code near it can still break Windows, for example with a `/`-only path in a new test. That break shows first in the daily run. To check a branch early, run `gh workflow run ci.yml --ref <branch>`.
 - A green `main` run can follow a red Windows run, because the next push can skip Windows. `just release` refuses such a commit; see [[release-ceremony]].
 - Why the filter is narrow: before 2026-12-28, every Rust file and every `ci.yml` change ran Windows. A replay of the new filter over the runs since 2026-12-07 skips 106 of 195 successful pull request runs (about 50 of 108 hours). Seven of the 10 failed pull request runs were intermittent tests on action bumps, and the filter skips those. It keeps the three failed runs on Rust or dependency changes.
-- The job limit is 90 minutes. A run with no build cache takes about 60 minutes, because `just verify` builds with one Cargo job. A job cancelled at the limit saves no cache, so each later run is cold too.
+- The job limit is 90 minutes. A job cancelled at the limit saves no cache, so each later run is cold too.
+- `just verify` uses two Cargo jobs on a GitHub Actions Windows runner and one everywhere else (`JOBS` in `scripts/verify.py`). On 2027-01-02, a run with no build cache took 33 minutes with two jobs and 77 with one. With two jobs, free memory stayed above 3.8 GiB of 16 GiB (PR #1045). Measure memory again before you raise the number: each linker of a large test binary can use more than 2.5 GiB.
 - `protoc` comes from `arduino/setup-protoc`. On 2026-11-29 the Chocolatey feed returned 504 and `choco install` exited 0 with nothing installed.
 - The job fetches the tokenizer once and runs the tests with `HF_HUB_OFFLINE=1`.
 - Windows clippy denies warnings for every target. An item that only `#[cfg(unix)]` code uses is dead code on Windows. Gate the item, its imports, and its only callers together.
@@ -77,4 +78,4 @@ The job `Windows MSVC verification` in `.github/workflows/ci.yml` runs `just ver
 - [[operations-log-implementation]] — the log writer whose torn-row repair needed the truncation fix.
 - [[per-process-log-files]] — the log rotation that needed the truncation fix.
 
-_Source: PRs #621, #622, #623, #624; CI runs 46312456826 (all Windows tests), 46301664624 (release archive), 46318227984 (Windows MSVC verification); issue #846; `.github/workflows/ci.yml` · Updated: 2026-12-28 · Supersedes: —_
+_Source: PRs #621, #622, #623, #624; CI runs 46312456826 (all Windows tests), 46301664624 (release archive), 46318227984 (Windows MSVC verification); issue #846; `.github/workflows/ci.yml`; PR #1045 · Updated: 2027-01-02 · Supersedes: —_
