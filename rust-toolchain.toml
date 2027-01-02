@@ -1,4 +1,4 @@
 # Pins the toolchain for local dev and CI.
 # See `rust-version` in Cargo.toml for the minimum Rust version for source builds.
 [toolchain]
-channel = "1.100"
+channel = "1.101"
