@@ -35,6 +35,7 @@ for each release window.
 - Search: a query that is an identifier (such as `queue-depth`), a page title or a glossary term now finds the page that holds it exactly, even when the full-text and vector searches miss it
 - Search: in a large repository, exact-text matches now count for the pages that sort last; before, the files that sort first used up the match limit and `ground` returned `ripgrep-unresolved`
 - Search: a page that two corpora select now takes one position in each ranking signal, so its copies no longer lower the scores of other pages; the results still list the page once for each corpus
+- Search: the vector search now uses the whole text of a chunk, also on pages with long headings, summaries or tags; before, the end of a long chunk could be missing from it, in one measured index for a quarter of the chunks and typically by about 30 tokens. Full-text search was not affected. A very long spreadsheet row can still lose its end
 
 ### Upgrade notes
 
@@ -42,6 +43,7 @@ for each release window.
 - Ground: a page with `status: reviewed` or `status: trusted` now shows `stable`, so a script that compares the label must change. The pages need no edit, but other Open Knowledge Format readers treat the old values as not current
 - Ground: a page that already had `status: stable` or a `verified` key when it was indexed gets its new label when the page changes. To update all pages now, run `hallouminate daemon stop`, delete the ground directory, then run `hallouminate index` in each repository; all repositories share that directory
 - Ground: restart each open agent session or MCP server after the upgrade. An older one cannot read the `stable` label, so its `ground` calls fail with `daemon returned unexpected payload` when a result has it
+- Search: a page that is already indexed keeps its shortened vectors until the page changes. To update all pages now, delete the ground directory and index again, as described above for page status
 
 ## [0.15.1](https://github.com/paulnsorensen/hallouminate/releases/tag/v0.15.1) - 2026-12-27
 

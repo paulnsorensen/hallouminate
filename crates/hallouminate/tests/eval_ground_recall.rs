@@ -30,7 +30,6 @@ const CORPUS_NAME: &str = "eval-wiki";
 const BASELINE_ID: &str = "fusion-without-rerank";
 const JINA_ID: &str = "fusion-with-jina-reranker-v1-turbo-en";
 const JINA_MODEL: &str = "jina-reranker-v1-turbo-en";
-const CHUNK_BUDGET_TOKENS: usize = 384;
 /// Floor on labelled queries the evaluation must report over.
 const MIN_LABELLED_QUERIES: usize = 40;
 const GROUND_RPC_GRACE_MS: u64 = 60_000;
@@ -366,7 +365,7 @@ where
 {
     let corpus = fixture_corpus();
     let fixture = fixture_root();
-    let registry = HandlerRegistry::new(sizer, CHUNK_BUDGET_TOKENS);
+    let registry = HandlerRegistry::for_embedding(sizer);
     let mut identities = Vec::new();
     for scanned in scan(&corpus)? {
         let path = scanned.file.as_path();

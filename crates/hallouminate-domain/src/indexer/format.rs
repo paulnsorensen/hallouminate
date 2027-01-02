@@ -27,16 +27,29 @@ use text_splitter::{ChunkConfig, ChunkSizer, TextSplitter};
 use super::chunk::{ChunkStructure, PreparedChunk, PreparedFile};
 use crate::common::{CorpusKey, FileRef, HallouminateError, Mtime, Result};
 use crate::corpus::{
-    Chunk, ClaimMark, CorpusChunker, Frontmatter, INDEX_END_MARKER, INDEX_START_MARKER,
-    build_line_starts, byte_to_line, extract_claim_marks, extract_keywords, extract_page_summary,
-    extract_summary, marks_to_canonical_json, split_frontmatter, strip_claim_marks,
+    Chunk, ChunkLimits, ClaimMark, CorpusChunker, Frontmatter, INDEX_END_MARKER,
+    INDEX_START_MARKER, build_line_starts, byte_to_line, extract_claim_marks, extract_keywords,
+    extract_page_summary, extract_summary, marks_to_canonical_json, split_frontmatter,
+    strip_claim_marks,
 };
+use crate::embeddings::EMBED_WINDOW_TOKENS;
 use crate::footnotes::{FootnoteMode, apply_footnote_mode};
 
 use super::writer::file_ref_string;
 
 /// Most characters of page tags that each chunk repeats in its search text.
 const TAGS_CAP: usize = 120;
+
+/// Window tokens that no chunk may use: the special tokens that every model
+/// adds and the `passage: ` prefix of the e5 family, plus slack for tokens that
+/// merge differently when the prefix and the chunk are joined.
+const RESERVED_TOKENS: usize = 8;
+
+/// Chunk limits of the production registry.
+const EMBED_CHUNK_LIMITS: ChunkLimits = ChunkLimits {
+    body: 384,
+    input: EMBED_WINDOW_TOKENS - RESERVED_TOKENS,
+};
 
 /// The file-level line of the search text: the summary, then the leading tags
 /// that fit in [`TAGS_CAP`].
@@ -326,7 +339,15 @@ impl FormatHandler for MarkdownHandler {
         let (frontmatter, content, fm_lines) = split_frontmatter(body);
         let canonical_frontmatter = frontmatter.as_ref().map(Frontmatter::to_canonical_json);
         let frontmatter = frontmatter.unwrap_or_default();
-        let chunks_raw = self.chunker.chunk_text(content);
+        let fallback = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let summary = extract_page_summary(&frontmatter, content, &fallback);
+        let description = describe_page(&summary, &frontmatter.tags);
+        let chunks_raw = self.chunker.chunk_text(content, &|heading_path| {
+            build_search_text(heading_path, &description, "")
+        });
         let structures = markdown_structures(frontmatter.title.clone(), content, &chunks_raw);
         // Claim marks are parsed once on the (frontmatter-stripped) body; their
         // lines are body-relative, matching the chunker's body-relative chunk
@@ -348,12 +369,6 @@ impl FormatHandler for MarkdownHandler {
                     .rposition(|c| m.line >= c.line_start && m.line <= c.line_end)
             })
             .collect();
-        let fallback = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let summary = extract_page_summary(&frontmatter, content, &fallback);
-        let description = describe_page(&summary, &frontmatter.tags);
         let keywords = extract_keywords(content);
         let file_ref_str = file_ref_string(ctx.file)?;
         let mut chunks: Vec<PreparedChunk> = Vec::with_capacity(chunks_raw.len());
@@ -427,7 +442,9 @@ impl FormatHandler for RstHandler {
             .unwrap_or_default();
         let summary = extract_summary(body, &fallback);
         let keywords = extract_keywords(body);
-        let chunks_raw = self.chunker.chunk_text(body);
+        let chunks_raw = self.chunker.chunk_text(body, &|heading_path| {
+            build_search_text(heading_path, &summary, "")
+        });
         let mut chunks: Vec<PreparedChunk> = Vec::with_capacity(chunks_raw.len());
         for c in chunks_raw {
             let search_text = build_search_text(&c.heading_path, &summary, &c.text);
@@ -467,14 +484,13 @@ impl FormatHandler for RstHandler {
 /// so a `Box<dyn ChunkSizer>` cannot configure a splitter. The registry erases
 /// the parameter by boxing the *handler* (`Box<dyn FormatHandler>`).
 pub struct TextHandler<S: ChunkSizer> {
-    splitter: TextSplitter<S>,
+    sizer: S,
+    limits: ChunkLimits,
 }
 
 impl<S: ChunkSizer> TextHandler<S> {
-    pub fn new(sizer: S, budget_tokens: usize) -> Self {
-        Self {
-            splitter: overlapping_splitter(sizer, budget_tokens),
-        }
+    pub fn new(sizer: S, limits: ChunkLimits) -> Self {
+        Self { sizer, limits }
     }
 
     fn prepare_body(&self, ctx: &PrepareCtx<'_>, body: &str) -> Result<PreparedFile> {
@@ -484,8 +500,9 @@ impl<S: ChunkSizer> TextHandler<S> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let summary = extract_summary(body, &fallback);
+        let splitter = fitted_splitter(&self.sizer, self.limits, &[], &summary);
         let mut chunks: Vec<PreparedChunk> = Vec::new();
-        split_into_chunks(&self.splitter, body, &[], &summary, &mut chunks);
+        split_into_chunks(&splitter, body, &[], &summary, &mut chunks);
         Ok(PreparedFile {
             file_ref: file_ref_string(ctx.file)?,
             corpus_key: ctx.corpus_key.clone(),
@@ -516,9 +533,9 @@ pub struct JsonHandler<S: ChunkSizer> {
 }
 
 impl<S: ChunkSizer> JsonHandler<S> {
-    pub fn new(sizer: S, budget_tokens: usize) -> Self {
+    pub fn new(sizer: S, limits: ChunkLimits) -> Self {
         Self {
-            text: TextHandler::new(sizer, budget_tokens),
+            text: TextHandler::new(sizer, limits),
         }
     }
 }
@@ -632,6 +649,18 @@ fn overlapping_splitter<S: ChunkSizer>(sizer: S, budget_tokens: usize) -> TextSp
         .with_overlap(budget_tokens / CHUNK_OVERLAP_DIVISOR)
         .unwrap_or_else(|_| ChunkConfig::new(budget_tokens));
     TextSplitter::new(config.with_sizer(sizer))
+}
+
+/// Builds an [`overlapping_splitter`] whose chunks leave room for the search
+/// text that comes before them.
+fn fitted_splitter<'a, S: ChunkSizer>(
+    sizer: &'a S,
+    limits: ChunkLimits,
+    heading_path: &[String],
+    summary: &str,
+) -> TextSplitter<&'a S> {
+    let prefix = sizer.size(&build_search_text(heading_path, summary, ""));
+    overlapping_splitter(sizer, limits.body_after(prefix))
 }
 
 /// Splits `text` with `splitter`, pushing one [`PreparedChunk`] per non-empty
@@ -797,18 +826,17 @@ fn dict_entry<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option
 /// Prefix of the one-element breadcrumb that marks a PDF chunk's page, as in
 /// `page:3`. `ground` groups and counts pages by this breadcrumb.
 pub const PAGE_BREADCRUMB_PREFIX: &str = "page:";
-/// Text-layer PDF handler: split each extracted page independently with the
-/// configured text splitter and retain page-local line ranges. Empty pages are
-/// skipped, while a wholly empty document is an extraction failure.
+/// Text-layer PDF handler: split each extracted page independently and retain
+/// page-local line ranges. Empty pages are skipped, while a wholly empty
+/// document is an extraction failure.
 pub struct PdfHandler<S: ChunkSizer> {
-    splitter: TextSplitter<S>,
+    sizer: S,
+    limits: ChunkLimits,
 }
 
 impl<S: ChunkSizer> PdfHandler<S> {
-    pub fn new(sizer: S, budget_tokens: usize) -> Self {
-        Self {
-            splitter: overlapping_splitter(sizer, budget_tokens),
-        }
+    pub fn new(sizer: S, limits: ChunkLimits) -> Self {
+        Self { sizer, limits }
     }
 }
 
@@ -851,7 +879,8 @@ impl<S: ChunkSizer + Send + Sync> FormatHandler for PdfHandler<S> {
         for page_idx in text_pages {
             let page = &pages[page_idx];
             let heading_path = vec![format!("{PAGE_BREADCRUMB_PREFIX}{}", page_idx + 1)];
-            split_into_chunks(&self.splitter, page, &heading_path, &summary, &mut chunks);
+            let splitter = fitted_splitter(&self.sizer, self.limits, &heading_path, &summary);
+            split_into_chunks(&splitter, page, &heading_path, &summary, &mut chunks);
         }
         Ok(PreparedFile {
             file_ref: file_ref_string(ctx.file)?,
@@ -1055,25 +1084,47 @@ pub struct HandlerRegistry {
 
 impl HandlerRegistry {
     /// Build a registry over a single shared sizer (cloned into each text
-    /// splitter). `S: Clone` so each format splitter can own a copy; production
-    /// passes a `tokenizers::Tokenizer`, tests pass `Characters`.
+    /// handler). `S: Clone` so each format handler can own a copy. Chunks hold
+    /// at most `budget_tokens` of document text, with no limit on the embedder
+    /// input; the daemon uses [`Self::for_embedding`].
     pub fn new<S>(sizer: S, budget_tokens: usize) -> Self
     where
         S: ChunkSizer + Clone + Send + Sync + 'static,
     {
+        Self::with_limits(sizer, ChunkLimits::body_only(budget_tokens))
+    }
+
+    /// Build the production registry. `sizer` is the tokenizer of the embedding
+    /// model. A chunk holds at most 384 tokens of document text, and fewer on a
+    /// page whose headings, summary and tags are long, so that the embedder does
+    /// not truncate it. Spreadsheet rows are never split and can still be
+    /// longer.
+    pub fn for_embedding<S>(sizer: S) -> Self
+    where
+        S: ChunkSizer + Clone + Send + Sync + 'static,
+    {
+        Self::with_limits(sizer, EMBED_CHUNK_LIMITS)
+    }
+
+    fn with_limits<S>(sizer: S, limits: ChunkLimits) -> Self
+    where
+        S: ChunkSizer + Clone + Send + Sync + 'static,
+    {
         let markdown_chunker: Box<dyn CorpusChunker> = Box::new(
-            crate::corpus::MarkdownChunker::new(sizer.clone(), budget_tokens),
+            crate::corpus::MarkdownChunker::with_limits(sizer.clone(), limits),
         );
-        let rst_chunker: Box<dyn CorpusChunker> =
-            Box::new(crate::corpus::RstChunker::new(sizer.clone(), budget_tokens));
+        let rst_chunker: Box<dyn CorpusChunker> = Box::new(crate::corpus::RstChunker::with_limits(
+            sizer.clone(),
+            limits,
+        ));
         Self {
             markdown: Box::new(MarkdownHandler::new(markdown_chunker)),
             rst: Box::new(RstHandler::new(rst_chunker)),
             spreadsheet: Box::new(SpreadsheetHandler),
-            text: Box::new(TextHandler::new(sizer.clone(), budget_tokens)),
-            pdf: Box::new(PdfHandler::new(sizer.clone(), budget_tokens)),
-            json: Box::new(JsonHandler::new(sizer.clone(), budget_tokens)),
-            jsonl: Box::new(JsonlHandler::new(sizer, budget_tokens)),
+            text: Box::new(TextHandler::new(sizer.clone(), limits)),
+            pdf: Box::new(PdfHandler::new(sizer.clone(), limits)),
+            json: Box::new(JsonHandler::new(sizer.clone(), limits)),
+            jsonl: Box::new(JsonlHandler::new(sizer, limits.body)),
         }
     }
 
@@ -1098,7 +1149,11 @@ mod tests {
     struct WholeDocumentChunker;
 
     impl CorpusChunker for WholeDocumentChunker {
-        fn chunk_text(&self, text: &str) -> Vec<crate::corpus::Chunk> {
+        fn chunk_text(
+            &self,
+            text: &str,
+            _prefix: crate::corpus::ChunkPrefix<'_>,
+        ) -> Vec<crate::corpus::Chunk> {
             vec![crate::corpus::Chunk {
                 ord: 0,
                 heading_path: vec!["Topic".into()],
@@ -1349,6 +1404,143 @@ mod tests {
         assert!(!chunk.search_text.contains("[^source]"));
         assert!(!chunk.search_text.contains("Citation."));
         assert!(!chunk.search_text.contains("<!--claim:confirmed-->"));
+    }
+
+    fn numbered_words(words: std::ops::Range<usize>) -> String {
+        let mut text = String::new();
+        for word in words {
+            text.push_str(&format!("w{word:04} "));
+        }
+        text.trim_end().to_string()
+    }
+
+    fn prepare_with_registry(
+        registry: &HandlerRegistry,
+        format: Format,
+        bytes: &[u8],
+    ) -> PreparedFile {
+        let corpus_key = CorpusKey::from_configured_root("docs", "/tmp/docs");
+        let file = FileRef::new(std::path::PathBuf::from("page"));
+        let ctx = PrepareCtx {
+            corpus_key: &corpus_key,
+            file: &file,
+            mtime: Mtime(1),
+            bytes,
+            content_hash: "hash".into(),
+            indexed_at_ms: 2,
+        };
+        registry
+            .handler(format)
+            .prepare(&ctx)
+            .expect("prepare page")
+    }
+
+    fn prepare_with_limits(format: Format, bytes: &[u8], limits: ChunkLimits) -> PreparedFile {
+        let registry = HandlerRegistry::with_limits(text_splitter::Characters, limits);
+        prepare_with_registry(&registry, format, bytes)
+    }
+
+    /// A page in each format whose chunks repeat the page summary. The text is
+    /// [`numbered_words`] from 0 to 400.
+    fn pages_with_a_long_prefix() -> [(Format, Vec<u8>); 5] {
+        let intro = numbered_words(0..60);
+        let rest = numbered_words(60..400);
+        [
+            (
+                Format::Markdown,
+                format!("# Falcon rota\n\n{intro}\n\n## Winter\n\n{rest}\n").into_bytes(),
+            ),
+            (
+                Format::Rst,
+                format!("Falcon rota\n===========\n\n{intro}\n\nWinter\n------\n\n{rest}\n")
+                    .into_bytes(),
+            ),
+            (
+                Format::PlainText,
+                format!("{intro}\n\n{rest}\n").into_bytes(),
+            ),
+            (
+                Format::Json,
+                format!("{{\"intro\": \"{intro}\", \"rest\": \"{rest}\"}}").into_bytes(),
+            ),
+            (
+                Format::Pdf,
+                pdf_bytes(
+                    &format!("BT /F1 12 Tf ({intro} {rest}) Tj ET"),
+                    "",
+                    "",
+                    |_, _, _| {},
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_production_registry_keeps_every_split_format_inside_the_embed_window() {
+        let registry = HandlerRegistry::for_embedding(text_splitter::Characters);
+        let record = format!("{{\"rest\": \"{}\"}}\n", numbered_words(0..400));
+        let mut pages = Vec::from(pages_with_a_long_prefix());
+        pages.push((Format::Jsonl, record.into_bytes()));
+        for (format, bytes) in pages {
+            let prepared = prepare_with_registry(&registry, format, &bytes);
+            assert!(prepared.chunks.len() > 1, "{format:?}: page must split");
+            for chunk in &prepared.chunks {
+                let size = chunk.search_text.chars().count();
+                assert!(
+                    size <= EMBED_WINDOW_TOKENS - RESERVED_TOKENS,
+                    "{format:?}: chunk {} has {size} characters",
+                    chunk.ord
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_page_summary_shrinks_chunks_to_the_input_limit_and_loses_no_text() {
+        let limits = ChunkLimits {
+            body: 400,
+            input: 500,
+        };
+        for (format, bytes) in pages_with_a_long_prefix() {
+            let prepared = prepare_with_limits(format, &bytes, limits);
+            let mut longest = 0;
+            let mut all_text = String::new();
+            for chunk in &prepared.chunks {
+                longest = longest.max(chunk.search_text.chars().count());
+                all_text.push_str(&chunk.text);
+                all_text.push(' ');
+            }
+            assert!(longest <= limits.input, "{format:?}: {longest} characters");
+            assert!(
+                longest > limits.input - 50,
+                "{format:?}: chunks must use the room: {longest}"
+            );
+            for word in numbered_words(0..400).split(' ') {
+                assert!(all_text.contains(word), "{format:?}: {word} is lost");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefix_that_fits_beside_a_full_chunk_moves_no_chunk_boundary() {
+        let page = format!(
+            "# Rota\n\nShort.\n\n## Winter\n\n{}\n",
+            numbered_words(0..400)
+        );
+        let limits = ChunkLimits {
+            body: 400,
+            input: 500,
+        };
+        let limited = prepare_with_limits(Format::Markdown, page.as_bytes(), limits);
+        let unlimited = prepare_with_limits(
+            Format::Markdown,
+            page.as_bytes(),
+            ChunkLimits::body_only(400),
+        );
+        assert_eq!(limited.chunks.len(), unlimited.chunks.len());
+        for (limited, unlimited) in limited.chunks.iter().zip(&unlimited.chunks) {
+            assert_eq!(limited.text, unlimited.text);
+        }
     }
 
     #[test]

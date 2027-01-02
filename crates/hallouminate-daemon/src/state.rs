@@ -74,8 +74,6 @@ use super::directory_identity::{DirectoryIdentity, directory_metadata};
 use super::maintenance::{DeferReason, maintenance_loop};
 use super::supervisor::{Supervisor, TaskName};
 
-pub(crate) const CHUNK_BUDGET_TOKENS: usize = 384;
-
 /// Maximum number of daemon-wide Ground coverage checks that may run at once.
 pub(crate) const MAX_CONCURRENT_COVERAGE_CHECKS: usize = 6;
 
@@ -1368,10 +1366,7 @@ impl DaemonState {
     /// `Clone` and each handler is a thin wrapper), so handlers build one per
     /// call instead of reaching into shared state for it.
     pub fn make_registry(&self) -> HandlerRegistry {
-        HandlerRegistry::new(
-            self.inner.baseline_resources.tokenizer.clone(),
-            CHUNK_BUDGET_TOKENS,
-        )
+        HandlerRegistry::for_embedding(self.inner.baseline_resources.tokenizer.clone())
     }
 
     /// Acquire the per-`CorpusKey` async mutexes (name + canonical root).
@@ -1576,7 +1571,7 @@ async fn reindex_effective_corpora(
     tokenizer: &Tokenizer,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
-    let registry = HandlerRegistry::new(tokenizer.clone(), CHUNK_BUDGET_TOKENS);
+    let registry = HandlerRegistry::for_embedding(tokenizer.clone());
     for corpus in cfg
         .effective_corpora()
         .map_err(|e| anyhow::anyhow!("rebuild: list corpora: {e}"))?

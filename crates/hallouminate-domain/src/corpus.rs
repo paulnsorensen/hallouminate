@@ -28,8 +28,8 @@ pub(crate) fn collect_heading_text(iter: &mut OffsetIter<'_>) -> String {
 }
 
 pub use chunker::{
-    Chunk, ChunkSizer, CorpusChunker, MarkdownChunker, RstChunker, Tokenizer, chunk_markdown,
-    load_tokenizer,
+    Chunk, ChunkLimits, ChunkPrefix, ChunkSizer, CorpusChunker, MarkdownChunker, RstChunker,
+    Tokenizer, chunk_markdown, load_tokenizer,
 };
 pub(crate) use chunker::{build_line_starts, byte_to_line};
 pub use claim_marks::{

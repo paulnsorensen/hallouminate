@@ -75,7 +75,7 @@ No study tests inline fact lines against a sidecar fact index.
 
 The hallouminate indexer already builds each chunk's embed text as heading path, file summary, and body (`crates/hallouminate-domain/src/indexer/format.rs:34-38`).
 It strips claim marks before embedding and stores them in a separate column (`format.rs:343-353`).
-The chunk budget is 384 tokens (`crates/hallouminate-daemon/src/state.rs:73`), so plain fact lines in a page would be embedded together with the prose.
+The chunk budget is 384 tokens (`EMBED_CHUNK_LIMITS` in `crates/hallouminate-domain/src/indexer/format.rs`), so plain fact lines in a page would be embedded together with the prose.
 
 ## Labelled inference from the store evidence
 

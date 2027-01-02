@@ -13,6 +13,9 @@ pub const ARCTIC_S_MODEL: &str = "snowflake/snowflake-arctic-embed-s";
 pub const DEFAULT_EMBED_MODEL: &str = ARCTIC_S_MODEL;
 /// Every model name accepted by [`canonical_model_name`], for menus and tests.
 pub const SUPPORTED_MODELS: [&str; 3] = [BGE_SMALL_MODEL, E5_SMALL_MODEL, ARCTIC_S_MODEL];
+/// Input window of every supported model, in tokens. The embedder truncates
+/// longer input, so the indexer sizes chunks to fit it.
+pub const EMBED_WINDOW_TOKENS: usize = 512;
 
 /// Returns [`HallouminateError::Config`] when `name` is not one of the
 /// supported models, with a message listing the valid choices. The bare
