@@ -204,7 +204,7 @@ Each warning in a `ground` response carries a `code` and a `message`.
 | `ripgrep-failed` | The ripgrep pass failed; ranking continued without its signal. |
 | `ripgrep-timeout` | The ripgrep pass timed out; ranking continued without its signal. |
 | `ripgrep-unresolved` | Ripgrep hits resolved to no indexed chunk. |
-| `ripgrep-unparseable` | The parser could not read the ripgrep output. |
+| `ripgrep-unparseable` | Ripgrep found matches in files whose paths are not UTF-8. |
 | `phrase-truncated` | Phrase matching hit a scan cap or the result limit. |
 | `counts-truncated` | A counts response lists fewer files than matched. |
 

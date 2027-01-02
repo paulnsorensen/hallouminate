@@ -5,7 +5,7 @@ Python supplies test bindings and fixtures. It is not an application package.
 
 ## Run
 
-Install Python 3.12 or newer, uv 0.13.0, Rust, protoc, ripgrep, and just.
+Install Python 3.12 or newer, uv 0.13.0, Rust, protoc, and just.
 
 ```sh
 just bdd

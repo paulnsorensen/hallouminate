@@ -22,7 +22,7 @@ pub const LEXICAL_FALLBACK_SCAN_TIMEOUT: &str = "lexical-fallback-scan-timeout";
 /// The ripgrep signal found hits that resolved to no indexed chunk.
 pub const RIPGREP_UNRESOLVED: &str = "ripgrep-unresolved";
 
-/// Ripgrep emitted match events that the parser could not read.
+/// Ripgrep found matches in files whose paths are not UTF-8.
 pub const RIPGREP_UNPARSEABLE: &str = "ripgrep-unparseable";
 
 /// The ripgrep pass failed; ranking continued without its signal.

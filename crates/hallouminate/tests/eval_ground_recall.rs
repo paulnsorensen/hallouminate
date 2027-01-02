@@ -5,8 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -266,46 +264,24 @@ fn new_artifact(
     }
 }
 
-/// `rg --version`'s banner is one short line; anything far longer is a
-/// wrapper or an unrelated binary, not provenance worth committing.
-const MAX_RIPGREP_VERSION_LEN: usize = 200;
-
-fn parse_rg_version_output(bin: &str, stdout: &[u8]) -> Result<String> {
-    let text = std::str::from_utf8(stdout)
-        .with_context(|| format!("`{bin} --version` produced non-UTF8 output"))?;
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .with_context(|| format!("`{bin} --version` produced no output"))?;
-    ensure!(
-        first_line.starts_with("ripgrep "),
-        "`{bin} --version` is not a ripgrep banner: {first_line}"
-    );
-    ensure!(
-        first_line.len() <= MAX_RIPGREP_VERSION_LEN,
-        "`{bin} --version` banner is {} bytes, over the {MAX_RIPGREP_VERSION_LEN}-byte cap",
-        first_line.len()
-    );
-    Ok(first_line.to_string())
-}
-
 fn ripgrep_version() -> Result<String> {
-    ripgrep_version_from_binary("rg")
-}
-
-fn ripgrep_version_from_binary(bin: &str) -> Result<String> {
-    let output = Command::new(bin)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("run `{bin} --version` for eval provenance"))?;
-    ensure!(
-        output.status.success(),
-        "`{bin} --version` exited non-zero ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    parse_rg_version_output(bin, &output.stdout)
+    let lock: toml::Value = toml::from_str(include_str!("../../../Cargo.lock"))?;
+    let packages = lock["package"]
+        .as_array()
+        .context("missing lock packages")?;
+    let mut versions = Vec::new();
+    for name in ["grep-matcher", "grep-regex", "grep-searcher", "ignore"] {
+        let mut version = None;
+        for package in packages {
+            if package["name"].as_str() == Some(name) {
+                ensure!(version.is_none(), "multiple {name} versions in Cargo.lock");
+                version = package["version"].as_str();
+            }
+        }
+        let version = version.with_context(|| format!("missing {name} in Cargo.lock"))?;
+        versions.push(format!("{name} {version}"));
+    }
+    Ok(format!("embedded {}", versions.join(", ")))
 }
 
 fn load_queries() -> Result<(Vec<LabelledQuery>, String)> {
@@ -2083,181 +2059,12 @@ fn compare_against_baseline_allows_mrr_within_tolerance_but_not_beyond() {
 }
 
 #[test]
-fn parse_rg_version_output_rejects_empty_stdout() {
-    let error = parse_rg_version_output("rg", b"").expect_err("empty stdout must fail");
-    assert!(error.to_string().contains("produced no output"), "{error}");
-}
-
-#[test]
-fn parse_rg_version_output_rejects_whitespace_only_stdout() {
-    let error =
-        parse_rg_version_output("rg", b"   \n\n").expect_err("whitespace-only stdout must fail");
-    assert!(error.to_string().contains("produced no output"), "{error}");
-}
-
-#[test]
-fn parse_rg_version_output_trims_and_takes_first_line() {
-    let stdout = b"  ripgrep 14.1.1 (rev abc123)  \nfeatures: pcre2, simd-accel\n";
-    let version = parse_rg_version_output("rg", stdout).expect("parse rg version");
-    assert_eq!(version, "ripgrep 14.1.1 (rev abc123)");
-}
-
-#[test]
-fn parse_rg_version_output_skips_leading_blank_lines() {
-    let stdout = b"\n   \nripgrep 14.1.1 (rev abc123)\nfeatures: pcre2\n";
-    let version = parse_rg_version_output("rg", stdout).expect("parse rg version");
-    assert_eq!(version, "ripgrep 14.1.1 (rev abc123)");
-}
-
-#[test]
-fn parse_rg_version_output_rejects_non_utf8_stdout() {
-    let error = parse_rg_version_output("rg", b"ripgrep 14.1.1 \xff\xfe")
-        .expect_err("non-UTF8 output must fail loud, not decode lossily");
-    assert!(error.to_string().contains("non-UTF8"), "{error}");
-}
-
-#[test]
-fn parse_rg_version_output_rejects_a_foreign_banner() {
-    let error = parse_rg_version_output("rg", b"GNU grep 3.11\n")
-        .expect_err("a non-ripgrep banner must not be recorded as ripgrep provenance");
-    assert!(
-        error.to_string().contains("not a ripgrep banner"),
-        "{error}"
-    );
-}
-
-#[test]
-fn parse_rg_version_output_rejects_an_implausibly_long_banner() {
-    let stdout = format!("ripgrep {}\n", "9".repeat(MAX_RIPGREP_VERSION_LEN));
-    let error = parse_rg_version_output("rg", stdout.as_bytes())
-        .expect_err("an over-long banner must not be recorded");
-    assert!(error.to_string().contains("over the"), "{error}");
-}
-
-/// `rg` is a hard runtime dependency of the eval harness. On a developer
-/// machine without it, skip with a visible notice; in CI, fail closed instead
-/// of reporting green on zero executed assertions.
-fn require_rg() -> bool {
-    if Command::new("rg").arg("--version").output().is_ok() {
-        return true;
+fn ripgrep_version_records_the_embedded_search_libraries() {
+    let version = ripgrep_version().expect("read locked ripgrep versions");
+    assert!(version.starts_with("embedded "));
+    for name in ["grep-matcher", "grep-regex", "grep-searcher", "ignore"] {
+        assert!(version.contains(&format!("{name} ")), "{version}");
     }
-    assert!(
-        env::var_os("CI").is_none(),
-        "rg not found on PATH; rg is a hard runtime dependency and must be installed in CI"
-    );
-    eprintln!("SKIP: rg not found on PATH; skipping ripgrep provenance test locally");
-    false
-}
-
-/// Serializes every test in this binary that execs a child process.
-///
-/// The harness runs tests on parallel threads. A sibling thread's `fork` can
-/// inherit an open write handle to a stub script written moments earlier, so
-/// the following `execve` fails with `ETXTBSY` ("text file busy") even though
-/// the script is complete and executable. Observed as a real intermittent
-/// failure of `ripgrep_version_fails_loud_on_nonzero_exit`: green 5/5 in
-/// isolation, red once across 7 full-suite runs. Serializing the execs closes
-/// the window; the four affected tests are sub-millisecond, so the cost is nil.
-static EXEC_LOCK: Mutex<()> = Mutex::new(());
-
-fn exec_guard() -> std::sync::MutexGuard<'static, ()> {
-    // A panicking test must not cascade into its siblings via lock poisoning —
-    // the lock guards process-spawn ordering, not shared mutable state.
-    EXEC_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn stub_binary(dir: &Path, name: &str, script: &str) -> PathBuf {
-    let path = dir.join(name);
-    #[cfg(windows)]
-    let path = path.with_extension("cmd");
-    fs::write(&path, script).expect("write stub script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&path).expect("stat stub script").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod stub script");
-    }
-    path
-}
-
-#[test]
-fn ripgrep_version_returns_installed_version() {
-    let _exec = exec_guard();
-    if !require_rg() {
-        return;
-    }
-    let version = ripgrep_version().expect("rg --version must succeed in eval environment");
-    assert!(
-        version.starts_with("ripgrep "),
-        "unexpected rg --version output: {version}"
-    );
-}
-
-#[test]
-fn ripgrep_version_fails_loud_when_binary_missing() {
-    // Guarded too: a failed exec still forks first, and that fork can inherit
-    // a sibling test's open write handle to its stub script.
-    let _exec = exec_guard();
-    let error = ripgrep_version_from_binary("definitely-not-a-real-binary-xyz123")
-        .expect_err("a missing binary must fail loud, not silently degrade");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("definitely-not-a-real-binary-xyz123")
-            && message.contains("for eval provenance"),
-        "error must name the spawn that failed: {message}"
-    );
-}
-
-#[test]
-fn ripgrep_version_fails_loud_on_nonzero_exit() {
-    let _exec = exec_guard();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let script = stub_binary(
-        dir.path(),
-        "broken-rg",
-        if cfg!(windows) {
-            "@echo off\r\necho error while loading shared libraries 1>&2\r\nexit /b 127\r\n"
-        } else {
-            "#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n"
-        },
-    );
-    let error = ripgrep_version_from_binary(script.to_str().expect("utf8 path"))
-        .expect_err("a non-zero exit must fail loud, not silently degrade");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("exited non-zero")
-            && message.contains("127")
-            && message.contains("error while loading shared libraries"),
-        "error must carry the exit status and stderr: {message}"
-    );
-}
-
-#[test]
-fn ripgrep_version_fails_loud_on_empty_output() {
-    let _exec = exec_guard();
-    // GNU coreutils `true --version` prints a version banner, so it can't
-    // stand in for a silent binary here; a throwaway script that ignores
-    // its arguments and exits clean can.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let script = stub_binary(
-        dir.path(),
-        "silent-ok",
-        if cfg!(windows) {
-            "@echo off\r\nexit /b 0\r\n"
-        } else {
-            "#!/bin/sh\nexit 0\n"
-        },
-    );
-    let error = ripgrep_version_from_binary(script.to_str().expect("utf8 path"))
-        .expect_err("empty output must fail loud, not record a placeholder");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("produced no output"),
-        "error must explain the failure: {message}"
-    );
 }
 
 #[test]

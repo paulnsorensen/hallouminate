@@ -1,88 +1,59 @@
-//! Ripgrep-backed exact-match retrieval.
+//! Case-insensitive literal retrieval with ripgrep's matcher and file walker.
 //!
-//! Covers the gap LanceDB's BM25 tokenizer misses: identifiers with
-//! embedded punctuation and raw substrings inside code fences. Matching
-//! is case-insensitive (`--ignore-case`), matching BM25's folded
-//! tokens. The ranked pass reads the corpus root, then the files of the
-//! candidate pool when the root pass spent its hits elsewhere (see
-//! `search::gather_signals`). The lexical fallback reads only files with no
-//! indexed rows.
-//!
-//! Each query term is passed as its own literal pattern, and every hit
-//! reports which terms matched it, so the caller can rank chunks by how
-//! many distinct terms they cover. Output order is forced deterministic
-//! (`--sort path`) because that ranking must be reproducible.
+//! The root pass and candidate-pool pass rank existing chunks. Lexical
+//! fallback searches only explicit files with no indexed rows.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Stdio;
+use std::time::Instant;
 
-use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Bytes};
+use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::common::{HallouminateError, Result, canonicalize_or_passthrough};
 
 #[derive(Debug, Clone)]
 pub struct RipgrepHit {
-    /// Absolute path as `rg` reports it — kept as-is so the value lines
-    /// up byte-for-byte with `SearchHit.file_ref` (also absolute via the
-    /// indexer's `canonicalize_or_passthrough` step).
+    /// Canonical path matching the indexer's file reference.
     pub file_ref: String,
     pub line: u64,
-    /// Distinct lowercased terms matched at this line, from rg's
-    /// `submatches[].match.text` — the only reliable way to know which
-    /// `-e` term hit, since substring-searching the matched line can't
-    /// disambiguate overlapping terms.
+    /// Distinct lowercased, non-overlapping matches in appearance order.
     pub matched: Vec<String>,
 }
 
-/// Outcome of one [`run`] invocation: the parsed hits plus the counters
-/// the call site needs to tell an honest "no literal matches" apart from
-/// a signal that ran and produced nothing usable (truncated, timed out,
-/// or hit an rg output shape this parser doesn't recognise).
-#[derive(Debug, Clone)]
+/// Literal evidence and diagnostics from one search pass.
+#[derive(Debug, Clone, Default)]
 pub struct RipgrepRun {
     pub hits: Vec<RipgrepHit>,
-    /// `true` when collection stopped at `max_hits` before rg finished
-    /// walking the corpus.
+    /// Whether collection stopped at the run-wide hit limit.
     pub truncated: bool,
-    /// Wall-clock duration of the `rg` subprocess, spawn to exit.
+    /// Wall-clock duration of the pass in milliseconds.
     pub elapsed_ms: u64,
-    /// Count of `"type":"match"` events whose fields didn't parse — the
-    /// detectable signature of an rg version bump renaming a JSON field
-    /// (e.g. `submatches`/`match`/`text`). Excludes ordinary non-match
-    /// events (begin/end/summary/context), which are expected.
+    /// Matching lines with paths that cannot be represented as UTF-8.
     pub unparseable: usize,
 }
 
-/// Number of files the run-wide budget is spread across before any single
-/// file may exhaust it. Under `--sort path` the walk is alphabetical, so
-/// without a per-file cap one term-dense early file consumes the whole
-/// budget and every later-sorting file gets zero evidence no matter how
-/// well it would have matched.
 const MIN_FILES_SPREAD: usize = 10;
 
-/// Run `rg` over each `path`, matching each of `terms` as its own literal
-/// (`-e`) pattern in one invocation — a multi-word query needs every term a
-/// chance to match, not just the literal whole-query string. Returns at
-/// most `max_hits` matches in total, and bounds how many of those any one
-/// file may contribute via `--max-count`, so the budget reaches at least
-/// [`MIN_FILES_SPREAD`] files. The post-collection `hits.len() >= max_hits`
-/// check below stays as a run-wide backstop so the stream still terminates
-/// promptly.
+// A cancelled scan can still be in a filesystem call. Keep its permit until
+// the worker exits so repeated timeouts cannot fill the blocking pool.
+static SCAN_SLOTS: Semaphore = Semaphore::const_new(8);
+type Reply = oneshot::Sender<Result<RipgrepRun>>;
+
+/// Searches files in deterministic order for any literal in `terms`.
 ///
-/// `globs` filters the search to files matching any of the given glob
-/// patterns, passed through as one `--glob` argument per entry. An empty
-/// `globs` slice applies no filter — rg searches every file under `paths`.
+/// Explicit files take precedence over ignore rules and glob overrides.
+/// A per-file limit keeps a dense early file from consuming the hit budget.
+/// Dropping this future stops the worker at its next cancellation check.
 ///
-/// Failure modes:
-/// - `rg` missing on PATH → `HallouminateError::Io` (`io::ErrorKind::NotFound`)
-/// - `rg` exits 1 with no matches → `Ok(vec![])`; this is rg's normal
-///   "nothing found" signal, not an error.
-/// - `rg` exits >=2 (a real error), or terminates abnormally/by signal,
-///   AND nothing was emitted on stdout → `HallouminateError::Search`;
-///   non-zero with matches already collected (e.g. one path vanished
-///   while another matched) is tolerated.
+/// # Errors
+///
+/// Returns a search error for an invalid pattern or glob, or if a file
+/// cannot be read and no other file supplied a usable hit.
 pub async fn run(
     paths: &[String],
     terms: &[String],
@@ -90,292 +61,180 @@ pub async fn run(
     max_hits: usize,
 ) -> Result<RipgrepRun> {
     if paths.is_empty() || terms.is_empty() || max_hits == 0 {
-        return Ok(RipgrepRun {
-            hits: Vec::new(),
-            truncated: false,
-            elapsed_ms: 0,
-            unparseable: 0,
-        });
+        return Ok(RipgrepRun::default());
     }
-    // Spread the budget across files instead of letting one hot file
-    // consume it all. Dividing by `terms.len()` would be useless for the
-    // case that motivates this — a single common term, where the divisor
-    // is 1 — so the spread is a fixed file count.
-    //
-    // The floor of `terms.len()` guarantees any one file can still report
-    // at least one hit per term, so a file never loses a term purely to
-    // the cap. Known limit: the cap is per *file* while ranking is per
-    // *chunk*, so a file with more matching chunks than `per_file_cap`
-    // leaves its later chunks without ripgrep evidence. That is the
-    // accepted trade for not starving the rest of the corpus.
-    let per_file_cap = max_hits.div_ceil(MIN_FILES_SPREAD).max(terms.len());
-    let mut cmd = Command::new("rg");
-    cmd.arg("--json")
-        .arg("--no-heading")
-        .arg("--fixed-strings")
-        // Deterministic output order, and therefore a deterministic
-        // truncation at `max_hits`. Without it rg walks in parallel and
-        // emits matches in whatever order threads finish, so a run that
-        // stops early keeps a different subset each time and the ranked
-        // list this feeds is not reproducible. Measured: five identical
-        // invocations produced five different outputs unsorted, and the
-        // evaluation moved by four queries between identical runs.
-        // `--sort path` forces a single traversal thread; the corpora this
-        // searches are wiki-sized, so the ordering guarantee is worth more
-        // than the parallelism.
-        .arg("--sort")
-        .arg("path")
-        .arg("--ignore-case")
-        .arg("--max-columns")
-        .arg("512")
-        .arg("--max-count")
-        .arg(per_file_cap.to_string());
-    for term in terms {
-        cmd.arg("-e").arg(term);
-    }
-    for g in globs {
-        cmd.arg("--glob").arg(g);
-    }
-    cmd.arg("--");
-    for p in paths {
-        cmd.arg(p);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let started = std::time::Instant::now();
-    let mut child = cmd.spawn().map_err(HallouminateError::Io)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HallouminateError::Embed("rg child missing stdout".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| HallouminateError::Embed("rg child missing stderr".into()))?;
-    let mut reader = BufReader::new(stdout).lines();
-    // Drain stderr concurrently with stdout instead of after wait(): if rg
-    // fills the ~64 KiB stderr pipe (e.g. permission-denied spam over a
-    // large root) while only stdout is being read, wait() blocks forever on
-    // the still-full stderr pipe — the same deadlock class already fixed
-    // for stdout above.
-    let stderr_task = tokio::spawn(async move {
-        let mut stderr = stderr;
-        let mut buf = String::new();
-        let _ = stderr.read_to_string(&mut buf).await;
-        buf
-    });
-
-    let mut hits: Vec<RipgrepHit> = Vec::new();
-    let mut limit_reached = false;
-    let mut unparseable = 0usize;
-    // rg reports one file's matches in a row, so one entry saves a file
-    // system call for each further match.
-    let mut canonical: Option<(String, String)> = None;
-    while let Some(line) = reader.next_line().await.map_err(HallouminateError::Io)? {
-        match classify_line(&line) {
-            ParsedLine::Hit(mut hit) => {
-                // Indexer stores file_ref as `canonicalize_or_passthrough`'d
-                // path; mirror that here so the fusion key (file_ref string
-                // equality) actually lines up.
-                let resolved = match canonical {
-                    Some((reported, resolved)) if reported == hit.file_ref => resolved,
-                    Some(_) | None => canonicalize_or_passthrough(Path::new(&hit.file_ref))
-                        .as_path()
-                        .to_string_lossy()
-                        .into_owned(),
-                };
-                canonical = Some((hit.file_ref, resolved.clone()));
-                hit.file_ref = resolved;
-                hits.push(hit);
-            }
-            ParsedLine::Malformed => unparseable += 1,
-            ParsedLine::NotMatch => {}
+    let started = Instant::now();
+    let permit = SCAN_SLOTS.acquire().await.map_err(search_error)?;
+    let paths = paths.to_vec();
+    let terms = terms.to_vec();
+    let globs = globs.to_vec();
+    let (reply, result) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if reply.is_closed() {
+            return;
         }
-        // Break the instant the cap is satisfied — checking after the push
-        // (rather than at the top of the next iteration) means we don't
-        // await one more `next_line()`, which could block until rg emits a
-        // later match. `max_hits >= 1` here (max_hits == 0 short-circuits above).
-        if hits.len() >= max_hits {
-            limit_reached = true;
+        let outcome = scan(&paths, &terms, &globs, max_hits, &reply);
+        let _ = reply.send(outcome);
+    });
+    let mut run = result.await.map_err(search_error)??;
+    run.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(run)
+}
+
+fn search_error(error: impl std::fmt::Display) -> HallouminateError {
+    HallouminateError::Search(error.to_string())
+}
+
+fn scan(
+    paths: &[String],
+    terms: &[String],
+    globs: &[String],
+    max_hits: usize,
+    reply: &Reply,
+) -> Result<RipgrepRun> {
+    let matcher = RegexMatcherBuilder::new()
+        .fixed_strings(true)
+        .case_insensitive(true)
+        .line_terminator(Some(b'\n'))
+        .ban_byte(Some(0))
+        .build_many(terms)
+        .map_err(search_error)?;
+    let mut overrides = OverrideBuilder::new(std::env::current_dir()?);
+    for glob in globs {
+        overrides.add(glob).map_err(search_error)?;
+    }
+    let walk = WalkBuilder::from_iter(paths)
+        .add_custom_ignore_filename(".rgignore")
+        .overrides(overrides.build().map_err(search_error)?)
+        .sort_by_file_path(Path::cmp)
+        .build();
+    let per_file_cap = max_hits.div_ceil(MIN_FILES_SPREAD).max(terms.len());
+    let mut searcher = SearcherBuilder::new()
+        .max_matches(Some(per_file_cap as u64))
+        .heap_limit(Some(32 * 1024 * 1024))
+        .build();
+    // For up to ten explicit files rg normally uses mmap, which preserves
+    // NUL bytes. Reproduce its line numbers without mapping mutable files.
+    let mut explicit = BinaryDetection::none();
+    for path in paths {
+        if paths.len() > 10 || !Path::new(path).is_file() {
+            explicit = BinaryDetection::convert(0);
             break;
         }
     }
-
-    if limit_reached {
-        // We stopped draining stdout before rg finished writing. rg may
-        // be blocked on a full stdout pipe, so a plain wait() here can
-        // deadlock — kill it instead of waiting for a graceful exit.
-        let _ = child.kill().await;
-    }
-
-    // Wait for the child so it exits cleanly (kill_on_drop catches the
-    // worst case, but a clean wait is cheaper) AND so we can inspect its
-    // exit status instead of masking real failures.
-    let status = child.wait().await.map_err(HallouminateError::Io)?;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    // rg exit codes: 0 = matches found, 1 = no matches, >=2 = real error
-    // (bad pattern, IO failure, …). Exit 1 with no hits is rg's normal
-    // "nothing found" signal, not a failure — return an empty result. A
-    // non-zero exit with hits already collected is also tolerated — e.g.
-    // one path vanished while another matched. Only a real error (exit
-    // >=2) with NO hits is a genuine failure: surface it (with stderr)
-    // rather than returning an empty success that hides the error.
-    let exit_code = status.code();
-    if !status.success() && hits.is_empty() && exit_code != Some(1) {
-        let stderr_buf = stderr_task.await.unwrap_or_default();
-        return Err(HallouminateError::Search(format!(
-            "rg failed ({status}): {}",
-            stderr_buf.trim()
-        )));
-    }
-    Ok(RipgrepRun {
-        hits,
-        truncated: limit_reached,
-        elapsed_ms,
-        unparseable,
-    })
-}
-
-/// Classification of one `rg --json` stdout line, distinguishing an
-/// ordinary non-match event from a `"type":"match"` event whose fields
-/// didn't parse — the latter is what [`RipgrepRun::unparseable`] counts.
-enum ParsedLine {
-    Hit(RipgrepHit),
-    NotMatch,
-    Malformed,
-}
-
-fn classify_line(line: &str) -> ParsedLine {
-    let Ok(evt) = serde_json::from_str::<RgEvent>(line) else {
-        return ParsedLine::Malformed;
-    };
-    if evt.kind != "match" {
-        return ParsedLine::NotMatch;
-    }
-    match parse_match_hit(evt.data) {
-        Some(hit) => ParsedLine::Hit(hit),
-        None => ParsedLine::Malformed,
-    }
-}
-
-/// Extract a [`RipgrepHit`] from a `"type":"match"` event's `data`.
-/// Every nested field is `Option<…>`, deliberately so: an unexpected
-/// shape (newer rg version, future event variants) returns `None`
-/// instead of panicking on the whole stream.
-fn parse_match_hit(data: Option<RgMatchData>) -> Option<RipgrepHit> {
-    let data = data?;
-    let path = data.path?.text?;
-    let line_no = data.line_number?;
-    let mut matched = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for sub in data.submatches.unwrap_or_default() {
-        let Some(text) = sub.m.and_then(|m| m.text) else {
-            continue;
+    let mut run = RipgrepRun::default();
+    let mut failure = None;
+    for entry in walk {
+        if reply.is_closed() {
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure.get_or_insert_with(|| search_error(error));
+                continue;
+            }
         };
-        let lower = text.to_lowercase();
-        if seen.insert(lower.clone()) {
-            matched.push(lower);
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        searcher.set_binary_detection(if entry.depth() == 0 {
+            explicit.clone()
+        } else {
+            BinaryDetection::quit(0)
+        });
+        let mut canonical = None;
+        let sink = Bytes(|line, bytes: &[u8]| {
+            if reply.is_closed() {
+                return Ok(false);
+            }
+            if path.to_str().is_none() {
+                run.unparseable += 1;
+                return Ok(true);
+            }
+            let file_ref = canonical.get_or_insert_with(|| {
+                canonicalize_or_passthrough(path)
+                    .as_path()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            run.hits.push(RipgrepHit {
+                file_ref: file_ref.clone(),
+                line,
+                matched: matched_terms(&matcher, bytes, reply)?,
+            });
+            run.truncated = run.hits.len() >= max_hits;
+            Ok(!run.truncated)
+        });
+        let result = open_file(&entry)
+            .and_then(|file| searcher.search_reader(&matcher, ScanReader { file, reply }, sink));
+        if let Err(error) = result {
+            failure.get_or_insert_with(|| search_error(format!("{}: {error}", path.display())));
+        }
+        if run.truncated {
+            break;
         }
     }
-    Some(RipgrepHit {
-        file_ref: path,
-        line: line_no,
-        matched,
-    })
+    if run.hits.is_empty()
+        && let Some(error) = failure
+    {
+        return Err(error);
+    }
+    Ok(run)
 }
 
-#[derive(Debug, Deserialize)]
-struct RgEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    data: Option<RgMatchData>,
+fn matched_terms(matcher: &RegexMatcher, bytes: &[u8], reply: &Reply) -> io::Result<Vec<String>> {
+    let mut terms = Vec::new();
+    matcher.find_iter(bytes, |m| {
+        if let Ok(text) = std::str::from_utf8(&bytes[m]) {
+            let term = text.to_lowercase();
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        !reply.is_closed()
+    })?;
+    Ok(terms)
 }
 
-#[derive(Debug, Deserialize)]
-struct RgMatchData {
-    path: Option<RgText>,
-    line_number: Option<u64>,
-    submatches: Option<Vec<RgSubmatch>>,
+fn open_file(entry: &ignore::DirEntry) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A file replaced with a FIFO after traversal must not block a worker.
+        let mut flags = OFlags::NONBLOCK;
+        if !entry.path_is_symlink() {
+            flags |= OFlags::NOFOLLOW;
+        }
+        options.custom_flags(flags.bits() as i32);
+    }
+    let file = options.read(true).open(entry.path())?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
-#[derive(Debug, Deserialize)]
-struct RgSubmatch {
-    #[serde(rename = "match")]
-    m: Option<RgText>,
+struct ScanReader<'a> {
+    file: File,
+    reply: &'a Reply,
 }
 
-#[derive(Debug, Deserialize)]
-struct RgText {
-    text: Option<String>,
+impl Read for ScanReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.reply.is_closed() {
+            return Ok(0);
+        }
+        self.file.read(buf)
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn expect_hit(line: &str) -> RipgrepHit {
-        match classify_line(line) {
-            ParsedLine::Hit(hit) => hit,
-            ParsedLine::NotMatch => panic!("match event classified as NotMatch"),
-            ParsedLine::Malformed => panic!("match event classified as Malformed"),
-        }
-    }
-
-    #[test]
-    fn classify_line_extracts_path_and_line() {
-        // Synthetic but matches `rg --json` shape for a match event.
-        let line = r#"{"type":"match","data":{"path":{"text":"/tmp/a.md"},"lines":{"text":"hello world\n"},"line_number":42,"absolute_offset":0,"submatches":[{"match":{"text":"Hello"},"start":0,"end":5}]}}"#;
-        let hit = expect_hit(line);
-        assert_eq!(hit.file_ref, "/tmp/a.md");
-        assert_eq!(hit.line, 42);
-        assert_eq!(hit.matched, vec!["hello".to_string()]);
-    }
-
-    #[test]
-    fn classify_line_dedups_matched_terms() {
-        let line = r#"{"type":"match","data":{"path":{"text":"/tmp/a.md"},"lines":{"text":"foo foo bar\n"},"line_number":1,"submatches":[{"match":{"text":"foo"}},{"match":{"text":"FOO"}},{"match":{"text":"bar"}}]}}"#;
-        let hit = expect_hit(line);
-        assert_eq!(hit.matched, vec!["foo".to_string(), "bar".to_string()]);
-    }
-
-    /// A `begin`/`end`/`summary`/`context` event is an ordinary part of the
-    /// stream, not a parse failure. It must classify as `NotMatch` so it
-    /// never inflates the `unparseable` counter that exists to detect an
-    /// rg output-format change.
-    #[test]
-    fn classify_line_treats_non_match_events_as_not_malformed() {
-        for kind in ["begin", "end", "summary", "context"] {
-            let line = format!(r#"{{"type":"{kind}","data":{{"path":{{"text":"/tmp/a.md"}}}}}}"#);
-            assert!(
-                matches!(classify_line(&line), ParsedLine::NotMatch),
-                "{kind} events must classify as NotMatch, not Malformed"
-            );
-        }
-    }
-
-    /// Unparseable bytes are a real signal that rg's output shape changed,
-    /// so they must be distinguishable from a routine non-match event.
-    #[test]
-    fn classify_line_reports_garbage_as_malformed() {
-        assert!(matches!(classify_line("not json"), ParsedLine::Malformed));
-        assert!(matches!(classify_line(""), ParsedLine::Malformed));
-    }
-
-    #[test]
-    fn malformed_match_event_is_counted_not_ignored() {
-        // A match event missing `line_number` fails to parse into a
-        // RipgrepHit — classify_line must report this as Malformed so the
-        // caller's `unparseable` counter counts it, distinct from an
-        // ordinary non-match event which must not bump that counter.
-        let line = r#"{"type":"match","data":{"path":{"text":"/tmp/a.md"},"lines":{"text":"hello\n"},"submatches":[{"match":{"text":"hello"}}]}}"#;
-        assert!(
-            matches!(classify_line(line), ParsedLine::Malformed),
-            "a match event missing line_number must classify as Malformed"
-        );
-    }
 
     #[tokio::test]
     async fn empty_inputs_short_circuit() {
@@ -404,12 +263,6 @@ mod tests {
 
     #[tokio::test]
     async fn finds_literal_match_in_markdown_file() {
-        // rg is a hard dep for the binary; the e2e suite already
-        // installs it. Skip silently if it's missing locally so this
-        // doesn't break dev machines without it.
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("notes.md");
         std::fs::write(&path, "# Notes\n\nsome caerbannog beast here.\n").unwrap();
@@ -420,7 +273,7 @@ mod tests {
             5,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         assert_eq!(hits.len(), 1, "exactly one match in fixture");
         assert!(
@@ -434,9 +287,6 @@ mod tests {
 
     #[tokio::test]
     async fn globs_filter_includes_matching_extension() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "caerbannog beast here.\n").unwrap();
         let hits = run(
@@ -446,7 +296,7 @@ mod tests {
             5,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         assert_eq!(
             hits.len(),
@@ -457,9 +307,6 @@ mod tests {
 
     #[tokio::test]
     async fn globs_filter_excludes_non_matching_extension() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "caerbannog beast here.\n").unwrap();
         let hits = run(
@@ -469,7 +316,7 @@ mod tests {
             5,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         assert!(
             hits.is_empty(),
@@ -490,9 +337,6 @@ mod tests {
     /// some other term and the test would pass.
     #[tokio::test]
     async fn natural_language_query_matches_per_term_though_the_phrase_does_not() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("melange.md"),
@@ -541,9 +385,6 @@ mod tests {
     /// added.
     #[tokio::test]
     async fn repeated_runs_return_identical_hits_even_when_truncated() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         // Enough files that a parallel walk has room to reorder them, and
         // enough matches that `max_hits` truncates well short of the total.
@@ -587,9 +428,6 @@ mod tests {
     /// every later file is ranked as though it never matched at all.
     #[tokio::test]
     async fn budget_spreads_across_files_instead_of_exhausting_on_the_first() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         // `aaa.md` sorts first and on its own carries more matches than the
         // whole budget allows.
@@ -608,7 +446,7 @@ mod tests {
             6,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         let files: std::collections::HashSet<&str> = hits
             .iter()
@@ -629,9 +467,6 @@ mod tests {
 
     #[tokio::test]
     async fn multiple_terms_match_different_files() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.md"), "# A\n\ncaerbannog beast.\n").unwrap();
         std::fs::write(dir.path().join("b.md"), "# B\n\nknight of ni.\n").unwrap();
@@ -642,7 +477,7 @@ mod tests {
             10,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         let files: std::collections::HashSet<&str> = hits
             .iter()
@@ -663,9 +498,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_some_terms_hit() {
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.md"), "# A\n\ncaerbannog beast.\n").unwrap();
         let hits = run(
@@ -675,22 +507,14 @@ mod tests {
             10,
         )
         .await
-        .expect("rg run")
+        .expect("literal search")
         .hits;
         assert_eq!(hits.len(), 1, "only the matching term produces a hit");
         assert_eq!(hits[0].matched, vec!["caerbannog".to_string()]);
     }
 
     #[tokio::test]
-    async fn limit_reached_returns_promptly_without_draining_full_output() {
-        // Regression test: reaching `max_hits` used to `break` the stdout-draining
-        // loop and then `child.wait()`, which can deadlock if rg is still
-        // blocked writing the rest of its matches into a full pipe. Generate
-        // enough matching lines to overflow the OS pipe buffer (well over the
-        // 64KiB typical max) so the pre-fix code would hang forever here.
-        if !require_rg() {
-            return;
-        }
+    async fn limit_reached_returns_promptly_without_scanning_the_whole_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("big.md");
         let mut content = String::from("# Big\n\n");
@@ -709,8 +533,8 @@ mod tests {
             ),
         )
         .await
-        .expect("run() must return promptly instead of deadlocking on a full pipe")
-        .expect("rg run");
+        .expect("collection must stop at the hit limit")
+        .expect("literal search");
 
         assert_eq!(
             result.hits.len(),
@@ -721,11 +545,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_lexical_match_returns_empty_ok_not_error() {
-        // rg exit 1 (no matches) must be a normal empty result, not an
-        // error — exit 1 is rg's documented "nothing found" signal.
-        if !require_rg() {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("notes.md");
         std::fs::write(&path, "# Notes\n\nnothing relevant here.\n").unwrap();
@@ -736,17 +555,13 @@ mod tests {
             5,
         )
         .await
-        .expect("exit 1 with no hits must be Ok, not Err")
+        .expect("no hits must be Ok, not Err")
         .hits;
         assert!(hits.is_empty(), "expected no hits, got {hits:?}");
     }
 
     #[tokio::test]
-    async fn real_rg_failure_errors_with_stderr() {
-        // A nonexistent search path makes rg exit 2 (real error), not 1.
-        if !require_rg() {
-            return;
-        }
+    async fn missing_root_errors_with_the_path() {
         let err = run(
             &["/no/such/path/hallouminate-test".into()],
             &["q".to_string()],
@@ -754,61 +569,184 @@ mod tests {
             5,
         )
         .await
-        .expect_err("exit >= 2 must surface as an error");
-        assert!(
-            matches!(err, HallouminateError::Search(_)),
-            "expected Search variant, got {err:?}"
-        );
-        let msg = err.to_string();
+        .expect_err("a missing root must surface as an error");
+        let HallouminateError::Search(msg) = err else {
+            panic!("expected Search variant, got {err:?}");
+        };
         assert!(
             msg.contains("/no/such/path/hallouminate-test"),
-            "expected stderr to include the failing path, got: {msg}"
+            "expected the failing path, got: {msg}"
         );
-    }
-
-    fn rg_command_succeeds(program: &std::ffi::OsStr, arg: &str) -> bool {
-        std::process::Command::new(program)
-            .arg(arg)
-            .output()
-            .is_ok_and(|output| output.status.success())
     }
 
     #[test]
-    fn rg_detector_checks_executable_and_exit_status() {
-        let executable = std::env::current_exe().expect("test executable path");
-        assert!(rg_command_succeeds(executable.as_os_str(), "--help"));
-        assert!(!rg_command_succeeds(
-            executable.as_os_str(),
-            "--invalid-option"
-        ));
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("missing-rg");
-        assert!(!rg_command_succeeds(missing.as_os_str(), "--version"));
-
-        let invalid = dir.path().join(if cfg!(windows) {
-            "invalid.exe"
-        } else {
-            "invalid"
-        });
-        std::fs::write(&invalid, "not an executable").expect("write invalid executable");
-        assert!(!rg_command_succeeds(invalid.as_os_str(), "--version"));
+    fn dropping_the_receiver_stops_a_sparse_scan_between_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let (reply, result) = oneshot::channel();
+        let mut reader = ScanReader {
+            file: File::open(&path).unwrap(),
+            reply: &reply,
+        };
+        let mut buf = [0];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        drop(result);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        assert_eq!(reader.file.read(&mut buf).unwrap(), 1);
+        assert_eq!(&buf, b"b");
     }
 
-    /// `rg` is a hard runtime dependency of this crate. On a developer
-    /// machine without it, skip with a visible notice; in CI, fail closed
-    /// instead of silently reporting green on zero executed assertions —
-    /// this guards the per-term matching and determinism regression
-    /// coverage that is the point of this file.
-    fn require_rg() -> bool {
-        if rg_command_succeeds(std::ffi::OsStr::new("rg"), "--version") {
-            return true;
+    #[tokio::test]
+    async fn literal_search_without_rg_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("HALLOUMINATE_NO_RG_CHILD").is_none() {
+            // Isolate PATH without mutating the environment of other tests.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("PATH", dir.path())
+                .env("HALLOUMINATE_NO_RG_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
         }
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "rg is missing or unusable on PATH; rg is a hard runtime dependency and must be installed in CI"
+        let path = dir.path().join("00000.txt");
+        std::fs::write(&path, "The quartzsignal carries a value.\n").unwrap();
+        let result = run(
+            &[dir.path().display().to_string()],
+            &["quartzsignal".into()],
+            &["**/*.txt".into()],
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].line, 1);
+        assert_eq!(result.hits[0].matched, ["quartzsignal"]);
+        assert_eq!(
+            Path::new(&result.hits[0].file_ref),
+            canonicalize_or_passthrough(&path).as_path()
         );
-        eprintln!("SKIP: rg is missing or unusable on PATH; skipping ripgrep test locally");
-        false
+    }
+
+    #[tokio::test]
+    async fn reports_only_actual_non_overlapping_literals_in_appearance_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terms.txt");
+        let body = format!("fooXbar\r\n{}Café FOO.BAR foo.bar\r\n", " ".repeat(800));
+        std::fs::write(&path, body).unwrap();
+        let result = run(
+            &[path.display().to_string()],
+            &["foo.bar".into(), "oo.ba".into(), "CAFÉ".into()],
+            &[],
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].line, 2);
+        assert_eq!(result.hits[0].matched, ["café", "foo.bar"]);
+    }
+
+    #[tokio::test]
+    async fn traversal_honors_ignores_and_glob_precedence_but_explicit_paths_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for (ignore, name) in [
+            (".gitignore", "git.txt"),
+            (".ignore", "skip.txt"),
+            (".rgignore", "rg.txt"),
+        ] {
+            std::fs::write(root.join(ignore), name).unwrap();
+            std::fs::write(root.join(name), "marker").unwrap();
+        }
+        std::fs::write(root.join(".hidden.txt"), "marker").unwrap();
+        std::fs::write(root.join("visible.txt"), "marker").unwrap();
+        let roots = [root.display().to_string()];
+        let terms = ["marker".into()];
+        let result = run(&roots, &terms, &[], 10).await.unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert!(result.hits[0].file_ref.ends_with("visible.txt"));
+
+        let globs = ["**/*.txt".into(), "!visible.txt".into()];
+        let result = run(&roots, &terms, &globs, 10).await.unwrap();
+        assert_eq!(result.hits.len(), 4);
+        for (hit, name) in result
+            .hits
+            .iter()
+            .zip([".hidden.txt", "git.txt", "rg.txt", "skip.txt"])
+        {
+            assert!(hit.file_ref.ends_with(name), "{hit:?}");
+        }
+
+        let paths = [
+            root.join("skip.txt").display().to_string(),
+            root.join("missing.txt").display().to_string(),
+            root.join(".hidden.txt").display().to_string(),
+        ];
+        let result = run(&paths, &terms, &["*.md".into()], 10).await.unwrap();
+        assert_eq!(result.hits.len(), 2);
+        assert!(result.hits[0].file_ref.ends_with("skip.txt"));
+        assert!(result.hits[1].file_ref.ends_with(".hidden.txt"));
+    }
+
+    #[tokio::test]
+    async fn binary_detection_differs_for_explicit_files_and_walked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("binary.txt");
+        std::fs::write(&file, b"before\0needle\n").unwrap();
+        let terms = ["needle".into()];
+        let result = run(&[dir.path().display().to_string()], &terms, &[], 10)
+            .await
+            .unwrap();
+        assert!(result.hits.is_empty());
+        for (count, line) in [(1, 1), (10, 1), (11, 2)] {
+            let paths = vec![file.display().to_string(); count];
+            let result = run(&paths, &terms, &[], 10).await.unwrap();
+            assert_eq!(result.hits.len(), count.min(10));
+            assert_eq!(result.hits[0].line, line);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_explicit_symlinks_are_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "needle\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for root in [dir.path(), link.as_path()] {
+            let result = run(&[root.display().to_string()], &["needle".into()], &[], 10)
+                .await
+                .unwrap();
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(
+                Path::new(&result.hits[0].file_ref),
+                file.canonicalize().unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unrepresentable_paths_are_counted_but_not_mapped_lossily() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
+        std::fs::write(&file, "needle\nneedle\n").unwrap();
+        let result = run(
+            &[dir.path().display().to_string()],
+            &["needle".into()],
+            &[],
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(result.hits.is_empty());
+        assert_eq!(result.unparseable, 1);
     }
 }

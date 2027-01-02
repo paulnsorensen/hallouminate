@@ -23,6 +23,7 @@ for each release window.
 
 ### Fixed
 
+- Search: `ground` now finds literal matches even if `rg` is missing or broken on `PATH`
 - Daemon: a configured corpus folder that does not exist on this machine is optional; `daemon status` lists it instead of counting it as degraded, only a search pinned to its corpus warns about it, and it is watched and indexed once created
 - Daemon: the first search in a checkout no longer waits for storage maintenance to allow index writes; the daemon retries deferred updates automatically
 - Indexer: a PDF with a cycle in its page `/Parent` chain or between form XObjects is now skipped with an extraction error, instead of hanging or crashing the daemon
