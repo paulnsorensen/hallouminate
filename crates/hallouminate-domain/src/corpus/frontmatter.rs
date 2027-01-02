@@ -86,11 +86,11 @@ pub struct Frontmatter {
     pub tags: Vec<String>,
 }
 
-/// The fields that describe a page to search, and the OKF `verified` events.
+/// The fields that describe a page to search.
 ///
 /// Other tools own these keys. They are read apart from the other fields, so
 /// that a block with one of them twice, or with a number over 64 bits in one,
-/// loses only these four.
+/// loses only these three.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct PageFields {
@@ -100,6 +100,13 @@ struct PageFields {
     description: Option<String>,
     #[serde(deserialize_with = "deserialize_tags")]
     tags: Vec<String>,
+}
+
+/// The time of the latest OKF `verified` event, read apart for the same reason
+/// as [`PageFields`].
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct VerifiedField {
     #[serde(deserialize_with = "deserialize_verified")]
     verified: Option<String>,
 }
@@ -358,11 +365,11 @@ fn parse_block(body: &str) -> Block<'_> {
         title,
         description,
         tags,
-        verified,
     } = serde_yaml_ng::from_str(yaml).unwrap_or_default();
     fm.title = title;
     fm.description = description;
     fm.tags = tags;
+    let VerifiedField { verified } = serde_yaml_ng::from_str(yaml).unwrap_or_default();
     if verified.is_some() {
         fm.last_verified = verified;
     }
@@ -804,6 +811,24 @@ mod tests {
             let fm = fm.expect("block parses");
             assert_eq!(fm.last_verified.as_deref(), expected, "{events:?}");
         }
+    }
+
+    #[test]
+    fn unreadable_verified_and_page_fields_do_not_affect_each_other() {
+        let event = "verified: { by: 'human:ada', at: '2026-06-25' }";
+        let (fm, _, _) = split_frontmatter(&format!(
+            "---\nlast_verified: 2026-01-02\ntitle: Marsh\ntags: [reed]\n{event}\n{event}\n---\nbody\n"
+        ));
+        let fm = fm.expect("block parses");
+        assert_eq!(fm.title.as_deref(), Some("Marsh"));
+        assert_eq!(fm.tags, ["reed"]);
+        assert_eq!(fm.last_verified.as_deref(), Some("2026-01-02"));
+
+        let (fm, _, _) =
+            split_frontmatter(&format!("---\ntitle: a\ntitle: b\n{event}\n---\nbody\n"));
+        let fm = fm.expect("block parses");
+        assert_eq!(fm.title, None);
+        assert_eq!(fm.last_verified.as_deref(), Some("2026-06-25"));
     }
 
     #[test]
