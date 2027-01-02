@@ -724,7 +724,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // APFS rejects non-UTF-8 file names, so macOS cannot create this fixture.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
     async fn unrepresentable_paths_are_counted_but_not_mapped_lossily() {
         use std::os::unix::ffi::OsStrExt;
