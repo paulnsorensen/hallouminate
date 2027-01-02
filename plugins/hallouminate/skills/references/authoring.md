@@ -53,19 +53,20 @@ tags: ["mutex", "stale lock", "concurrency"]
 - `tags`: three to six terms that a reader would search for and that the
   page text does not use, such as synonyms or symptoms. Put the best first.
   Search reads only the leading tags that fit in 120 characters.
-- `type`: one value from this list. Hallouminate ignores it; other readers
-  of the format require it.
+- `type`: the one question that the page answers. Use one value from this
+  list. If no other value fits, use `Concept`. Hallouminate ignores the key;
+  other readers of the format require it.
 
-  | `type` | The page holds |
+  | `type` | The page answers |
   |---|---|
-  | `Architecture` | how the parts fit and behave |
-  | `Decision` | a choice and its reasons |
-  | `Convention` | a rule that contributors follow |
-  | `Workflow` | steps to do a task |
-  | `Gotcha` | a trap, its cause and the way around it |
-  | `Source` | one external or imported source (`sources/`) |
-  | `Goal` | one roadmap goal (`wiki-roadmap` only) |
-  | `Reference` | any other facts to look up |
+  | `Concept` | How does it work now? |
+  | `Decision` | Why did we choose this? |
+  | `Policy` | What must I always do? |
+  | `Playbook` | What are the steps? |
+  | `Gotcha` | What goes wrong, why, and what is the way around it? |
+  | `Research` | What does the evidence say, and what is still open? |
+  | `Reference` | What does an outside source say, or which facts do I look up? Use it for `sources/` pages. |
+  | `Goal` | What do we want to be true? Use it for specs and roadmap goals. |
 
 Always put `title`, `description` and each tag in double quotes, and escape
 `"` and `\` inside them. YAML reads an unquoted tag such as `[SAML]` as a

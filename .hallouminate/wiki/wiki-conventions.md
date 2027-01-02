@@ -61,8 +61,9 @@ tags: ["mutex", "stale lock", "concurrency"]
   replace the H1 and the first paragraph. A vague description hurts search.
 - `tags` are words that a reader would search for and that the page text
   does not use. Search reads the leading tags that fit in 120 characters.
-- `type` is one of `Architecture`, `Decision`, `Convention`, `Workflow`,
-  `Gotcha`, `Source`, `Goal` (roadmap goals only) or `Reference`.
+- `type` names the one question that the page answers: `Concept`,
+  `Decision`, `Policy`, `Playbook`, `Gotcha`, `Research`, `Reference` or
+  `Goal`. Use `Concept` if no other value fits.
 - Put `title`, `description` and each tag in double quotes. An unquoted
   tag such as `[SAML]` is dropped without a warning. Write each key once: if
   one of the three search keys appears twice, indexing ignores all three,

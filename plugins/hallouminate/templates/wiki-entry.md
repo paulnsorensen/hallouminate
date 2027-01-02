@@ -1,6 +1,6 @@
 ---
 # Search keys — write all four on a new page.
-type: <Architecture | Decision | Convention | Workflow | Gotcha | Source | Reference>
+type: <Concept | Decision | Policy | Playbook | Gotcha | Research | Reference | Goal>
 title: "<Topic Name, same as the H1>"
 description: "<One sentence that states the conclusion of this page.>"
 tags: ["<search term that the text does not use>", "<synonym>", "<symptom>"]
