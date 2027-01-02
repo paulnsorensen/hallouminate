@@ -13,8 +13,9 @@ a task the reader needs to perform, not a list of facts they should know.
   facts established in the interview; report thin spots rather than guessing.
 
 Before writing, confirm the plan with the user. Give each topic a title,
-path and lead that answers the reader's question. Put foundational topics
-at the root (`architecture.md`) and clusters in subdirectories
+path and lead that answers the reader's question. Note other words that the
+reader would search for; they become the page's `tags`. Put foundational
+topics at the root (`architecture.md`) and clusters in subdirectories
 (`adapters/lance.md`). Page approval does not authorize saving quotations.
 
 Check the written paths against the plan. Resolve lint warnings, verify

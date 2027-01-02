@@ -87,7 +87,8 @@ Extract atomic facts. Each candidate must carry these working fields:
 
 - normalized fact
 - source harness and exact local `path:line` evidence
-- kind: architecture, decision, convention, workflow, or gotcha
+- type: one value from the `type` list in
+  [Author wiki topics](../references/authoring.md)
 - proposed wiki target
 - verification state: verified, contradicted, unverifiable, or duplicate
 
@@ -122,7 +123,7 @@ independent confirmation.
 
 Before the first wiki write, present one compact table containing:
 
-| Candidate | Kind | Verification | Proposed target | Source |
+| Candidate | Type | Verification | Proposed target | Source |
 | --- | --- | --- | --- | --- |
 
 Use redacted, repository-relative descriptions. Source cells may name the harness

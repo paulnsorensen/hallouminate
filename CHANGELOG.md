@@ -20,6 +20,7 @@ for each release window.
 - Daemon: each query embedding waits for at most one passage group (up to four texts) during indexing, and indexing uses less peak memory
 - Search: a page whose file name holds only words of the query ranks higher
 - Search: `ground` scans corpus folders with several threads, so searches in a large repository take less time
+- Skills: each new wiki topic page that a skill writes opens with `type`, `title`, `description` and `tags` frontmatter, so search finds the page by its description and by words that its text does not use; an edit of an existing page does not add missing keys
 
 ### Fixed
 

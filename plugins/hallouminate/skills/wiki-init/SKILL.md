@@ -74,8 +74,10 @@ and candidate quotations separate in the root's context.
 - Use **Entry** in [Author wiki topics](../references/authoring.md), relative
   to this SKILL.md, for the page plan and writer briefs.
 - Only if `wiki-conventions.md` is absent, plan it as the first page.
-  Declare the entry rules, including local links, the voice and the provenance
-  footer with the `Supersedes:` key. Also define both ingest-ledger conventions:
+  Declare the entry rules, including the frontmatter keys and `type` list,
+  local links, the voice and the provenance footer with the `Supersedes:`
+  key. Agents without these skills learn the rules from this page. Also
+  define both ingest-ledger conventions:
   - **`log.md`** — an append-only ingest journal at the corpus root under a stable
     `## Log` heading. `wiki-ingest` appends one row per decision via
     an `add_markdown` append (`corpus`, `path: "log.md"`, `under_heading: "Log"`, `position: "append"`, `content: <row>`, `cwd`); it is **never**
@@ -109,9 +111,11 @@ transcripts or verbatim interview excerpts in a brief, even for a redraft.
 Give each writer only:
 
 - the selected `corpus` and the absolute path of the intended checkout,
-- the slug, path, H1 title, and paraphrased facts for that topic,
-- the `wiki-conventions.md` rules and the shared checkout, **Entry** and
-  new-page **Write** instructions, copied into the brief by the root,
+- the slug, path, H1 title, `type`, search words for `tags`, and paraphrased
+  facts for that topic,
+- the `wiki-conventions.md` rules and the shared checkout, **Entry**
+  (with **Frontmatter**) and new-page **Write** instructions, copied into
+  the brief by the root,
 - this contract:
 
 > Check that your active checkout matches the supplied path. If it differs
@@ -124,16 +128,17 @@ Give each writer only:
 
 ## Phase 4 — Stitch (root / opus)
 
-- Check each writer's path and lint warnings. For a flagged page (such as an
-  empty link or heading jump), use the shared existing-page write steps to
-  save the corrected draft.
+- Check each writer's path and lint warnings. Check that each writer's page
+  has the four frontmatter keys. For a flagged page (such as an empty link,
+  a heading jump or a missing key), use the shared existing-page write steps
+  to save the corrected draft. These pages are new, so add a missing key.
 - Before saving excerpts, resolve the destination again with `list_corpora`
   from the same checkout. If it is ambiguous, omit excerpts. If it changed,
   show the new destination and get fresh explicit consent or omit excerpts.
   Save only agreed quotes for topics already written, verbatim and once, on
   the agreed source page. After the source write succeeds, link it from those
-  topics without repeating the quotes. Do not save other excerpts, notes or
-  the transcript.
+  topics without repeating the quotes, also not in frontmatter. Do not save
+  other excerpts, notes or the transcript.
 - Apply the shared local-link rule to documents flagged by writers.
 - `list_tree` to confirm the shape; write or refine the top-level `index.md` prose
   (outside the `<!-- HALLOUMINATE:INDEX-START -->` / `<!-- HALLOUMINATE:INDEX-END -->`
