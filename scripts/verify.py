@@ -42,7 +42,9 @@ def exclusive_lock(path: Path):
             else:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
-JOBS = 1
+# One job keeps a shared development host responsive. A hosted Windows runner
+# serves only its own job and has memory for two.
+JOBS = 2 if os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true" else 1
 LOCK_NAME = "hallouminate-verify.lock"
 LOG_NAME = "hallouminate-verify.jsonl"
 FMT_CHECK = ["cargo", "fmt", "--all", "--check"]
