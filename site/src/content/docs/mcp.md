@@ -89,8 +89,9 @@ and `provenance.corpus` names the source corpus of the chunk.
   show the indexed page's `status` and `last_verified` when present.
   `status` is `draft`, `stable` or `deprecated`; the older values
   `reviewed` and `trusted` show as `stable`. `last_verified` is display
-  text, separate from index freshness: the time of the latest entry in the
-  page's `verified` key, or else its `last_verified` key.
+  text, separate from index freshness: the time of the latest valid entry in
+  the page's `verified` key, or else its `last_verified` key. A valid entry
+  has a nonblank `by`, and an `at` that is a date or an RFC 3339 time.
   `ground` omits dates over 512 bytes. If the reply would exceed the
   daemon's size limit, `ground` can omit page labels from both views to
   keep the results. Unindexed fallback hits and `output: "paths"` omit

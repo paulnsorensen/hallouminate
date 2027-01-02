@@ -124,8 +124,10 @@ cheap way to pull a page's citation targets without reading the page.
 For hits and counts, `ground` shows the indexed page's `status` and
 `last_verified` when present, in both the outline and
 `structuredContent.docs`. These are page labels, not evidence of human
-approval. `last_verified` is display text. Check `stale` for index
-freshness and use `read_markdown` for the current page.[^page-labels]
+approval. `last_verified` is display text: the latest valid entry of the
+page's `verified` key, or else its `last_verified` key. See
+[wiki conventions](./wiki-conventions.md) for the page format. Check `stale`
+for index freshness and use `read_markdown` for the current page.[^page-labels]
 
 Paths output and unindexed fallback hits omit both labels. `ground`
 also omits `last_verified` over 512 bytes and can drop labels from both
@@ -435,7 +437,7 @@ that's exactly the multi-process race the daemon exists to prevent.
 
 [^ground-description]: crates/hallouminate/src/mcp/tools.rs (`ground` tool description and test `ground_description_stays_short_and_names_the_key_fields`); site/src/content/docs/mcp.md; PR #878
 [^ground-defaults]: crates/hallouminate-config/src/lib.rs (`DEFAULT_TOP_FILES`, `DEFAULT_CHUNKS_PER_FILE`, `merge_scalar`); crates/hallouminate/src/cli/config.rs test `default_template_leaves_file_and_chunk_caps_to_built_in_defaults`; PR #881; https://github.com/paulnsorensen/hallouminate/issues/893
-[^page-labels]: site/src/content/docs/mcp.md:86-94; PR #954
+[^page-labels]: site/src/content/docs/mcp.md:86-98; PR #954
 [^paths-output]: crates/hallouminate/src/mcp/tools.rs::GroundParams (`output`); crates/hallouminate-domain/src/ground/orchestrate.rs::into_paths; PR #882
 [^consumer-loop]: crates/hallouminate/src/mcp/tools.rs::SERVER_INSTRUCTIONS and tests `server_instructions_fit_the_length_budget` and `consumer_loop_leads_server_instructions`; PR #879
 

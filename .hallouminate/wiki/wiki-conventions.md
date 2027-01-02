@@ -101,8 +101,10 @@ The lifecycle states are `draft`, `stable` and `deprecated`, parsed
 case-insensitively. They are the Open Knowledge Format values, because a
 reader of that format treats any other value as not current. The older
 `reviewed` and `trusted` read as `stable`. A review goes in `verified`, with
-who did it and when; never invent one. `ground` shows its latest date as
-`last_verified`, or else the older `last_verified` key. Indexing removes a parsed
+who did it and when; never invent one. `ground` shows the latest valid entry
+as `last_verified`, or else the older `last_verified` key. An entry without a
+nonblank `by`, or whose `at` is not a date or an RFC 3339 time, does not
+count, even when it is newer. Indexing removes a parsed
 frontmatter block from chunk text and keeps citations on their original
 lines. Unknown keys are ignored. A malformed YAML block stays in the
 body with a warning. A mistyped `last_verified` does not discard a
@@ -324,7 +326,7 @@ auto-index only touches the marker block.
 [^frontmatter]: `crates/hallouminate-domain/src/corpus/frontmatter.rs` (`Frontmatter`, `lint_frontmatter`; `MAX_FLOW_OPENERS` makes a block with more than 256 `[` and `{` characters malformed)
 [^authoring]: `plugins/hallouminate/skills/references/authoring.md` § Frontmatter
 [^guides]: plugins/hallouminate/README.md:119-121; plugins/hallouminate/skills/references/evidence.md:3-19; plugins/hallouminate/skills/wiki-query/SKILL.md:8-10,40-43
-[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-52; site/src/content/docs/mcp.md:86-97
+[^evidence]: plugins/hallouminate/skills/wiki-audit/SKILL.md:11-52; site/src/content/docs/mcp.md:86-98
 [^answer]: plugins/hallouminate/skills/wiki-audit/SKILL.md:54-103
 [^interview]: plugins/hallouminate/skills/wiki-init/SKILL.md:90-97,135-141
 [^draft]: plugins/hallouminate/skills/wiki-ingest/SKILL.md:239-265
