@@ -206,8 +206,10 @@ Document paths (`path` on `add_markdown`, `read_markdown`, `delete_markdown`,
 rejected.
 
 Markdown content is stored verbatim — hallouminate imposes no schema.
-Convention for LLM wiki authors: one topic per file, first line `# Title`,
-file stem matches the slug.
+Convention for LLM wiki authors: one topic per file, a file stem that matches
+the slug, and `# Title` as the first line of the body. Each new topic page
+opens with `type`, `title`, `description` and `tags` frontmatter, so that
+search finds it.
 
 ## Config
 

@@ -73,11 +73,11 @@ Why rows first: the rows are the contract. The text log is lossy by design.
 
 - DuckDB reads the segments with the glob `operations-*.jsonl`.
 - `transport_ms` is not a stored field. The reference derives it as `daemon_round_trip_ms - daemon_ms` (`site/src/content/docs/operations-log.md:245`, `:271`).
-- Every MCP tool response carries the `request_id` for the join (`crates/hallouminate/src/mcp/tools.rs:1495`).
+- Every MCP tool response carries the `request_id` for the join (`crates/hallouminate/src/mcp/tools.rs::finish_call`).
 
 ## Related
 
 - [[daemon-failure-logging]] — the one failure event per request, which the text log carries.
 - [[per-process-log-files]] — the text log files that share the state directory.
 
-_Source: PR #755 (merge `f133bb4`); PR #865; PR #866; PR #868 · Updated: 2026-11-30 · Supersedes: —_
+_Source: PR #755 (merge `f133bb4`); PR #865; PR #866; PR #868 · Updated: 2027-01-02 · Supersedes: —_

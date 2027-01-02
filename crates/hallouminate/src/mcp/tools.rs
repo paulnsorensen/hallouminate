@@ -79,7 +79,7 @@ source of truth; run `index` after edits made outside hallouminate.
 # Authoring (REQUIRED for `add_markdown`)
 
 The `add_markdown` description holds the full rules. In short: ONE TOPIC PER \
-FILE. FIRST NON-BLANK LINE IS H1 (after optional frontmatter). OPEN EACH NEW \
+FILE. FIRST NON-BLANK LINE IS H1 (after the frontmatter, if any). OPEN EACH NEW \
 TOPIC PAGE WITH FRONTMATTER so that search finds it: `title` (same text as \
 the H1), `description` (one sentence with the conclusion), `tags` (search \
 words that the text does not use), and `type` (such as Concept or Decision). \
