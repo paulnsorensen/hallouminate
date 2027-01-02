@@ -57,6 +57,10 @@ eval-measure-baseline:
 eval:
     just verify cargo test -p hallouminate --test eval_ground_recall eval_ground_recall_enforce -- --ignored --nocapture --exact
 
+# Run the daemon proof harnesses with Kani under the verification lease.
+kani:
+    just verify cargo kani --manifest-path proofs/Cargo.toml --lib
+
 # Build every fuzz target on the nightly pinned in fuzz/rust-toolchain.toml.
 fuzz-build:
     cp Cargo.lock fuzz/Cargo.lock

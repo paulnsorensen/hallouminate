@@ -66,21 +66,30 @@ lease, evidence log, compatibility routes, and fix mode.
 
 ### Optional daemon proofs
 
-With Kani installed and set up (tested with 0.69.0), run these from the
-repository root:
+Run `just kani` from the repository root to check all proof harnesses under
+the verification lease. To install the version used in CI:
 
 ```sh
-just verify cargo test --manifest-path proofs/Cargo.toml --lib
-just verify cargo kani --manifest-path proofs/Cargo.toml --lib
+just verify cargo install --locked kani-verifier --version 0.69.0
+cargo kani setup
 ```
 
-The first command runs the backoff unit tests without Kani. The second
-checks capped doubling for all inputs, debt thresholds and monotonicity.
+The separate [Kani workflow](./.github/workflows/kani.yml) runs `just kani`
+on Linux for pull requests and pushes to `main` that change the proofs,
+the imported daemon files (`backoff.rs` and `debt.rs`), or the tools and
+workflow that run them. Normal builds and `just verify` do not need Kani.
+To run only the backoff unit tests without Kani, use
+`just verify cargo test --manifest-path proofs/Cargo.toml --lib`.
+
+The proof workspace imports the production functions by path. Kani checks
+capped doubling for all inputs, debt thresholds and monotonicity.
 It also checks that protected versions count only toward the version
-ceiling. The proofs start with separate counts of removable and protected
-versions. They do not check how `table_debt` applies the reader grace
-period to version timestamps. The separate workspace imports the
-production functions by path, so normal builds do not need Kani.
+ceiling. A satisfied `kani::cover!` goal shows that a case is reachable,
+not that an assertion holds for all inputs.
+
+The proofs start with separate counts of removable and protected versions.
+They do not check how `table_debt` applies the reader grace period to
+version timestamps.
 
 The debt proofs supply only the five configuration fields and three levels
 the classifier uses. They assume the version total fits in `u64`. A separate
